@@ -67,13 +67,14 @@ export function KanbanBoardView({ activeProject, tasks, onOpenTask, onOpenAssist
                         key={t.id}
                         type="button"
                         className="kanban-card"
+                        title={t.title}
                         onClick={() => onOpenTask(t.id)}
                       >
-                        <div style={{ fontSize: "13.5px", fontWeight: 500, lineHeight: 1.45 }}>{t.title}</div>
-                        <div style={{ fontSize: "12px", color: "var(--ink-muted)", display: "flex", gap: 8 }}>
+                        <div className="kanban-card-title">{t.title}</div>
+                        <div className="kanban-card-meta">
                           <span>{friendlyStatusLabel(t.status)}</span>
                           {t.permLevel === "read_only" && <span>· 只读分析</span>}
-                          {t.targetBranch && <span>· {t.targetBranch}</span>}
+                          {t.targetBranch && <span className="kanban-card-meta-branch">· {t.targetBranch}</span>}
                         </div>
                       </button>
                     ))
