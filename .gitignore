@@ -1,0 +1,25 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Dependencies & Build
+node_modules/
+dist/
+out/
+build/
+.turbo/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Local runtime data & SQLite
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+logs/
+*.log
