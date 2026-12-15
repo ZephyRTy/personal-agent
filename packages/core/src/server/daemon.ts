@@ -1,6 +1,9 @@
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
+import { z } from "zod";
 import {
   CreateProjectInputSchema,
   HandoffTaskInputSchema,
@@ -11,6 +14,38 @@ import {
 } from "@personal-agent/shared";
 import { CommandRouter } from "../router/command-router.ts";
 import { TaskRuntimeEngine } from "../runtime/engine.ts";
+
+const UpdateExecutorInputSchema = z.object({
+  enabled: z.boolean().optional(),
+  maxConcurrency: z.number().int().positive().max(8).optional(),
+  defaultModel: z.string().nullable().optional(),
+  config: z.record(z.unknown()).optional(),
+});
+
+const OpenIdeInputSchema = z.object({
+  ide: z.enum(["cursor", "vscode", "antigravity", "zed", "finder"]).default("cursor"),
+});
+
+const TerminalExecInputSchema = z.object({
+  command: z.string().min(1),
+});
+
+function launchIde(ide: "cursor" | "vscode" | "antigravity" | "zed" | "finder", targetPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const map: Record<string, [string, string[]]> = {
+      cursor: ["open", ["-a", "Cursor", targetPath]],
+      vscode: ["open", ["-a", "Visual Studio Code", targetPath]],
+      antigravity: ["open", ["-a", "Antigravity", targetPath]],
+      zed: ["open", ["-a", "Zed", targetPath]],
+      finder: ["open", [targetPath]],
+    };
+    const [bin, args] = map[ide] ?? map.finder;
+    const child = spawn(bin, args, { detached: true, stdio: "ignore" });
+    child.once("error", reject);
+    child.unref();
+    resolve();
+  });
+}
 
 export interface CoreDaemonServerOptions {
   runtime: TaskRuntimeEngine;
@@ -159,10 +194,26 @@ export class CoreDaemonServer {
     return header === `Bearer ${this.authToken}`;
   }
 
+  private setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+    const origin = req.headers.origin;
+    if (origin && (origin.startsWith("http://127.0.0.1:") || origin.startsWith("http://localhost:"))) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
+    }
+  }
+
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    this.setCorsHeaders(req, res);
     const url = new URL(req.url ?? "/", `http://${this.host}`);
     const method = req.method ?? "GET";
     const path = url.pathname;
+
+    if (method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
 
     if (method === "GET" && path === "/health") {
       sendJson(res, 200, { ok: true, latestSeq: this.runtime.store.getLatestSeq() });
@@ -209,6 +260,39 @@ export class CoreDaemonServer {
         sendJson(res, 200, { health, capabilities: adapter.capabilities });
         return;
       }
+      const patchExec = path.match(/^\/api\/executors\/([^/]+)$/);
+      if (method === "PATCH" && patchExec) {
+        const current = this.runtime.store.getExecutorConfig(patchExec[1]);
+        if (!current) {
+          sendJson(res, 404, { error: `Unknown executor: ${patchExec[1]}` });
+          return;
+        }
+        const body = UpdateExecutorInputSchema.parse(await readJsonBody(req));
+        const updated = this.runtime.store.upsertExecutorConfig({
+          executorId: current.executorId,
+          displayName: current.displayName,
+          enabled: body.enabled ?? current.enabled,
+          maxConcurrency: body.maxConcurrency ?? current.maxConcurrency,
+          defaultModel: body.defaultModel !== undefined ? body.defaultModel : current.defaultModel,
+          config: body.config ? { ...current.config, ...body.config } : current.config,
+          capabilities: current.capabilities,
+        });
+        sendJson(res, 200, { executor: updated });
+        return;
+      }
+
+      // Artifact content (Diff patch / Handoff brief / Reports)
+      const artifactContent = path.match(/^\/api\/artifacts\/([^/]+)\/content$/);
+      if (method === "GET" && artifactContent) {
+        const art = this.runtime.store.getArtifact(artifactContent[1]);
+        if (!art || !existsSync(art.filePath)) {
+          sendJson(res, 404, { error: "Artifact not found" });
+          return;
+        }
+        const content = readFileSync(art.filePath, "utf8");
+        sendJson(res, 200, { artifact: art, content });
+        return;
+      }
 
       // Commands (Single Entry Command Center)
       if (method === "POST" && path === "/api/commands") {
@@ -241,9 +325,51 @@ export class CoreDaemonServer {
         return;
       }
 
-      const taskAction = path.match(/^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|snapshot|merge|discard)$/);
+      const taskAction = path.match(
+        /^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|snapshot|merge|discard|open-ide|terminal-exec)$/
+      );
       if (method === "POST" && taskAction) {
         const [, taskId, action] = taskAction;
+        if (action === "open-ide") {
+          const task = this.runtime.store.getTask(taskId);
+          if (!task) {
+            sendJson(res, 404, { error: "Task not found" });
+            return;
+          }
+          const project = task.projectId ? this.runtime.store.getProject(task.projectId) : null;
+          const targetPath = task.worktreePath ?? project?.rootPath;
+          if (!targetPath || !existsSync(targetPath)) {
+            sendJson(res, 400, { error: "No accessible workspace directory for this task" });
+            return;
+          }
+          const body = OpenIdeInputSchema.parse(await readJsonBody(req));
+          await launchIde(body.ide, targetPath);
+          sendJson(res, 200, { opened: true, ide: body.ide, path: targetPath });
+          return;
+        }
+        if (action === "terminal-exec") {
+          const task = this.runtime.store.getTask(taskId);
+          if (!task) {
+            sendJson(res, 404, { error: "Task not found" });
+            return;
+          }
+          const project = task.projectId ? this.runtime.store.getProject(task.projectId) : null;
+          const cwd = task.worktreePath ?? project?.rootPath ?? process.cwd();
+          const body = TerminalExecInputSchema.parse(await readJsonBody(req));
+          const result = await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
+            execFile(
+              "/bin/zsh",
+              ["-lc", body.command],
+              { cwd, timeout: 30_000, maxBuffer: 1024 * 1024 },
+              (err, stdout, stderr) => {
+                const code = err && typeof (err as any).code === "number" ? (err as any).code : err ? 1 : 0;
+                resolve({ exitCode: code, stdout: stdout ?? "", stderr: stderr ?? "" });
+              }
+            );
+          });
+          sendJson(res, 200, { cwd, ...result });
+          return;
+        }
         if (action === "pause") {
           const stopEvidence = await this.runtime.pauseTask(taskId);
           sendJson(res, 200, { task: this.runtime.store.getTask(taskId), stopEvidence });

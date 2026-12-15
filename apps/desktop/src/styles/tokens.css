@@ -1,0 +1,155 @@
+/* Modern Web Guidance: system-adaptive light/dark color-scheme with OKLCH tinted neutrals */
+:root {
+  color-scheme: light dark;
+
+  /* Raw light & dark palette (cool-slate hue 255, restrained chroma) */
+  --bg-canvas-light: oklch(98.5% 0.004 255);
+  --bg-canvas-dark: oklch(17.5% 0.01 255);
+
+  --bg-sidebar-light: oklch(95.8% 0.006 255);
+  --bg-sidebar-dark: oklch(14.5% 0.01 255);
+
+  --bg-elevated-light: oklch(99.5% 0.002 255);
+  --bg-elevated-dark: oklch(21% 0.012 255);
+
+  --bg-subtle-light: oklch(93.5% 0.008 255);
+  --bg-subtle-dark: oklch(24.5% 0.014 255);
+
+  --text-primary-light: oklch(21% 0.015 255);
+  --text-primary-dark: oklch(93% 0.008 255);
+
+  --text-secondary-light: oklch(46% 0.014 255);
+  --text-secondary-dark: oklch(71% 0.012 255);
+
+  --text-muted-light: oklch(58% 0.012 255);
+  --text-muted-dark: oklch(56% 0.012 255);
+
+  --border-light: oklch(88% 0.008 255);
+  --border-dark: oklch(28.5% 0.014 255);
+
+  --accent-light: oklch(50% 0.165 258);
+  --accent-dark: oklch(70% 0.145 252);
+  --accent-soft-light: oklch(93.5% 0.035 258);
+  --accent-soft-dark: oklch(27% 0.055 255);
+  --accent-ink-light: oklch(98.5% 0.004 255);
+  --accent-ink-dark: oklch(16% 0.02 255);
+
+  --amber-light: oklch(58% 0.16 68);
+  --amber-dark: oklch(76% 0.145 75);
+  --amber-soft-light: oklch(95% 0.045 78);
+  --amber-soft-dark: oklch(27% 0.05 70);
+
+  --emerald-light: oklch(50% 0.145 155);
+  --emerald-dark: oklch(72% 0.135 155);
+  --emerald-soft-light: oklch(94.5% 0.035 155);
+  --emerald-soft-dark: oklch(25% 0.048 155);
+
+  --rose-light: oklch(53% 0.175 20);
+  --rose-dark: oklch(71% 0.155 20);
+  --rose-soft-light: oklch(95% 0.035 20);
+  --rose-soft-dark: oklch(27% 0.055 20);
+
+  /* Fallback defaults (light) */
+  --bg-canvas: var(--bg-canvas-light);
+  --bg-sidebar: var(--bg-sidebar-light);
+  --bg-elevated: var(--bg-elevated-light);
+  --bg-subtle: var(--bg-subtle-light);
+  --text-primary: var(--text-primary-light);
+  --text-secondary: var(--text-secondary-light);
+  --text-muted: var(--text-muted-light);
+  --border: var(--border-light);
+  --accent: var(--accent-light);
+  --accent-soft: var(--accent-soft-light);
+  --accent-ink: var(--accent-ink-light);
+  --amber: var(--amber-light);
+  --amber-soft: var(--amber-soft-light);
+  --emerald: var(--emerald-light);
+  --emerald-soft: var(--emerald-soft-light);
+  --rose: var(--rose-light);
+  --rose-soft: var(--rose-soft-light);
+
+  @media (prefers-color-scheme: dark) {
+    --bg-canvas: var(--bg-canvas-dark);
+    --bg-sidebar: var(--bg-sidebar-dark);
+    --bg-elevated: var(--bg-elevated-dark);
+    --bg-subtle: var(--bg-subtle-dark);
+    --text-primary: var(--text-primary-dark);
+    --text-secondary: var(--text-secondary-dark);
+    --text-muted: var(--text-muted-dark);
+    --border: var(--border-dark);
+    --accent: var(--accent-dark);
+    --accent-soft: var(--accent-soft-dark);
+    --accent-ink: var(--accent-ink-dark);
+    --amber: var(--amber-dark);
+    --amber-soft: var(--amber-soft-dark);
+    --emerald: var(--emerald-dark);
+    --emerald-soft: var(--emerald-soft-dark);
+    --rose: var(--rose-dark);
+    --rose-soft: var(--rose-soft-dark);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
+    --bg-sidebar: light-dark(var(--bg-sidebar-light), var(--bg-sidebar-dark));
+    --bg-elevated: light-dark(var(--bg-elevated-light), var(--bg-elevated-dark));
+    --bg-subtle: light-dark(var(--bg-subtle-light), var(--bg-subtle-dark));
+    --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+    --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
+    --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+    --border: light-dark(var(--border-light), var(--border-dark));
+    --accent: light-dark(var(--accent-light), var(--accent-dark));
+    --accent-soft: light-dark(var(--accent-soft-light), var(--accent-soft-dark));
+    --accent-ink: light-dark(var(--accent-ink-light), var(--accent-ink-dark));
+    --amber: light-dark(var(--amber-light), var(--amber-dark));
+    --amber-soft: light-dark(var(--amber-soft-light), var(--amber-soft-dark));
+    --emerald: light-dark(var(--emerald-light), var(--emerald-dark));
+    --emerald-soft: light-dark(var(--emerald-soft-light), var(--emerald-soft-dark));
+    --rose: light-dark(var(--rose-light), var(--rose-dark));
+    --rose-soft: light-dark(var(--rose-soft-light), var(--rose-soft-dark));
+  }
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, "Cascadia Code", monospace;
+  --radius-sm: 6px;
+  --radius-md: 9px;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  accent-color: var(--accent);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  block-size: 100%;
+  inline-size: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+:where(button, a, input, textarea, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  inline-size: 1px !important;
+  block-size: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}

@@ -1,0 +1,184 @@
+import type {
+  Approval,
+  Artifact,
+  CommandRouteResult,
+  CreateProjectInput,
+  ExecutorConfig,
+  HarnessEvent,
+  PermissionDecision,
+  Project,
+  ReviewSnapshot,
+  Run,
+  SubmitCommandInput,
+  Task,
+  WsServerMessage,
+} from "@personal-agent/shared";
+
+export interface DaemonConnection {
+  baseUrl: string;
+  wsUrl: string;
+  authToken: string;
+  dataDir: string;
+}
+
+export interface TaskDetailPayload {
+  task: Task;
+  runs: Run[];
+  approvals: Approval[];
+  snapshots: ReviewSnapshot[];
+  artifacts: Artifact[];
+  events: HarnessEvent[];
+}
+
+export class HarnessApiClient {
+  private conn: DaemonConnection;
+  private ws: WebSocket | null = null;
+  private lastSeq = 0;
+  private reconnectTimer: number | null = null;
+  private closed = false;
+
+  constructor(conn: DaemonConnection) {
+    this.conn = conn;
+  }
+
+  get connection(): DaemonConnection {
+    return this.conn;
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const res = await fetch(`${this.conn.baseUrl}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.conn.authToken}`,
+        "Content-Type": "application/json",
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      const err: any = new Error(data?.error ?? `HTTP ${res.status}`);
+      err.status = res.status;
+      err.payload = data;
+      throw err;
+    }
+    return data as T;
+  }
+
+  connectWs(handlers: {
+    onMessage: (msg: WsServerMessage) => void;
+    onConnectionChange: (online: boolean) => void;
+  }): void {
+    this.closed = false;
+    const open = () => {
+      if (this.closed) return;
+      const url = `${this.conn.wsUrl}?token=${encodeURIComponent(this.conn.authToken)}&afterSeq=${this.lastSeq}`;
+      const ws = new WebSocket(url);
+      this.ws = ws;
+
+      ws.onopen = () => handlers.onConnectionChange(true);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as WsServerMessage;
+          if (msg.type === "event") {
+            this.lastSeq = Math.max(this.lastSeq, msg.event.seq);
+          } else if (msg.type === "replay_complete") {
+            this.lastSeq = Math.max(this.lastSeq, msg.lastSeq);
+          }
+          handlers.onMessage(msg);
+        } catch {
+          // ignore malformed frame
+        }
+      };
+      ws.onclose = () => {
+        handlers.onConnectionChange(false);
+        if (!this.closed) {
+          this.reconnectTimer = window.setTimeout(open, 1500);
+        }
+      };
+    };
+    open();
+  }
+
+  disconnectWs(): void {
+    this.closed = true;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.ws?.close();
+    this.ws = null;
+  }
+
+  listProjects() {
+    return this.request<{ projects: Project[] }>("GET", "/api/projects");
+  }
+  createProject(input: CreateProjectInput) {
+    return this.request<{ project: Project }>("POST", "/api/projects", input);
+  }
+  deleteProject(id: string) {
+    return this.request<{ deleted: boolean }>("DELETE", `/api/projects/${id}`);
+  }
+
+  listExecutors() {
+    return this.request<{ executors: ExecutorConfig[] }>("GET", "/api/executors");
+  }
+  checkExecutorHealth(id: string) {
+    return this.request<{ health: any; capabilities: any }>("POST", `/api/executors/${id}/health`);
+  }
+  updateExecutor(id: string, patch: { enabled?: boolean; maxConcurrency?: number; defaultModel?: string | null }) {
+    return this.request<{ executor: ExecutorConfig }>("PATCH", `/api/executors/${id}`, patch);
+  }
+
+  submitCommand(input: SubmitCommandInput) {
+    return this.request<CommandRouteResult>("POST", "/api/commands", input);
+  }
+
+  listTasks() {
+    return this.request<{ tasks: Task[] }>("GET", "/api/tasks");
+  }
+  getTaskDetail(id: string) {
+    return this.request<TaskDetailPayload>("GET", `/api/tasks/${id}`);
+  }
+  pauseTask(id: string) {
+    return this.request<{ task: Task }>("POST", `/api/tasks/${id}/pause`);
+  }
+  resumeTask(id: string) {
+    return this.request<{ task: Task; run: Run }>("POST", `/api/tasks/${id}/resume`);
+  }
+  cancelTask(id: string) {
+    return this.request<{ task: Task }>("POST", `/api/tasks/${id}/cancel`);
+  }
+  handoffTask(id: string, body: { executorId: string; modelId?: string; additionalInstruction?: string }) {
+    return this.request<{ task: Task; run: Run }>("POST", `/api/tasks/${id}/handoff`, body);
+  }
+  captureSnapshot(id: string) {
+    return this.request<{ snapshot: ReviewSnapshot; fullDiff: string }>("POST", `/api/tasks/${id}/snapshot`);
+  }
+  mergeSnapshot(id: string, snapshotId: string, commitMessage?: string) {
+    return this.request<{ mergeResult: any; task: Task }>("POST", `/api/tasks/${id}/merge`, {
+      snapshotId,
+      commitMessage,
+    });
+  }
+  discardTask(id: string) {
+    return this.request<{ task: Task }>("POST", `/api/tasks/${id}/discard`);
+  }
+  openInIde(id: string, ide: "cursor" | "vscode" | "antigravity" | "zed" | "finder") {
+    return this.request<{ opened: boolean; path: string }>("POST", `/api/tasks/${id}/open-ide`, { ide });
+  }
+  execInWorktree(id: string, command: string) {
+    return this.request<{ cwd: string; exitCode: number; stdout: string; stderr: string }>(
+      "POST",
+      `/api/tasks/${id}/terminal-exec`,
+      { command }
+    );
+  }
+
+  resolveApproval(approvalId: string, body: { runId: string; decision: PermissionDecision; reason?: string }) {
+    return this.request<{ approval: Approval; outcome: any }>("POST", `/api/approvals/${approvalId}/resolve`, body);
+  }
+
+  getArtifactContent(artifactId: string) {
+    return this.request<{ artifact: Artifact; content: string }>("GET", `/api/artifacts/${artifactId}/content`);
+  }
+}

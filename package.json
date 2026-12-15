@@ -11,11 +11,13 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "typecheck": "tsc -b packages/shared packages/core",
+    "typecheck": "tsc -b packages/shared packages/core && npm --workspace @personal-agent/desktop run typecheck",
     "test:shared": "npm --workspace @personal-agent/shared run test",
     "test:core": "npm --workspace @personal-agent/core run test",
     "test": "npm run test:shared && npm run test:core",
-    "dev:core": "npm --workspace @personal-agent/core run dev"
+    "dev:core": "npm --workspace @personal-agent/core run dev",
+    "dev:desktop": "npm --workspace @personal-agent/desktop run dev:electron",
+    "build:desktop": "npm --workspace @personal-agent/desktop run build"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
