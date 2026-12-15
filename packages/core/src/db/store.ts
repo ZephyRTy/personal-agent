@@ -462,9 +462,10 @@ export class HarnessStore {
         input.addAsConstraint && !current.constraints.includes(input.text)
           ? [...current.constraints, input.text]
           : current.constraints;
+      // CR-07: Do NOT write transient supplements into long-lived `next_step` (avoids duplicating consumed text in future handoff briefs)
       this.db
-        .prepare(`UPDATE tasks SET constraints_json = ?, next_step = ?, updated_at = ? WHERE id = ?`)
-        .run(JSON.stringify(nextConstraints), input.text, ts, taskId);
+        .prepare(`UPDATE tasks SET constraints_json = ?, updated_at = ? WHERE id = ?`)
+        .run(JSON.stringify(nextConstraints), ts, taskId);
       const ev = this.appendEvent({
         taskId,
         runId: current.activeRunId,
@@ -1326,5 +1327,19 @@ export class HarnessStore {
         .prepare(`UPDATE queued_supplements SET status = 'superseded' WHERE task_id = ? AND status = 'pending'`)
         .run(taskId).changes
     );
+  }
+
+  supersedeSupplementsByIds(ids: string[]): number {
+    if (ids.length === 0) return 0;
+    return this.database.transaction(() => {
+      let updated = 0;
+      const stmt = this.db.prepare(
+        `UPDATE queued_supplements SET status = 'superseded' WHERE id = ? AND status = 'pending'`
+      );
+      for (const id of ids) {
+        updated += Number(stmt.run(id).changes);
+      }
+      return updated;
+    });
   }
 }

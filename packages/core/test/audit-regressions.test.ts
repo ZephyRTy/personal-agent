@@ -162,7 +162,7 @@ test("M1-01, M1-02, M1-03 & T07 Git Merge Conflict: Delivery & Byte-Exact Fideli
     assert.ok(git(repoDir, ["branch", "--list", committedTask.worktreeBranch!]).includes(committedTask.worktreeBranch!));
     runtime.discardTaskChanges(committedTask.id);
 
-    // --- M1-02: Task worktree switched to another branch or detached HEAD MUST be rejected on merge ---
+    // --- M1-02: Task worktree switched to another branch, detached HEAD, OR HEAD changed (even empty commit) MUST be rejected by BOTH merge AND apply ---
     const switchTask = (
       await runtime.createAndStartTask({
         projectId: project.id,
@@ -180,19 +180,38 @@ test("M1-01, M1-02, M1-03 & T07 Git Merge Conflict: Delivery & Byte-Exact Fideli
     assert.equal(switchedMerge.reason, "worktree_branch_changed");
     assert.equal(existsSync(switchTask.worktreePath!), true);
 
-    // Also reject detached HEAD
+    // Apply MUST also reject switched task branch!
+    const switchedApply = runtime.applyTaskSnapshot(switchTask.id, snapSwitch.id);
+    assert.equal(switchedApply.applied, false);
+    assert.equal(switchedApply.reason, "worktree_branch_changed");
+    assert.equal(existsSync(switchTask.worktreePath!), true);
+
+    // Also reject detached HEAD on both merge & apply
     git(switchTask.worktreePath!, ["checkout", "--detach"]);
     const detachedMerge = runtime.mergeTaskSnapshot(switchTask.id, snapSwitch.id);
     assert.equal(detachedMerge.merged, false);
     assert.equal(detachedMerge.reason, "worktree_branch_changed");
+    const detachedApply = runtime.applyTaskSnapshot(switchTask.id, snapSwitch.id);
+    assert.equal(detachedApply.applied, false);
+    assert.equal(detachedApply.reason, "worktree_branch_changed");
 
-    // Switch back to expected branch -> merge succeeds and delivers file
+    // Switch back to expected branch, then add an empty commit (same tree hash, changed worktreeHead!) -> MUST reject old snapshot!
     git(switchTask.worktreePath!, ["checkout", switchTask.worktreeBranch!]);
-    const cleanMerge = runtime.mergeTaskSnapshot(switchTask.id, snapSwitch.id);
+    git(switchTask.worktreePath!, ["commit", "--allow-empty", "-m", "empty head bump"]);
+    const headBumpMerge = runtime.mergeTaskSnapshot(switchTask.id, snapSwitch.id);
+    assert.equal(headBumpMerge.merged, false);
+    assert.equal(headBumpMerge.reason, "candidate_changed_since_review");
+    const headBumpApply = runtime.applyTaskSnapshot(switchTask.id, snapSwitch.id);
+    assert.equal(headBumpApply.applied, false);
+    assert.equal(headBumpApply.reason, "candidate_changed_since_review");
+
+    // Recapture fresh snapshot after HEAD bump -> merge succeeds and delivers file
+    const refreshedSnapSwitch = runtime.captureTaskSnapshot(switchTask.id).snapshot;
+    const cleanMerge = runtime.mergeTaskSnapshot(switchTask.id, refreshedSnapSwitch.id);
     assert.equal(cleanMerge.merged, true);
     assert.equal(readFileSync(join(repoDir, "important.txt"), "utf8"), "must not drop\n");
 
-    // --- M1-03: Byte-exact apply fidelity (trailing spaces, blank lines, no EOF newline, binary) + unrelated local edit preserved ---
+    // --- M1-03 + UTF-8 filename: Byte-exact apply fidelity (trailing spaces, blank lines, no EOF newline, binary, Chinese filename) ---
     const byteTask = (
       await runtime.createAndStartTask({
         projectId: project.id,
@@ -205,28 +224,37 @@ test("M1-01, M1-02, M1-03 & T07 Git Merge Conflict: Delivery & Byte-Exact Fideli
     const blankLinesBytes = Buffer.from("line1\n\n\nline2\n\n", "utf8");
     const noEofBytes = Buffer.from("no-eof-newline", "utf8");
     const binBytes = Buffer.from([0x00, 0x01, 0x02, 0xfe, 0xff, 0x42, 0x20, 0x20]);
+    const chineseBytes = Buffer.from("中文内容末尾三空格   \n", "utf8");
 
     writeFileSync(join(byteTask.worktreePath!, "trailing.md"), trailingBytes);
     writeFileSync(join(byteTask.worktreePath!, "blanks.txt"), blankLinesBytes);
     writeFileSync(join(byteTask.worktreePath!, "noeof.txt"), noEofBytes);
     writeFileSync(join(byteTask.worktreePath!, "data.bin"), binBytes);
+    writeFileSync(join(byteTask.worktreePath!, "中文说明.md"), chineseBytes);
 
     // Add unrelated dirty local file in repoDir to verify it is preserved untouched
     writeFileSync(join(repoDir, "unrelated_local.txt"), "keep-me\n");
 
     const byteSnap = runtime.captureTaskSnapshot(byteTask.id).snapshot;
+    assert.equal(
+      byteSnap.changedFiles.includes("中文说明.md"),
+      true,
+      "changedFiles must contain raw UTF-8 Chinese filename without octal escaping"
+    );
     const applyRes = runtime.applyTaskSnapshot(byteTask.id, byteSnap.id);
     assert.equal(applyRes.applied, true);
     assert.equal(readFileSync(join(repoDir, "trailing.md")).equals(trailingBytes), true, "Trailing spaces MUST survive");
     assert.equal(readFileSync(join(repoDir, "blanks.txt")).equals(blankLinesBytes), true, "Blank lines MUST survive");
     assert.equal(readFileSync(join(repoDir, "noeof.txt")).equals(noEofBytes), true, "Missing EOF newline MUST survive");
     assert.equal(readFileSync(join(repoDir, "data.bin")).equals(binBytes), true, "Binary bytes MUST survive");
+    assert.equal(readFileSync(join(repoDir, "中文说明.md")).equals(chineseBytes), true, "Chinese filename bytes MUST survive");
     assert.equal(readFileSync(join(repoDir, "unrelated_local.txt"), "utf8"), "keep-me\n");
     rmSync(join(repoDir, "unrelated_local.txt"), { force: true });
     rmSync(join(repoDir, "trailing.md"), { force: true });
     rmSync(join(repoDir, "blanks.txt"), { force: true });
     rmSync(join(repoDir, "noeof.txt"), { force: true });
     rmSync(join(repoDir, "data.bin"), { force: true });
+    rmSync(join(repoDir, "中文说明.md"), { force: true });
 
     // --- T07: True Git merge conflict aborts cleanly & preserves both sides ---
     const conflictTask = (
@@ -459,6 +487,15 @@ test("M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07", asyn
     assert.equal(explicitTestVerify.verifyKind, "test");
     assert.equal(explicitTestVerify.verificationStatus, "failed");
 
+    // M1-04 re-audit counterexample: `echo npm test` MUST be classified as `custom`, NEVER `test`!
+    const echoTestVerify = await runtime.verifyTaskSnapshot(vTask.id, { command: "echo npm test" });
+    assert.equal(echoTestVerify.verifyKind, "custom", "echo npm test MUST NOT be classified as test");
+    assert.equal(echoTestVerify.snapshot?.verificationEvidence?.includes("kind=custom"), true);
+    assert.equal(echoTestVerify.snapshot?.verificationEvidence?.includes("source=harness_exec"), true);
+
+    const chainedVerify = await runtime.verifyTaskSnapshot(vTask.id, { command: "echo ok && npm run typecheck" });
+    assert.equal(chainedVerify.verifyKind, "custom", "Chained shell commands MUST be classified as custom");
+
     // Full log saved in artifact even when > 4000 chars, with explicit truncation marker in DB summary
     const bigLogVerify = await runtime.verifyTaskSnapshot(vTask.id, {
       command: "node -e 'console.log(\"X\".repeat(5200))'",
@@ -620,7 +657,33 @@ test("M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07", asyn
     runtime.deleteTask(t2.id);
     runtime.deleteTask(t3.id);
 
-    // --- CR-07: Queued supplements persist across restart, survive failed dispatch, and consume exactly once on success ---
+    // --- CR-07: Queued supplements persist across restart, survive failed resume AND failed interrupt, and never duplicate in prompts ---
+    const capturedPrompts: string[] = [];
+    const promptSpyAdapter: ExecutorAdapter = {
+      ...makeSimpleAdapter("prompt-spy"),
+      async startRun(req) {
+        capturedPrompts.push(req.prompt);
+        return {
+          done: Promise.resolve({ stopReason: "completed", summary: "spy-done" }),
+          requestCancel: () => undefined,
+          confirmStop: async () => ({
+            confirmed: true,
+            cancelSent: false,
+            method: "already_exited",
+            exitCode: 0,
+            exitSignal: null,
+            confirmedAt: new Date().toISOString(),
+          }),
+        };
+      },
+    };
+    registry.register(promptSpyAdapter);
+    store.upsertExecutorConfig({
+      executorId: "prompt-spy",
+      displayName: "Prompt Spy",
+      capabilities: promptSpyAdapter.capabilities,
+    });
+
     const qTask = (
       await runtime.createAndStartTask({
         projectId: project.id,
@@ -638,7 +701,7 @@ test("M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07", asyn
       pendingAfterRestart.map((x) => x.text),
       ["Step A", "Step B"]
     );
-    // If dispatch fails (flaky-start throws), pending supplements MUST remain intact for retry!
+    // 1. If resume dispatch fails, pending supplements MUST remain intact!
     shouldThrowStart = true;
     await assert.rejects(
       () => runtime2.handoffOrResumeTask(qTask.id, { executorId: "flaky-start" }),
@@ -647,12 +710,37 @@ test("M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07", asyn
     assert.deepEqual(
       runtime2.getQueuedSupplements(qTask.id).map((x) => x.text),
       ["Step A", "Step B"],
-      "Failed dispatch MUST NOT lose queued supplements"
+      "Failed resume dispatch MUST NOT lose queued supplements"
     );
-    // Retrying with working executor consumes them in order exactly once
-    await runtime2.handoffOrResumeTask(qTask.id, { executorId: "mock-exec" });
+    // 2. CR-07 re-audit counterexample: If INTERRUPT append fails (throwing adapter or unknown executor), A & B MUST remain pending!
+    await assert.rejects(
+      () =>
+        runtime2.appendInstruction(qTask.id, {
+          text: "Urgent Interrupt C",
+          mode: "interrupt",
+          executorId: "flaky-start",
+          addAsConstraint: false,
+        }),
+      /spawn failed/
+    );
+    assert.deepEqual(
+      runtime2.getQueuedSupplements(qTask.id).map((x) => x.text),
+      ["Step A", "Step B"],
+      "Failed interrupt MUST NOT prematurely supersede queued supplements"
+    );
+    // 3. Resuming with working executor consumes A & B exactly once (not duplicated in Next Step)
+    await runtime2.handoffOrResumeTask(qTask.id, { executorId: "prompt-spy", forceFreshSession: true });
     await waitForStatus(store, qTask.id, ["ready_for_review"]);
     assert.equal(runtime2.getQueuedSupplements(qTask.id).length, 0);
+    const firstResumePrompt = capturedPrompts[0] ?? "";
+    assert.equal(firstResumePrompt.split("Step B").length - 1, 1, "Step B must appear ONCE in prompt, not duplicated in Next Step");
+
+    // 4. Subsequent fresh handoff with NO new instruction MUST NOT repeat consumed Step A / Step B
+    await runtime2.handoffOrResumeTask(qTask.id, { executorId: "prompt-spy", forceFreshSession: true });
+    await waitForStatus(store, qTask.id, ["ready_for_review"]);
+    const secondResumePrompt = capturedPrompts[1] ?? "";
+    assert.equal(secondResumePrompt.includes("Step A"), false, "Consumed Step A must not repeat on later handoff");
+    assert.equal(secondResumePrompt.includes("Step B"), false, "Consumed Step B must not repeat on later handoff");
     runtime2.completeTask(qTask.id);
   } finally {
     await runtime.shutdownAll();
@@ -842,6 +930,44 @@ test("CR-04 (Chinese Control Intent), CR-06 (Clear Assistant Cache) & Real Proce
       text: "清空后的新对话",
     });
     assert.equal(recordedBrainTurns[recordedBrainTurns.length - 1].length, 0, "Cleared scope MUST NOT leak old turns into brain");
+
+    // CR-06 re-audit counterexample: Global clear (no projectId) MUST invalidate a brand-new project's VERY FIRST in-flight request!
+    const repoDir2 = join(baseDir, "repo-brand-new");
+    createRepo(repoDir2);
+    const projNew = (
+      await callApi("POST", "/api/projects", {
+        name: "brand-new-proj",
+        rootPath: repoDir2,
+        defaultExecutorId: "proc-exec",
+      })
+    ).json.project;
+
+    holdBrainReply = null;
+    const brandNewInflight = callApi("POST", "/api/commands", {
+      idempotencyKey: "cr06-global-first-inflight",
+      projectId: projNew.id,
+      source: "assistant",
+      scopeLabel: "brand-new-proj",
+      text: "INFLIGHT_BEFORE_CLEAR",
+    });
+    while (!holdBrainReply) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    // Global clear (without projectId) while brand-new project's first request is still in flight
+    await callApi("DELETE", "/api/assistant/messages");
+    holdBrainReply();
+    await brandNewInflight;
+
+    const brandNewSaved = await callApi("GET", `/api/assistant/messages?projectId=${projNew.id}`);
+    assert.equal(brandNewSaved.json.messages.length, 0, "Global clear MUST block brand-new project's first in-flight SQLite write");
+    await callApi("POST", "/api/commands", {
+      idempotencyKey: "cr06-brand-new-next",
+      projectId: projNew.id,
+      source: "assistant",
+      scopeLabel: "brand-new-proj",
+      text: "全局清空后的下一句",
+    });
+    assert.equal(recordedBrainTurns[recordedBrainTurns.length - 1].length, 0, "Global clear MUST also block in-memory cache leak");
 
     // --- CR-04 + Real Process-Group T03: Chinese "暂停"/"继续"/"取消" + multi-candidate disambiguation ---
     const taskA = (

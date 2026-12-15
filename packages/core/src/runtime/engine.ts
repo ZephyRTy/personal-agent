@@ -74,14 +74,32 @@ export interface QueuedSupplement {
 export type VerifyKind = "typecheck" | "test" | "build" | "custom";
 
 export function classifyVerifyCommand(command: string): VerifyKind {
-  const c = command.trim().toLowerCase();
-  if (/(^|\s)(npm run test|npm test|pnpm test|yarn test|vitest|jest|pytest|go test|cargo test|node\s+.*--test)\b/.test(c)) {
+  const trimmed = command.trim();
+  if (!trimmed) return "custom";
+  // M1-04: Reject shell chaining, redirection, command substitution, pipes, or multiline scripts as "custom"
+  if (/[;&|><`\n]|\$\(/.test(trimmed)) {
+    return "custom";
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    /^(?:npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|npx\s+(?:vitest|jest)|vitest|jest|pytest|go\s+test|cargo\s+test|node\s+(?:--[^\s]+\s+)*--test)(?:\s+.*)?$/.test(
+      lower
+    )
+  ) {
     return "test";
   }
-  if (/(typecheck|tsc\b|mypy|pyright|cargo check)/.test(c)) {
+  if (
+    /^(?:npm\s+run\s+typecheck|pnpm\s+(?:run\s+)?typecheck|yarn\s+(?:run\s+)?typecheck|npx\s+tsc|tsc|mypy|pyright|cargo\s+check)(?:\s+.*)?$/.test(
+      lower
+    )
+  ) {
     return "typecheck";
   }
-  if (/(npm run build|pnpm build|yarn build|vite build|cargo build|go build)/.test(c)) {
+  if (
+    /^(?:npm\s+run\s+build|pnpm\s+(?:run\s+)?build|yarn\s+(?:run\s+)?build|vite\s+build|cargo\s+build|go\s+build)(?:\s+.*)?$/.test(
+      lower
+    )
+  ) {
     return "build";
   }
   return "custom";
@@ -467,6 +485,10 @@ export class TaskRuntimeEngine {
 
         // Automatically capture initial review snapshot when task finishes cleanly with a worktree
         if (nextStatus === "ready_for_review") {
+          // CR-07: Clear any consumed transient nextStep once a run finishes cleanly
+          if (currentTask?.nextStep) {
+            this.store.updateTaskBrief(taskId, { nextStep: null });
+          }
           const freshTask = this.store.getTask(taskId);
           if (freshTask?.worktreePath && freshTask.targetBranch && freshTask.baseCommit) {
             try {
@@ -695,14 +717,16 @@ export class TaskRuntimeEngine {
       };
     }
 
-    // Interrupting explicitly supersedes any previously queued follow-ups
-    const supersededQueuedCount = this.store.supersedePendingSupplements(taskId);
+    // CR-07: Only mark previously queued items as superseded AFTER the new interrupt run succeeds!
+    // If dispatch fails (e.g. startup error or invalid/disabled executor), A & B stay intact in `pending`.
+    const pendingIdsToSupersede = this.store.listPendingSupplements(taskId).map((p) => p.id);
     const run = await this.handoffOrResumeTask(taskId, {
       executorId: opts.executorId,
       modelId: opts.modelId,
       additionalInstruction: opts.text,
       permLevelOverride: effectivePermOverride,
     });
+    const supersededQueuedCount = this.store.supersedeSupplementsByIds(pendingIdsToSupersede);
     return {
       task: this.store.getTask(taskId)!,
       run,
@@ -894,7 +918,12 @@ export class TaskRuntimeEngine {
     }
 
     const wt = this.getWorktreeRef(task);
-    const result = this.worktrees.applyReviewedSnapshot(project.rootPath, wt, snapshot.candidateTreeHash);
+    const result = this.worktrees.applyReviewedSnapshot(
+      project.rootPath,
+      wt,
+      snapshot.candidateTreeHash,
+      snapshot.worktreeHead
+    );
 
     if (!result.applied) {
       const mergeStatus = result.reason === "apply_conflict" ? "conflict" : "rejected_stale";
@@ -931,7 +960,8 @@ export class TaskRuntimeEngine {
       project.rootPath,
       wt,
       snapshot.candidateTreeHash,
-      commitMessage ?? `feat(${task.id}): ${task.title}`
+      commitMessage ?? `feat(${task.id}): ${task.title}`,
+      snapshot.worktreeHead
     );
 
     if (!result.merged) {
@@ -1042,6 +1072,7 @@ export class TaskRuntimeEngine {
 
     // Write FULL untrimmed output into verification_log artifact file
     const fullLogContent = [
+      `source=harness_exec`,
       `kind=${verifyKind}`,
       `command=${command}`,
       `exit_code=${execRes.exitCode}`,
@@ -1069,6 +1100,7 @@ export class TaskRuntimeEngine {
       : combinedOutput;
 
     const evidenceSummary = [
+      `source=harness_exec`,
       `kind=${verifyKind}`,
       `command=${command}`,
       `exit_code=${execRes.exitCode}`,
@@ -1195,7 +1227,7 @@ export class TaskRuntimeEngine {
     if (task.completedItems.length > 0) {
       lines.push("Completed Items:\n" + task.completedItems.map((c) => `- ${c}`).join("\n"));
     }
-    if (task.nextStep) {
+    if (task.nextStep && task.nextStep !== additionalInstruction && !additionalInstruction?.includes(task.nextStep)) {
       lines.push(`Next Step: ${task.nextStep}`);
     }
     if (task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {

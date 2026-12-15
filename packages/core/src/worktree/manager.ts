@@ -93,19 +93,20 @@ export interface SafeApplyResult {
   changedFiles?: string[];
 }
 
-function parsePorcelainPaths(porcelainOutput: string): Set<string> {
+/** Parses NUL-delimited `git status --porcelain -z` paths without octal-escaping UTF-8 filenames. */
+function parsePorcelainZPaths(rawBuf: Buffer): Set<string> {
   const out = new Set<string>();
-  for (const line of porcelainOutput.split("\n")) {
-    if (!line) continue;
-    const rawPath = line.slice(3).trim();
-    if (!rawPath) continue;
-    // Handle rename lines "old -> new"
-    const arrow = rawPath.indexOf(" -> ");
-    if (arrow >= 0) {
-      out.add(rawPath.slice(0, arrow));
-      out.add(rawPath.slice(arrow + 4));
-    } else {
-      out.add(rawPath);
+  const tokens = rawBuf.toString("utf8").split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const status = entry.slice(0, 2);
+    const path1 = entry.slice(3);
+    if (path1) out.add(path1);
+    // In `-z` format, renames/copies (`R` or `C`) emit a second NUL-delimited original path token
+    if ((status[0] === "R" || status[0] === "C" || status[1] === "R" || status[1] === "C") && i + 1 < tokens.length) {
+      const path2 = tokens[++i];
+      if (path2) out.add(path2);
     }
   }
   return out;
@@ -170,11 +171,14 @@ export class WorktreeManager {
       git(wt.worktreePath, ["add", "-A"], tempEnv);
       const candidateTreeHash = git(wt.worktreePath, ["write-tree"], tempEnv);
 
-      // M1-03: Use gitRaw so trailing spaces, blank lines, and missing EOF newlines are never stripped!
+      // M1-03 + UTF-8 filenames: Use gitRaw + `-z` so trailing spaces & non-ASCII paths are never mangled
       const fullDiffBytes = gitRaw(wt.worktreePath, ["diff", "--binary", wt.baseCommit, candidateTreeHash]);
       const fullDiff = fullDiffBytes.toString("utf8");
-      const nameOnly = git(wt.worktreePath, ["diff", "--name-only", wt.baseCommit, candidateTreeHash]);
-      const changedFiles = nameOnly ? nameOnly.split("\n").filter(Boolean) : [];
+      const nameOnlyRaw = gitRaw(wt.worktreePath, ["diff", "--name-only", "-z", wt.baseCommit, candidateTreeHash]);
+      const changedFiles = nameOnlyRaw
+        .toString("utf8")
+        .split("\0")
+        .filter(Boolean);
 
       return {
         targetBranch: wt.targetBranch,
@@ -232,32 +236,82 @@ export class WorktreeManager {
   }
 
   /**
-   * Codex-style Apply (M1-03 hardened):
-   * Verifies snapshot invariants, writes raw untrimmed binary patch bytes, checks with `git apply --check`,
-   * applies cleanly without creating a commit, and verifies byte-for-byte fidelity on clean target files.
+   * M1-02 Shared Pre-Delivery Guard used by BOTH `applyReviewedSnapshot` and `mergeReviewedSnapshot`:
+   * Locks target branch, task worktree branch (non-detached), reviewed worktreeHead, and candidateTreeHash.
    */
-  applyReviewedSnapshot(
+  private verifyDeliveryPreconditions(
     repoDir: string,
     wt: WorktreeRef,
-    expectedCandidateTreeHash: string
-  ): SafeApplyResult {
+    expectedCandidateTreeHash: string,
+    expectedWorktreeHead: string | undefined,
+    opts: { requireCleanTargetRepo: boolean }
+  ): { ok: true; live: CapturedSnapshot } | { ok: false; reason: MergeFailureReason; detail: string } {
     const currentBranch = this.getCurrentBranchOrNull(repoDir);
     if (currentBranch !== wt.targetBranch) {
       return {
-        applied: false,
+        ok: false,
         reason: "target_branch_changed",
         detail: `Target repo branch changed from '${wt.targetBranch}' to '${currentBranch ?? "DETACHED"}'.`,
       };
     }
 
+    const wtCurrentBranch = this.getCurrentBranchOrNull(wt.worktreePath);
+    if (wtCurrentBranch !== wt.worktreeBranch) {
+      return {
+        ok: false,
+        reason: "worktree_branch_changed",
+        detail: `Task worktree branch changed from '${wt.worktreeBranch}' to '${wtCurrentBranch ?? "DETACHED"}'.`,
+      };
+    }
+
+    if (opts.requireCleanTargetRepo) {
+      const repoStatus = git(repoDir, ["status", "--porcelain"]);
+      if (repoStatus) {
+        return {
+          ok: false,
+          reason: "target_repo_dirty",
+          detail: `Target repo has uncommitted changes:\n${repoStatus}`,
+        };
+      }
+    }
+
     const live = this.captureCandidateSnapshot(wt);
+    if (expectedWorktreeHead && live.worktreeHead !== expectedWorktreeHead) {
+      return {
+        ok: false,
+        reason: "candidate_changed_since_review",
+        detail: `Worktree HEAD changed since preview (reviewed=${expectedWorktreeHead}, live=${live.worktreeHead}).`,
+      };
+    }
     if (live.candidateTreeHash !== expectedCandidateTreeHash) {
       return {
-        applied: false,
+        ok: false,
         reason: "candidate_changed_since_review",
         detail: `Worktree candidate changed since preview (reviewed=${expectedCandidateTreeHash}, live=${live.candidateTreeHash}).`,
       };
     }
+
+    return { ok: true, live };
+  }
+
+  /**
+   * Codex-style Apply (M1-02 + M1-03 hardened):
+   * Shares the same pre-delivery branch/HEAD/tree guard as merge, writes raw untrimmed binary patch bytes,
+   * checks with `git apply --check`, applies without auto-committing, and verifies byte-for-byte fidelity.
+   */
+  applyReviewedSnapshot(
+    repoDir: string,
+    wt: WorktreeRef,
+    expectedCandidateTreeHash: string,
+    expectedWorktreeHead?: string
+  ): SafeApplyResult {
+    const check = this.verifyDeliveryPreconditions(repoDir, wt, expectedCandidateTreeHash, expectedWorktreeHead, {
+      requireCleanTargetRepo: false,
+    });
+    if (!check.ok) {
+      return { applied: false, reason: check.reason, detail: check.detail };
+    }
+    const { live } = check;
 
     if (live.changedFiles.length === 0 || live.fullDiffBytes.length === 0) {
       return {
@@ -267,9 +321,9 @@ export class WorktreeManager {
       };
     }
 
-    // Track any pre-existing unrelated dirty files in target repo before applying
-    const preDirtyRaw = gitRaw(repoDir, ["status", "--porcelain"]).toString("utf8");
-    const preDirtyPaths = parsePorcelainPaths(preDirtyRaw);
+    // Track any pre-existing unrelated dirty files in target repo using `-z` (UTF-8 safe)
+    const preDirtyBuf = gitRaw(repoDir, ["status", "--porcelain", "-z"]);
+    const preDirtyPaths = parsePorcelainZPaths(preDirtyBuf);
 
     const patchFile = join(
       tmpdir(),
@@ -290,7 +344,7 @@ export class WorktreeManager {
 
       git(repoDir, ["apply", "--whitespace=nowarn", patchFile]);
 
-      // M1-03 Byte-fidelity check on every changed file that had no pre-existing local edits
+      // M1-03 Byte-fidelity check on every changed file (including UTF-8 filenames) without pre-existing local edits
       for (const relPath of live.changedFiles) {
         if (preDirtyPaths.has(relPath)) continue;
         const targetAbs = join(repoDir, relPath);
@@ -339,49 +393,20 @@ export class WorktreeManager {
 
   /**
    * F03 + M1-02: Verifies target branch, worktree branch identity (non-detached, unswitched),
-   * target cleanliness, and candidateTreeHash before committing and merging the exact verified commit SHA.
+   * target cleanliness, reviewed worktreeHead, and candidateTreeHash before committing and merging.
    */
   mergeReviewedSnapshot(
     repoDir: string,
     wt: WorktreeRef,
     expectedCandidateTreeHash: string,
-    commitMessage: string
+    commitMessage: string,
+    expectedWorktreeHead?: string
   ): SafeMergeResult {
-    const currentBranch = this.getCurrentBranchOrNull(repoDir);
-    if (currentBranch !== wt.targetBranch) {
-      return {
-        merged: false,
-        reason: "target_branch_changed",
-        detail: `Target repo branch changed from '${wt.targetBranch}' to '${currentBranch ?? "DETACHED"}'.`,
-      };
-    }
-
-    // M1-02: Guard against task worktree branch switches or detached HEAD
-    const wtCurrentBranch = this.getCurrentBranchOrNull(wt.worktreePath);
-    if (wtCurrentBranch !== wt.worktreeBranch) {
-      return {
-        merged: false,
-        reason: "worktree_branch_changed",
-        detail: `Task worktree branch changed from '${wt.worktreeBranch}' to '${wtCurrentBranch ?? "DETACHED"}'.`,
-      };
-    }
-
-    const repoStatus = git(repoDir, ["status", "--porcelain"]);
-    if (repoStatus) {
-      return {
-        merged: false,
-        reason: "target_repo_dirty",
-        detail: `Target repo has uncommitted changes:\n${repoStatus}`,
-      };
-    }
-
-    const live = this.captureCandidateSnapshot(wt);
-    if (live.candidateTreeHash !== expectedCandidateTreeHash) {
-      return {
-        merged: false,
-        reason: "candidate_changed_since_review",
-        detail: `Worktree candidate changed since preview (reviewed=${expectedCandidateTreeHash}, live=${live.candidateTreeHash}).`,
-      };
+    const check = this.verifyDeliveryPreconditions(repoDir, wt, expectedCandidateTreeHash, expectedWorktreeHead, {
+      requireCleanTargetRepo: true,
+    });
+    if (!check.ok) {
+      return { merged: false, reason: check.reason, detail: check.detail };
     }
 
     const wtStatus = git(wt.worktreePath, ["status", "--porcelain"]);

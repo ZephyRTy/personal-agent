@@ -197,9 +197,16 @@ export function App() {
         return;
       }
 
-      const taskIdToReload = overrideTaskId !== undefined ? overrideTaskId : selectedTaskIdRef.current;
+      // CR-08: Background refresh callbacks (e.g. Verify on old task A finishing after switching to B)
+      // MUST NEVER hijack `selectedTaskId` or overwrite `taskDetailGuard`!
+      const currentSelectedId = selectedTaskIdRef.current;
+      if (overrideTaskId !== undefined && overrideTaskId !== null && overrideTaskId !== currentSelectedId) {
+        return;
+      }
+      const taskIdToReload = overrideTaskId === null ? null : currentSelectedId;
       if (taskIdToReload) {
-        const token = taskDetailGuard.current.begin(taskIdToReload);
+        const token = taskDetailGuard.current.beginIfActive(taskIdToReload);
+        if (!token) return;
         const det = await c.getTaskDetail(taskIdToReload).catch(() => null);
         // CR-08: Discard stale background refresh if user switched to another task mid-flight
         if (!taskDetailGuard.current.isCurrent(token)) {

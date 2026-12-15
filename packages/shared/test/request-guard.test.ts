@@ -35,4 +35,12 @@ test("CR-08: createLatestRequestGuard deterministically discards out-of-order la
   const tokC = guard.begin("task-C");
   guard.setActiveKey(null);
   assert.equal(guard.isCurrent(tokC), false);
+
+  // CR-08 re-audit counterexample: late callback from inactive Task A (e.g. Verify finishing after switch to B)
+  // MUST NOT hijack activeKey or invalidate Task B's live token!
+  const tokLiveB = guard.begin("task-B");
+  const lateRefreshA = guard.beginIfActive("task-A");
+  assert.equal(lateRefreshA, null, "Inactive Task A callback must be refused");
+  assert.equal(guard.getActiveKey(), "task-B", "Active key must stay on Task B");
+  assert.equal(guard.isCurrent(tokLiveB), true, "Task B token must remain valid");
 });

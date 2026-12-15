@@ -40,20 +40,22 @@ export function friendlyVerificationLabel(
 ): string {
   const kindMatch = evidence?.match(/^kind=(\w+)/m)?.[1];
   const cmdMatch = evidence?.match(/^command=(.+)$/m)?.[1]?.trim();
+  const sourceMatch = evidence?.match(/^source=(\w+)/m)?.[1];
   const changedDuring = Boolean(evidence?.includes("校验期间工作区文件发生变化"));
 
   if (status === "verified_pass") {
     if (kindMatch === "test") return "测试已通过";
     if (kindMatch === "typecheck") return "类型检查已通过（未运行单测）";
     if (kindMatch === "build") return "构建校验已通过（未运行单测）";
+    if (kindMatch === "custom" && cmdMatch) return `自定义命令已通过（${cmdMatch}）`;
     if (cmdMatch) return `校验已通过（${cmdMatch}）`;
-    return "指定校验已通过";
+    return sourceMatch === "harness_exec" ? "指定校验已通过" : "校验状态待确认";
   }
   if (status === "failed") {
     if (kindMatch === "test") return "测试未通过，请查看详情";
     if (kindMatch === "typecheck") return "类型检查未通过，请查看详情";
     if (kindMatch === "build") return "构建校验未通过，请查看详情";
-    return cmdMatch ? `校验未通过（${cmdMatch}）` : "校验未通过，请查看详情";
+    return cmdMatch ? `自定义命令未通过（${cmdMatch}）` : "校验未通过，请查看详情";
   }
   if (changedDuring) return "校验期间文件有变化，请重新校验";
   return "尚未运行校验";

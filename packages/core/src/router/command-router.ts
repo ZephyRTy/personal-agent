@@ -148,6 +148,7 @@ export class CommandRouter {
   private readonly brain?: AssistantBrain;
   private recentTurnsByScope = new Map<string, Array<{ role: "user" | "assistant"; text: string }>>();
   private scopeEpoch = new Map<string, number>();
+  private globalClearEpoch = 0;
 
   constructor(runtime: TaskRuntimeEngine, directLlm?: DirectLlmAdapter, brain?: AssistantBrain) {
     this.runtime = runtime;
@@ -155,21 +156,19 @@ export class CommandRouter {
     this.brain = brain;
   }
 
-  private getScopeEpoch(scopeKey: string): number {
-    return this.scopeEpoch.get(scopeKey) ?? 0;
+  private getScopeEpoch(scopeKey: string): string {
+    return `${this.globalClearEpoch}:${this.scopeEpoch.get(scopeKey) ?? 0}`;
   }
 
-  getScopeEpochForProject(projectId?: string | null): number {
+  getScopeEpochForProject(projectId?: string | null): string {
     return this.getScopeEpoch(projectId ?? "__global__");
   }
 
-  /** CR-06: Synchronously invalidates in-memory conversation cache and bumps epoch to block stale in-flight writes. */
+  /** CR-06: Synchronously invalidates in-memory conversation cache and bumps global or per-scope epoch. */
   clearScopeHistory(projectId?: string | null): void {
     if (projectId === undefined) {
-      for (const k of this.recentTurnsByScope.keys()) {
-        this.scopeEpoch.set(k, (this.scopeEpoch.get(k) ?? 0) + 1);
-      }
-      this.scopeEpoch.set("__global__", (this.scopeEpoch.get("__global__") ?? 0) + 1);
+      // Global clear invalidates EVERY scope, including brand-new projects whose first request is still in flight!
+      this.globalClearEpoch += 1;
       this.recentTurnsByScope.clear();
       return;
     }
@@ -203,7 +202,7 @@ export class CommandRouter {
     return turns;
   }
 
-  private recordTurn(scopeKey: string, expectedEpoch: number, userText: string, assistantSummary: string): void {
+  private recordTurn(scopeKey: string, expectedEpoch: string, userText: string, assistantSummary: string): void {
     if (this.getScopeEpoch(scopeKey) !== expectedEpoch) return;
     const turns = this.recentTurnsByScope.get(scopeKey) ?? [];
     turns.push({ role: "user", text: userText.slice(0, 300) });
@@ -559,7 +558,7 @@ export class CommandRouter {
     title: string,
     permLevel: PermissionLevel | undefined,
     scopeKey: string,
-    reqEpoch: number
+    reqEpoch: string
   ): Promise<CommandRouteResult> {
     const initialConstraints = [...(input.constraints ?? [])];
     if (detectReadOnlyConstraint(cleanText) && !initialConstraints.includes(cleanText)) {
