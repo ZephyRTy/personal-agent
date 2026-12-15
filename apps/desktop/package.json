@@ -1,0 +1,7 @@
+{
+  "name": "@personal-agent/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Electron + React desktop workbench for Personal Agent Harness (M1 UI shell)"
+}

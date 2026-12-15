@@ -1,0 +1,25 @@
+{
+  "name": "personal-agent-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -b packages/shared packages/core",
+    "test:shared": "npm --workspace @personal-agent/shared run test",
+    "test:core": "npm --workspace @personal-agent/core run test",
+    "test": "npm run test:shared && npm run test:core",
+    "dev:core": "npm --workspace @personal-agent/core run dev"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.8.3"
+  }
+}

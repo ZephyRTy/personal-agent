@@ -1,0 +1,321 @@
+import { randomBytes } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { WebSocketServer, type WebSocket } from "ws";
+import {
+  CreateProjectInputSchema,
+  HandoffTaskInputSchema,
+  MergeTaskInputSchema,
+  ResolveApprovalInputSchema,
+  SubmitCommandInputSchema,
+  type WsServerMessage,
+} from "@personal-agent/shared";
+import { CommandRouter } from "../router/command-router.ts";
+import { TaskRuntimeEngine } from "../runtime/engine.ts";
+
+export interface CoreDaemonServerOptions {
+  runtime: TaskRuntimeEngine;
+  router: CommandRouter;
+  host?: string;
+  port?: number;
+  authToken?: string;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const raw = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(raw),
+  });
+  res.end(raw);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
+}
+
+export class CoreDaemonServer {
+  public readonly authToken: string;
+  private readonly host: string;
+  private readonly requestedPort: number;
+  private readonly runtime: TaskRuntimeEngine;
+  private readonly router: CommandRouter;
+  private httpServer: Server | null = null;
+  private wss: WebSocketServer | null = null;
+  private clients = new Set<WebSocket>();
+  private unsubEvents: (() => void) | null = null;
+  private unsubStreams: (() => void) | null = null;
+  private boundPort = 0;
+
+  constructor(opts: CoreDaemonServerOptions) {
+    this.runtime = opts.runtime;
+    this.router = opts.router;
+    this.host = opts.host ?? "127.0.0.1";
+    this.requestedPort = opts.port ?? 0;
+    this.authToken = opts.authToken ?? randomBytes(24).toString("hex");
+  }
+
+  get port(): number {
+    return this.boundPort;
+  }
+
+  get baseUrl(): string {
+    return `http://${this.host}:${this.boundPort}`;
+  }
+
+  get wsUrl(): string {
+    return `ws://${this.host}:${this.boundPort}/ws`;
+  }
+
+  async start(): Promise<void> {
+    this.httpServer = createServer((req, res) => {
+      this.handleHttp(req, res).catch((err) => {
+        sendJson(res, 500, { error: err?.message ?? String(err) });
+      });
+    });
+
+    this.wss = new WebSocketServer({ noServer: true });
+
+    this.httpServer.on("upgrade", (req, socket, head) => {
+      const url = new URL(req.url ?? "/", `http://${this.host}`);
+      if (url.pathname !== "/ws") {
+        socket.destroy();
+        return;
+      }
+      const token = url.searchParams.get("token") ?? req.headers.authorization?.replace(/^Bearer\s+/i, "");
+      if (token !== this.authToken) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      this.wss!.handleUpgrade(req, socket, head, (ws) => {
+        this.clients.add(ws);
+        ws.on("close", () => this.clients.delete(ws));
+
+        // T04: Replay missed events after `afterSeq` on reconnect without duplicating tasks
+        const afterSeqParam = Number(url.searchParams.get("afterSeq") ?? "0");
+        const afterSeq = Number.isFinite(afterSeqParam) && afterSeqParam >= 0 ? afterSeqParam : 0;
+        const missed = this.runtime.store.listEventsAfterSeq(afterSeq);
+        let lastSeq = afterSeq;
+        for (const ev of missed) {
+          this.sendWs(ws, { type: "event", event: ev });
+          lastSeq = ev.seq;
+        }
+        this.sendWs(ws, {
+          type: "replay_complete",
+          lastSeq: Math.max(lastSeq, this.runtime.store.getLatestSeq()),
+        });
+      });
+    });
+
+    this.unsubEvents = this.runtime.store.onEvent((event) => {
+      this.broadcast({ type: "event", event });
+    });
+
+    this.unsubStreams = this.runtime.onStreamDelta((delta) => {
+      this.broadcast({
+        type: "stream_delta",
+        taskId: delta.taskId,
+        runId: delta.runId,
+        channel: delta.channel,
+        data: delta.data,
+        timestamp: delta.timestamp,
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      this.httpServer!.once("error", reject);
+      this.httpServer!.listen(this.requestedPort, this.host, () => {
+        const addr = this.httpServer!.address();
+        this.boundPort = typeof addr === "object" && addr ? addr.port : this.requestedPort;
+        resolve();
+      });
+    });
+  }
+
+  private sendWs(ws: WebSocket, msg: WsServerMessage): void {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
+  }
+
+  private broadcast(msg: WsServerMessage): void {
+    const raw = JSON.stringify(msg);
+    for (const ws of this.clients) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(raw);
+      }
+    }
+  }
+
+  private isAuthorized(req: IncomingMessage): boolean {
+    const header = req.headers.authorization;
+    return header === `Bearer ${this.authToken}`;
+  }
+
+  private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? "/", `http://${this.host}`);
+    const method = req.method ?? "GET";
+    const path = url.pathname;
+
+    if (method === "GET" && path === "/health") {
+      sendJson(res, 200, { ok: true, latestSeq: this.runtime.store.getLatestSeq() });
+      return;
+    }
+
+    if (!this.isAuthorized(req)) {
+      sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+
+    try {
+      // Projects
+      if (method === "GET" && path === "/api/projects") {
+        sendJson(res, 200, { projects: this.runtime.store.listProjects() });
+        return;
+      }
+      if (method === "POST" && path === "/api/projects") {
+        const body = CreateProjectInputSchema.parse(await readJsonBody(req));
+        const project = this.runtime.registerProject(body);
+        sendJson(res, 201, { project });
+        return;
+      }
+      const delProj = path.match(/^\/api\/projects\/([^/]+)$/);
+      if (method === "DELETE" && delProj) {
+        const deleted = this.runtime.store.deleteProject(delProj[1]);
+        sendJson(res, deleted ? 200 : 404, { deleted });
+        return;
+      }
+
+      // Executors
+      if (method === "GET" && path === "/api/executors") {
+        sendJson(res, 200, { executors: this.runtime.store.listExecutorConfigs() });
+        return;
+      }
+      const healthExec = path.match(/^\/api\/executors\/([^/]+)\/health$/);
+      if (method === "POST" && healthExec) {
+        const adapter = this.runtime.registry.get(healthExec[1]);
+        if (!adapter) {
+          sendJson(res, 404, { error: `Unknown executor: ${healthExec[1]}` });
+          return;
+        }
+        const health = await adapter.checkHealth();
+        sendJson(res, 200, { health, capabilities: adapter.capabilities });
+        return;
+      }
+
+      // Commands (Single Entry Command Center)
+      if (method === "POST" && path === "/api/commands") {
+        const body = SubmitCommandInputSchema.parse(await readJsonBody(req));
+        const result = await this.router.handleCommand(body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // Tasks
+      if (method === "GET" && path === "/api/tasks") {
+        sendJson(res, 200, { tasks: this.runtime.store.listTasks() });
+        return;
+      }
+      const taskDetail = path.match(/^\/api\/tasks\/([^/]+)$/);
+      if (method === "GET" && taskDetail) {
+        const task = this.runtime.store.getTask(taskDetail[1]);
+        if (!task) {
+          sendJson(res, 404, { error: "Task not found" });
+          return;
+        }
+        sendJson(res, 200, {
+          task,
+          runs: this.runtime.store.listRunsByTask(task.id),
+          approvals: this.runtime.store.listApprovals(task.id),
+          snapshots: this.runtime.store.listReviewSnapshots(task.id),
+          artifacts: this.runtime.store.listArtifacts(task.id),
+          events: this.runtime.store.listEventsByTask(task.id),
+        });
+        return;
+      }
+
+      const taskAction = path.match(/^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|snapshot|merge|discard)$/);
+      if (method === "POST" && taskAction) {
+        const [, taskId, action] = taskAction;
+        if (action === "pause") {
+          const stopEvidence = await this.runtime.pauseTask(taskId);
+          sendJson(res, 200, { task: this.runtime.store.getTask(taskId), stopEvidence });
+          return;
+        }
+        if (action === "cancel") {
+          const stopEvidence = await this.runtime.cancelTask(taskId);
+          sendJson(res, 200, { task: this.runtime.store.getTask(taskId), stopEvidence });
+          return;
+        }
+        if (action === "resume") {
+          const run = await this.runtime.handoffOrResumeTask(taskId, {});
+          sendJson(res, 200, { task: this.runtime.store.getTask(taskId), run });
+          return;
+        }
+        if (action === "handoff") {
+          const body = HandoffTaskInputSchema.parse(await readJsonBody(req));
+          const run = await this.runtime.handoffOrResumeTask(taskId, body);
+          sendJson(res, 200, { task: this.runtime.store.getTask(taskId), run });
+          return;
+        }
+        if (action === "snapshot") {
+          const snap = this.runtime.captureTaskSnapshot(taskId);
+          sendJson(res, 200, snap);
+          return;
+        }
+        if (action === "merge") {
+          const body = MergeTaskInputSchema.parse(await readJsonBody(req));
+          const mergeResult = this.runtime.mergeTaskSnapshot(taskId, body.snapshotId, body.commitMessage);
+          sendJson(res, mergeResult.merged ? 200 : 409, {
+            mergeResult,
+            task: this.runtime.store.getTask(taskId),
+          });
+          return;
+        }
+        if (action === "discard") {
+          this.runtime.discardTaskChanges(taskId);
+          sendJson(res, 200, { task: this.runtime.store.getTask(taskId) });
+          return;
+        }
+      }
+
+      // Approvals
+      const resolveApr = path.match(/^\/api\/approvals\/([^/]+)\/resolve$/);
+      if (method === "POST" && resolveApr) {
+        const body = ResolveApprovalInputSchema.parse(await readJsonBody(req));
+        const out = this.runtime.resolveApproval(resolveApr[1], body);
+        sendJson(res, 200, out);
+        return;
+      }
+
+      sendJson(res, 404, { error: `Route not found: ${method} ${path}` });
+    } catch (err: any) {
+      const status = err?.name === "ZodError" ? 400 : 422;
+      sendJson(res, status, { error: err?.message ?? String(err) });
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.unsubEvents?.();
+    this.unsubStreams?.();
+    for (const ws of this.clients) {
+      ws.close();
+    }
+    this.clients.clear();
+    if (this.wss) {
+      this.wss.close();
+      this.wss = null;
+    }
+    if (this.httpServer) {
+      await new Promise<void>((resolve) => this.httpServer!.close(() => resolve()));
+      this.httpServer = null;
+    }
+  }
+}

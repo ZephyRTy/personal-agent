@@ -1,0 +1,97 @@
+import { z } from "zod";
+import { EventSchema, PermissionLevelSchema, TaskSchema } from "./schemas.ts";
+
+export const SubmitCommandInputSchema = z.object({
+  idempotencyKey: z.string().min(1),
+  text: z.string().min(1),
+  projectId: z.string().optional(),
+  taskId: z.string().optional(),
+  executorId: z.string().optional(),
+  modelId: z.string().optional(),
+  permLevel: PermissionLevelSchema.optional(),
+  constraints: z.array(z.string()).optional(),
+});
+export type SubmitCommandInput = z.infer<typeof SubmitCommandInputSchema>;
+
+export const DisambiguationCandidateSchema = z.object({
+  taskId: z.string(),
+  title: z.string(),
+  status: z.string(),
+  projectId: z.string().nullable(),
+});
+export type DisambiguationCandidate = z.infer<typeof DisambiguationCandidateSchema>;
+
+export const CommandRouteResultSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("task_created"),
+    deduplicated: z.boolean().default(false),
+    task: TaskSchema,
+    runId: z.string().nullable(),
+  }),
+  z.object({
+    action: z.literal("task_appended"),
+    deduplicated: z.boolean().default(false),
+    taskId: z.string(),
+    message: z.string(),
+  }),
+  z.object({
+    action: z.literal("control_executed"),
+    deduplicated: z.boolean().default(false),
+    control: z.enum(["pause", "resume", "cancel"]),
+    taskId: z.string(),
+    status: z.string(),
+  }),
+  z.object({
+    action: z.literal("disambiguation_required"),
+    deduplicated: z.boolean().default(false),
+    prompt: z.string(),
+    candidates: z.array(DisambiguationCandidateSchema),
+  }),
+  z.object({
+    action: z.literal("direct_reply"),
+    deduplicated: z.boolean().default(false),
+    reply: z.string(),
+    executorId: z.string(),
+  }),
+]);
+export type CommandRouteResult = z.infer<typeof CommandRouteResultSchema>;
+
+export const ResolveApprovalInputSchema = z.object({
+  runId: z.string().min(1),
+  decision: z.enum(["allow_once", "reject_once"]),
+  reason: z.string().optional(),
+});
+export type ResolveApprovalInput = z.infer<typeof ResolveApprovalInputSchema>;
+
+export const MergeTaskInputSchema = z.object({
+  snapshotId: z.string().min(1),
+  commitMessage: z.string().optional(),
+});
+export type MergeTaskInput = z.infer<typeof MergeTaskInputSchema>;
+
+export const HandoffTaskInputSchema = z.object({
+  executorId: z.string().min(1),
+  modelId: z.string().optional(),
+  additionalInstruction: z.string().optional(),
+});
+export type HandoffTaskInput = z.infer<typeof HandoffTaskInputSchema>;
+
+export const WsServerMessageSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("event"),
+    event: EventSchema,
+  }),
+  z.object({
+    type: z.literal("stream_delta"),
+    taskId: z.string(),
+    runId: z.string(),
+    channel: z.enum(["thought", "text", "tool_call", "tool_update", "terminal", "diagnostic"]),
+    data: z.record(z.unknown()),
+    timestamp: z.string(),
+  }),
+  z.object({
+    type: z.literal("replay_complete"),
+    lastSeq: z.number().int().nonnegative(),
+  }),
+]);
+export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;

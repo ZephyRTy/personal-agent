@@ -1,0 +1,1048 @@
+import {
+  selectPermissionOption,
+  type Approval,
+  type Artifact,
+  type CreateProjectInput,
+  type EventType,
+  type ExecutorCapabilities,
+  type ExecutorConfig,
+  type HarnessEvent,
+  type MergeStatus,
+  type PermissionDecision,
+  type PermissionLevel,
+  type PermissionOption,
+  type PermissionOutcome,
+  type Project,
+  type ReviewSnapshot,
+  type Run,
+  type RunUsage,
+  type StopEvidence,
+  type Task,
+  type TaskStatus,
+  type VerificationStatus,
+} from "@personal-agent/shared";
+import { createId, nowIso } from "../utils/id.ts";
+import { HarnessDatabase } from "./schema.ts";
+
+type Row = Record<string, any>;
+
+function mapProject(r: Row): Project {
+  return {
+    id: r.id,
+    name: r.name,
+    rootPath: r.root_path,
+    isGitRepo: Boolean(r.is_git_repo),
+    defaultBranch: r.default_branch ?? null,
+    scopePartition: r.scope_partition,
+    defaultExecutorId: r.default_executor_id,
+    defaultPermLevel: r.default_perm_level,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function mapTask(r: Row): Task {
+  return {
+    id: r.id,
+    projectId: r.project_id ?? null,
+    title: r.title,
+    goal: r.goal,
+    constraints: JSON.parse(r.constraints_json || "[]"),
+    completedItems: JSON.parse(r.completed_json || "[]"),
+    nextStep: r.next_step ?? null,
+    status: r.status,
+    permLevel: r.perm_level,
+    targetBranch: r.target_branch ?? null,
+    baseCommit: r.base_commit ?? null,
+    worktreeBranch: r.worktree_branch ?? null,
+    worktreePath: r.worktree_path ?? null,
+    activeRunId: r.active_run_id ?? null,
+    leaseVersion: Number(r.lease_version),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function mapRun(r: Row): Run {
+  return {
+    id: r.id,
+    taskId: r.task_id,
+    leaseVersion: Number(r.lease_version),
+    executorId: r.executor_id,
+    modelId: r.model_id ?? null,
+    externalSessionId: r.external_session_id ?? null,
+    pid: r.pid !== null && r.pid !== undefined ? Number(r.pid) : null,
+    stopState: r.stop_state,
+    stopEvidence: r.stop_evidence_json ? JSON.parse(r.stop_evidence_json) : null,
+    logFilePath: r.log_file_path ?? null,
+    usage: r.usage_json ? JSON.parse(r.usage_json) : null,
+    resultSummary: r.result_summary ?? null,
+    errorMessage: r.error_message ?? null,
+    startedAt: r.started_at,
+    endedAt: r.ended_at ?? null,
+  };
+}
+
+function mapEvent(r: Row): HarnessEvent {
+  return {
+    seq: Number(r.seq),
+    idempotencyKey: r.idempotency_key ?? null,
+    taskId: r.task_id ?? null,
+    runId: r.run_id ?? null,
+    eventType: r.event_type,
+    payload: JSON.parse(r.payload_json || "{}"),
+    createdAt: r.created_at,
+  };
+}
+
+function mapApproval(r: Row): Approval {
+  return {
+    id: r.id,
+    taskId: r.task_id,
+    runId: r.run_id,
+    externalRequestId: r.external_request_id,
+    toolName: r.tool_name,
+    toolSummary: r.tool_summary,
+    toolArgs: JSON.parse(r.tool_args_json || "{}"),
+    options: JSON.parse(r.options_json || "[]"),
+    status: r.status,
+    selectedOptionId: r.selected_option_id ?? null,
+    rejectReason: r.reject_reason ?? null,
+    createdAt: r.created_at,
+    resolvedAt: r.resolved_at ?? null,
+  };
+}
+
+function mapArtifact(r: Row): Artifact {
+  return {
+    id: r.id,
+    taskId: r.task_id,
+    runId: r.run_id ?? null,
+    artifactType: r.artifact_type,
+    version: Number(r.version),
+    filePath: r.file_path,
+    sha256: r.sha256,
+    sizeBytes: Number(r.size_bytes),
+    status: r.status,
+    createdAt: r.created_at,
+  };
+}
+
+function mapReviewSnapshot(r: Row): ReviewSnapshot {
+  return {
+    id: r.id,
+    taskId: r.task_id,
+    runId: r.run_id ?? null,
+    targetBranch: r.target_branch,
+    baseCommit: r.base_commit,
+    worktreeHead: r.worktree_head,
+    candidateTreeHash: r.candidate_tree_hash,
+    changedFiles: JSON.parse(r.changed_files_json || "[]"),
+    diffArtifactId: r.diff_artifact_id ?? null,
+    verificationStatus: r.verification_status,
+    verificationEvidence: r.verification_evidence ?? null,
+    executorSelfReport: r.executor_self_report ?? null,
+    mergeStatus: r.merge_status,
+    mergedCommit: r.merged_commit ?? null,
+    createdAt: r.created_at,
+  };
+}
+
+function mapExecutorConfig(r: Row): ExecutorConfig {
+  return {
+    executorId: r.executor_id,
+    displayName: r.display_name,
+    enabled: Boolean(r.enabled),
+    maxConcurrency: Number(r.max_concurrency),
+    defaultModel: r.default_model ?? null,
+    config: JSON.parse(r.config_json || "{}"),
+    capabilities: JSON.parse(r.capabilities_json),
+    cooldownUntil: r.cooldown_until ?? null,
+    updatedAt: r.updated_at,
+  };
+}
+
+export type EventListener = (event: HarnessEvent) => void;
+
+export class HarnessStore {
+  public readonly database: HarnessDatabase;
+  private listeners = new Set<EventListener>();
+
+  constructor(dbPath: string) {
+    this.database = new HarnessDatabase(dbPath);
+  }
+
+  private get db() {
+    return this.database.db;
+  }
+
+  onEvent(listener: EventListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(event: HarnessEvent): void {
+    for (const fn of this.listeners) {
+      try {
+        fn(event);
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+  }
+
+  close(): void {
+    this.database.close();
+  }
+
+  // ---------- Events ----------
+
+  appendEvent(input: {
+    idempotencyKey?: string | null;
+    taskId?: string | null;
+    runId?: string | null;
+    eventType: EventType;
+    payload: Record<string, unknown>;
+  }): HarnessEvent {
+    const createdAt = nowIso();
+    const res = this.db
+      .prepare(
+        `INSERT INTO events (idempotency_key, task_id, run_id, event_type, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.idempotencyKey ?? null,
+        input.taskId ?? null,
+        input.runId ?? null,
+        input.eventType,
+        JSON.stringify(input.payload),
+        createdAt
+      );
+    const seq = Number(res.lastInsertRowid);
+    const ev: HarnessEvent = {
+      seq,
+      idempotencyKey: input.idempotencyKey ?? null,
+      taskId: input.taskId ?? null,
+      runId: input.runId ?? null,
+      eventType: input.eventType,
+      payload: input.payload,
+      createdAt,
+    };
+    return ev;
+  }
+
+  getEventByIdempotencyKey(key: string): HarnessEvent | null {
+    const row = this.db.prepare(`SELECT * FROM events WHERE idempotency_key = ?`).get(key) as Row | undefined;
+    return row ? mapEvent(row) : null;
+  }
+
+  listEventsAfterSeq(afterSeq: number, limit = 500): HarnessEvent[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?`)
+      .all(afterSeq, limit) as Row[];
+    return rows.map(mapEvent);
+  }
+
+  listEventsByTask(taskId: string, limit = 200): HarnessEvent[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM events WHERE task_id = ? ORDER BY seq ASC LIMIT ?`)
+      .all(taskId, limit) as Row[];
+    return rows.map(mapEvent);
+  }
+
+  getLatestSeq(): number {
+    const row = this.db.prepare(`SELECT MAX(seq) AS max_seq FROM events`).get() as Row | undefined;
+    return row?.max_seq ? Number(row.max_seq) : 0;
+  }
+
+  // ---------- Projects ----------
+
+  createProject(
+    input: CreateProjectInput & { isGitRepo: boolean; defaultBranch: string | null }
+  ): Project {
+    const id = createId("prj");
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO projects
+          (id, name, root_path, is_git_repo, default_branch, scope_partition, default_executor_id, default_perm_level, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.name,
+        input.rootPath,
+        input.isGitRepo ? 1 : 0,
+        input.defaultBranch,
+        input.scopePartition,
+        input.defaultExecutorId,
+        input.defaultPermLevel,
+        ts,
+        ts
+      );
+    return this.getProject(id)!;
+  }
+
+  getProject(id: string): Project | null {
+    const row = this.db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id) as Row | undefined;
+    return row ? mapProject(row) : null;
+  }
+
+  findProjectByName(name: string): Project | null {
+    const row = this.db
+      .prepare(`SELECT * FROM projects WHERE LOWER(name) = LOWER(?)`)
+      .get(name) as Row | undefined;
+    return row ? mapProject(row) : null;
+  }
+
+  listProjects(): Project[] {
+    const rows = this.db.prepare(`SELECT * FROM projects ORDER BY updated_at DESC`).all() as Row[];
+    return rows.map(mapProject);
+  }
+
+  deleteProject(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // ---------- Tasks (Atomic with Events) ----------
+
+  createTaskWithEvent(input: {
+    idempotencyKey?: string;
+    projectId?: string | null;
+    title: string;
+    goal: string;
+    constraints?: string[];
+    permLevel?: PermissionLevel;
+  }): { deduplicated: boolean; task: Task; event: HarnessEvent } {
+    const result = this.database.transaction(() => {
+      if (input.idempotencyKey) {
+        const existing = this.getEventByIdempotencyKey(input.idempotencyKey);
+        if (existing?.taskId) {
+          const existingTask = this.getTask(existing.taskId);
+          if (existingTask) {
+            return { deduplicated: true, task: existingTask, event: existing };
+          }
+        }
+      }
+
+      const id = createId("tsk");
+      const ts = nowIso();
+      this.db
+        .prepare(
+          `INSERT INTO tasks
+            (id, project_id, title, goal, constraints_json, completed_json, next_step, status, perm_level, lease_version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, '[]', NULL, 'queued', ?, 0, ?, ?)`
+        )
+        .run(
+          id,
+          input.projectId ?? null,
+          input.title,
+          input.goal,
+          JSON.stringify(input.constraints ?? []),
+          input.permLevel ?? "worktree_write",
+          ts,
+          ts
+        );
+
+      const ev = this.appendEvent({
+        idempotencyKey: input.idempotencyKey ?? null,
+        taskId: id,
+        eventType: "task_created",
+        payload: { title: input.title, projectId: input.projectId ?? null },
+      });
+      return { deduplicated: false, task: this.getTask(id)!, event: ev };
+    });
+
+    if (!result.deduplicated) {
+      this.emit(result.event);
+    }
+    return result;
+  }
+
+  getTask(id: string): Task | null {
+    const row = this.db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(id) as Row | undefined;
+    return row ? mapTask(row) : null;
+  }
+
+  listTasks(filter?: { status?: TaskStatus; projectId?: string }): Task[] {
+    if (filter?.status && filter?.projectId) {
+      const rows = this.db
+        .prepare(`SELECT * FROM tasks WHERE status = ? AND project_id = ? ORDER BY updated_at DESC`)
+        .all(filter.status, filter.projectId) as Row[];
+      return rows.map(mapTask);
+    }
+    if (filter?.status) {
+      const rows = this.db
+        .prepare(`SELECT * FROM tasks WHERE status = ? ORDER BY updated_at DESC`)
+        .all(filter.status) as Row[];
+      return rows.map(mapTask);
+    }
+    if (filter?.projectId) {
+      const rows = this.db
+        .prepare(`SELECT * FROM tasks WHERE project_id = ? ORDER BY updated_at DESC`)
+        .all(filter.projectId) as Row[];
+      return rows.map(mapTask);
+    }
+    const rows = this.db.prepare(`SELECT * FROM tasks ORDER BY updated_at DESC`).all() as Row[];
+    return rows.map(mapTask);
+  }
+
+  assignWorktree(
+    taskId: string,
+    wt: { targetBranch: string; baseCommit: string; worktreeBranch: string; worktreePath: string }
+  ): Task {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE tasks
+         SET target_branch = ?, base_commit = ?, worktree_branch = ?, worktree_path = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(wt.targetBranch, wt.baseCommit, wt.worktreeBranch, wt.worktreePath, ts, taskId);
+    return this.getTask(taskId)!;
+  }
+
+  clearWorktree(taskId: string, reason: string): { task: Task; event: HarnessEvent } {
+    const res = this.database.transaction(() => {
+      const ts = nowIso();
+      this.db
+        .prepare(`UPDATE tasks SET worktree_path = NULL, worktree_branch = NULL, updated_at = ? WHERE id = ?`)
+        .run(ts, taskId);
+      const ev = this.appendEvent({
+        taskId,
+        eventType: "worktree_cleaned",
+        payload: { reason },
+      });
+      return { task: this.getTask(taskId)!, event: ev };
+    });
+    this.emit(res.event);
+    return res;
+  }
+
+  updateTaskBrief(
+    taskId: string,
+    patch: { constraints?: string[]; completedItems?: string[]; nextStep?: string | null }
+  ): Task {
+    const current = this.getTask(taskId);
+    if (!current) throw new Error(`Task not found: ${taskId}`);
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE tasks SET constraints_json = ?, completed_json = ?, next_step = ?, updated_at = ? WHERE id = ?`
+      )
+      .run(
+        JSON.stringify(patch.constraints ?? current.constraints),
+        JSON.stringify(patch.completedItems ?? current.completedItems),
+        patch.nextStep !== undefined ? patch.nextStep : current.nextStep,
+        ts,
+        taskId
+      );
+    return this.getTask(taskId)!;
+  }
+
+  transitionTaskStatus(
+    taskId: string,
+    status: TaskStatus,
+    payload: Record<string, unknown> = {},
+    runId?: string | null
+  ): { task: Task; event: HarnessEvent } {
+    const res = this.database.transaction(() => {
+      const prev = this.getTask(taskId);
+      if (!prev) throw new Error(`Task not found: ${taskId}`);
+      const ts = nowIso();
+      this.db.prepare(`UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?`).run(status, ts, taskId);
+      const ev = this.appendEvent({
+        taskId,
+        runId: runId ?? prev.activeRunId,
+        eventType: "task_state_changed",
+        payload: { from: prev.status, to: status, ...payload },
+      });
+      return { task: this.getTask(taskId)!, event: ev };
+    });
+    this.emit(res.event);
+    return res;
+  }
+
+  // ---------- Runs & Lease State Machine (Atomic with Events) ----------
+
+  startRun(
+    taskId: string,
+    input: { executorId: string; modelId?: string | null; logFilePath?: string | null }
+  ): { task: Task; run: Run; event: HarnessEvent } {
+    const res = this.database.transaction(() => {
+      const task = this.getTask(taskId);
+      if (!task) throw new Error(`Task not found: ${taskId}`);
+
+      // F02 Guard: refuse starting a new run if an active run is NOT yet confirmed stopped
+      if (task.activeRunId) {
+        const activeRun = this.getRun(task.activeRunId);
+        if (activeRun && activeRun.stopState !== "stop_confirmed") {
+          throw new Error(
+            `Refusing to start run on task ${taskId}: previous run ${activeRun.id} is in stop_state='${activeRun.stopState}' (must be stop_confirmed)`
+          );
+        }
+      }
+
+      const nextLease = task.leaseVersion + 1;
+      const runId = createId("run");
+      const ts = nowIso();
+
+      this.db
+        .prepare(
+          `INSERT INTO runs
+            (id, task_id, lease_version, executor_id, model_id, stop_state, log_file_path, started_at)
+           VALUES (?, ?, ?, ?, ?, 'running', ?, ?)`
+        )
+        .run(runId, taskId, nextLease, input.executorId, input.modelId ?? null, input.logFilePath ?? null, ts);
+
+      this.db
+        .prepare(
+          `UPDATE tasks SET active_run_id = ?, lease_version = ?, status = 'running', updated_at = ? WHERE id = ?`
+        )
+        .run(runId, nextLease, ts, taskId);
+
+      const ev = this.appendEvent({
+        taskId,
+        runId,
+        eventType: "run_started",
+        payload: {
+          executorId: input.executorId,
+          modelId: input.modelId ?? null,
+          leaseVersion: nextLease,
+        },
+      });
+      return { task: this.getTask(taskId)!, run: this.getRun(runId)!, event: ev };
+    });
+    this.emit(res.event);
+    return res;
+  }
+
+  updateRunRuntimeInfo(runId: string, patch: { pid?: number | null; externalSessionId?: string | null }): void {
+    const run = this.getRun(runId);
+    if (!run) return;
+    this.db
+      .prepare(`UPDATE runs SET pid = ?, external_session_id = ? WHERE id = ?`)
+      .run(
+        patch.pid !== undefined ? patch.pid : run.pid,
+        patch.externalSessionId !== undefined ? patch.externalSessionId : run.externalSessionId,
+        runId
+      );
+  }
+
+  markRunStopRequested(runId: string, reason: string): { run: Run; event: HarnessEvent } {
+    const res = this.database.transaction(() => {
+      const run = this.getRun(runId);
+      if (!run) throw new Error(`Run not found: ${runId}`);
+      this.db.prepare(`UPDATE runs SET stop_state = 'stop_requested' WHERE id = ?`).run(runId);
+      const ev = this.appendEvent({
+        taskId: run.taskId,
+        runId,
+        eventType: "cancel_requested",
+        payload: { reason, leaseVersion: run.leaseVersion },
+      });
+      return { run: this.getRun(runId)!, event: ev };
+    });
+    this.emit(res.event);
+    return res;
+  }
+
+  /**
+   * F02 & Lease Guard: Confirms stop and finishes a run atomically.
+   * Rejects stale lease updates so an old run can never overwrite a newer run's task state.
+   */
+  confirmRunStopped(
+    runId: string,
+    input: {
+      stopEvidence: StopEvidence;
+      nextTaskStatus?: TaskStatus;
+      usage?: RunUsage | null;
+      resultSummary?: string | null;
+      errorMessage?: string | null;
+    }
+  ): { appliedToTask: boolean; run: Run; task: Task; events: HarnessEvent[] } {
+    const res = this.database.transaction(() => {
+      const run = this.getRun(runId);
+      if (!run) throw new Error(`Run not found: ${runId}`);
+      const task = this.getTask(run.taskId)!;
+      const ts = nowIso();
+      const newStopState = input.stopEvidence.confirmed ? "stop_confirmed" : "stop_requested";
+
+      this.db
+        .prepare(
+          `UPDATE runs
+           SET stop_state = ?, stop_evidence_json = ?, usage_json = ?, result_summary = ?, error_message = ?, ended_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          newStopState,
+          JSON.stringify(input.stopEvidence),
+          input.usage ? JSON.stringify(input.usage) : run.usage ? JSON.stringify(run.usage) : null,
+          input.resultSummary ?? run.resultSummary,
+          input.errorMessage ?? run.errorMessage,
+          ts,
+          runId
+        );
+
+      // Expire any pending approvals tied to this run (F01)
+      this.db
+        .prepare(`UPDATE approvals SET status = 'expired', resolved_at = ? WHERE run_id = ? AND status = 'pending'`)
+        .run(ts, runId);
+
+      const events: HarnessEvent[] = [];
+      events.push(
+        this.appendEvent({
+          taskId: run.taskId,
+          runId,
+          eventType: "stop_confirmed",
+          payload: {
+            confirmed: input.stopEvidence.confirmed,
+            method: input.stopEvidence.method,
+            cancelSent: input.stopEvidence.cancelSent,
+          },
+        })
+      );
+
+      // Fencing check: only mutate task state if this run still holds the latest lease
+      const isCurrentLease = task.leaseVersion === run.leaseVersion && task.activeRunId === run.id;
+      let appliedToTask = false;
+      if (isCurrentLease) {
+        appliedToTask = true;
+        const nextStatus = input.nextTaskStatus ?? task.status;
+        const clearActive = input.stopEvidence.confirmed ? null : task.activeRunId;
+        this.db
+          .prepare(`UPDATE tasks SET status = ?, active_run_id = ?, updated_at = ? WHERE id = ?`)
+          .run(nextStatus, clearActive, ts, task.id);
+
+        events.push(
+          this.appendEvent({
+            taskId: task.id,
+            runId,
+            eventType: "run_finished",
+            payload: {
+              from: task.status,
+              to: nextStatus,
+              leaseVersion: run.leaseVersion,
+              error: input.errorMessage ?? null,
+            },
+          })
+        );
+      }
+
+      return {
+        appliedToTask,
+        run: this.getRun(runId)!,
+        task: this.getTask(task.id)!,
+        events,
+      };
+    });
+
+    for (const ev of res.events) this.emit(ev);
+    return res;
+  }
+
+  getRun(id: string): Run | null {
+    const row = this.db.prepare(`SELECT * FROM runs WHERE id = ?`).get(id) as Row | undefined;
+    return row ? mapRun(row) : null;
+  }
+
+  listRunsByTask(taskId: string): Run[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM runs WHERE task_id = ? ORDER BY started_at DESC`)
+      .all(taskId) as Row[];
+    return rows.map(mapRun);
+  }
+
+  /**
+   * T04 Daemon Restart Recovery:
+   * Marks any runs left in `running` or `stop_requested` from a previous crashed daemon as paused/needs-check
+   * without silently re-running anything.
+   */
+  recoverInterruptedRunsOnBoot(isGroupAliveFn: (pid: number) => boolean): Task[] {
+    const recovered: Task[] = [];
+    const emitted: HarnessEvent[] = [];
+
+    this.database.transaction(() => {
+      const openRuns = this.db
+        .prepare(`SELECT * FROM runs WHERE ended_at IS NULL`)
+        .all() as Row[];
+      const ts = nowIso();
+
+      for (const raw of openRuns) {
+        const run = mapRun(raw);
+        const alive = run.pid ? isGroupAliveFn(run.pid) : false;
+        const stopState = alive ? "stop_requested" : "stop_confirmed";
+        const evidence: StopEvidence = {
+          confirmed: !alive,
+          pid: run.pid ?? undefined,
+          cancelSent: false,
+          method: alive ? "unconfirmed_alive" : "already_exited",
+          exitCode: null,
+          exitSignal: null,
+          confirmedAt: ts,
+        };
+
+        this.db
+          .prepare(
+            `UPDATE runs SET stop_state = ?, stop_evidence_json = ?, error_message = ?, ended_at = ? WHERE id = ?`
+          )
+          .run(stopState, JSON.stringify(evidence), "Daemon restarted while run was active", ts, run.id);
+
+        this.db
+          .prepare(`UPDATE approvals SET status = 'expired', resolved_at = ? WHERE run_id = ? AND status = 'pending'`)
+          .run(ts, run.id);
+
+        this.db
+          .prepare(
+            `UPDATE tasks SET status = 'paused', active_run_id = ?, updated_at = ? WHERE id = ? AND active_run_id = ?`
+          )
+          .run(alive ? run.id : null, ts, run.taskId, run.id);
+
+        const ev = this.appendEvent({
+          taskId: run.taskId,
+          runId: run.id,
+          eventType: "task_state_changed",
+          payload: {
+            reason: "daemon_restart_recovery",
+            to: "paused",
+            previousProcessAlive: alive,
+          },
+        });
+        emitted.push(ev);
+        const t = this.getTask(run.taskId);
+        if (t) recovered.push(t);
+      }
+    });
+
+    for (const ev of emitted) this.emit(ev);
+    return recovered;
+  }
+
+  // ---------- Approvals (F01 Atomic & Fail-Closed) ----------
+
+  createApproval(input: {
+    taskId: string;
+    runId: string;
+    externalRequestId: string;
+    toolName: string;
+    toolSummary: string;
+    toolArgs: Record<string, unknown>;
+    options: PermissionOption[];
+  }): { approval: Approval; event: HarnessEvent } {
+    const res = this.database.transaction(() => {
+      const id = createId("apr");
+      const ts = nowIso();
+      this.db
+        .prepare(
+          `INSERT INTO approvals
+            (id, task_id, run_id, external_request_id, tool_name, tool_summary, tool_args_json, options_json, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+        )
+        .run(
+          id,
+          input.taskId,
+          input.runId,
+          input.externalRequestId,
+          input.toolName,
+          input.toolSummary,
+          JSON.stringify(input.toolArgs),
+          JSON.stringify(input.options),
+          ts
+        );
+
+      this.db
+        .prepare(`UPDATE tasks SET status = 'needs_input', updated_at = ? WHERE id = ? AND active_run_id = ?`)
+        .run(ts, input.taskId, input.runId);
+
+      const ev = this.appendEvent({
+        taskId: input.taskId,
+        runId: input.runId,
+        eventType: "approval_requested",
+        payload: {
+          approvalId: id,
+          toolName: input.toolName,
+          toolSummary: input.toolSummary,
+          options: input.options,
+        },
+      });
+      return { approval: this.getApproval(id)!, event: ev };
+    });
+    this.emit(res.event);
+    return res;
+  }
+
+  resolveApproval(
+    approvalId: string,
+    input: { runId: string; decision: PermissionDecision; reason?: string }
+  ): { approval: Approval; outcome: PermissionOutcome; event: HarnessEvent } {
+    const res = this.database.transaction(() => {
+      const approval = this.getApproval(approvalId);
+      if (!approval) throw new Error(`Approval not found: ${approvalId}`);
+      const task = this.getTask(approval.taskId)!;
+      const ts = nowIso();
+
+      let outcome: PermissionOutcome;
+      let status: Approval["status"];
+      let selectedOptionId: string | null = null;
+      let rejectReason: string | null = input.reason ?? null;
+
+      if (approval.status !== "pending") {
+        outcome = { outcome: "cancelled", reason: `approval_already_${approval.status}` };
+        return {
+          approval,
+          outcome,
+          event: this.appendEvent({
+            taskId: approval.taskId,
+            runId: approval.runId,
+            eventType: "approval_resolved",
+            payload: { approvalId, ignored: true, reason: outcome.reason },
+          }),
+        };
+      }
+
+      if (approval.runId !== input.runId || task.activeRunId !== approval.runId) {
+        outcome = { outcome: "cancelled", reason: "stale_run_approval_rejected" };
+        status = "expired";
+        rejectReason = outcome.reason;
+      } else {
+        outcome = selectPermissionOption(approval.options, input.decision);
+        if (outcome.outcome === "selected") {
+          selectedOptionId = outcome.optionId;
+          status = input.decision === "allow_once" ? "approved_once" : "rejected";
+        } else {
+          status = "cancelled_fail_closed";
+          rejectReason = outcome.reason;
+        }
+      }
+
+      this.db
+        .prepare(
+          `UPDATE approvals
+           SET status = ?, selected_option_id = ?, reject_reason = ?, resolved_at = ?
+           WHERE id = ?`
+        )
+        .run(status, selectedOptionId, rejectReason, ts, approvalId);
+
+      if (task.activeRunId === approval.runId && task.status === "needs_input") {
+        this.db.prepare(`UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ?`).run(ts, task.id);
+      }
+
+      const ev = this.appendEvent({
+        taskId: approval.taskId,
+        runId: approval.runId,
+        eventType: "approval_resolved",
+        payload: {
+          approvalId,
+          decision: input.decision,
+          status,
+          selectedOptionId,
+          reason: rejectReason,
+        },
+      });
+      return { approval: this.getApproval(approvalId)!, outcome, event: ev };
+    });
+    this.emit(res.event);
+    return res;
+  }
+
+  getApproval(id: string): Approval | null {
+    const row = this.db.prepare(`SELECT * FROM approvals WHERE id = ?`).get(id) as Row | undefined;
+    return row ? mapApproval(row) : null;
+  }
+
+  listApprovals(taskId?: string): Approval[] {
+    const rows = taskId
+      ? (this.db.prepare(`SELECT * FROM approvals WHERE task_id = ? ORDER BY created_at DESC`).all(taskId) as Row[])
+      : (this.db.prepare(`SELECT * FROM approvals ORDER BY created_at DESC`).all() as Row[]);
+    return rows.map(mapApproval);
+  }
+
+  // ---------- Artifacts & Review Snapshots ----------
+
+  createArtifact(input: {
+    taskId: string;
+    runId?: string | null;
+    artifactType: string;
+    filePath: string;
+    sha256: string;
+    sizeBytes: number;
+  }): Artifact {
+    const id = createId("art");
+    const ts = nowIso();
+    const row = this.db
+      .prepare(`SELECT MAX(version) AS max_v FROM artifacts WHERE task_id = ? AND artifact_type = ?`)
+      .get(input.taskId, input.artifactType) as Row | undefined;
+    const version = (row?.max_v ? Number(row.max_v) : 0) + 1;
+
+    this.db
+      .prepare(
+        `INSERT INTO artifacts
+          (id, task_id, run_id, artifact_type, version, file_path, sha256, size_bytes, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'READY', ?)`
+      )
+      .run(id, input.taskId, input.runId ?? null, input.artifactType, version, input.filePath, input.sha256, input.sizeBytes, ts);
+    return this.getArtifact(id)!;
+  }
+
+  getArtifact(id: string): Artifact | null {
+    const row = this.db.prepare(`SELECT * FROM artifacts WHERE id = ?`).get(id) as Row | undefined;
+    return row ? mapArtifact(row) : null;
+  }
+
+  listArtifacts(taskId: string): Artifact[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM artifacts WHERE task_id = ? ORDER BY created_at DESC`)
+      .all(taskId) as Row[];
+    return rows.map(mapArtifact);
+  }
+
+  createReviewSnapshot(input: {
+    taskId: string;
+    runId?: string | null;
+    targetBranch: string;
+    baseCommit: string;
+    worktreeHead: string;
+    candidateTreeHash: string;
+    changedFiles: string[];
+    diffArtifactId?: string | null;
+    verificationStatus?: VerificationStatus;
+    verificationEvidence?: string | null;
+    executorSelfReport?: string | null;
+  }): { snapshot: ReviewSnapshot; event: HarnessEvent } {
+    const res = this.database.transaction(() => {
+      const id = createId("snp");
+      const ts = nowIso();
+      this.db
+        .prepare(
+          `INSERT INTO review_snapshots
+            (id, task_id, run_id, target_branch, base_commit, worktree_head, candidate_tree_hash, changed_files_json, diff_artifact_id, verification_status, verification_evidence, executor_self_report, merge_status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+        )
+        .run(
+          id,
+          input.taskId,
+          input.runId ?? null,
+          input.targetBranch,
+          input.baseCommit,
+          input.worktreeHead,
+          input.candidateTreeHash,
+          JSON.stringify(input.changedFiles),
+          input.diffArtifactId ?? null,
+          input.verificationStatus ?? "unverified",
+          input.verificationEvidence ?? null,
+          input.executorSelfReport ?? null,
+          ts
+        );
+
+      const ev = this.appendEvent({
+        taskId: input.taskId,
+        runId: input.runId ?? null,
+        eventType: "snapshot_captured",
+        payload: {
+          snapshotId: id,
+          targetBranch: input.targetBranch,
+          candidateTreeHash: input.candidateTreeHash,
+          changedFileCount: input.changedFiles.length,
+          verificationStatus: input.verificationStatus ?? "unverified",
+        },
+      });
+      return { snapshot: this.getReviewSnapshot(id)!, event: ev };
+    });
+    this.emit(res.event);
+    return res;
+  }
+
+  updateReviewSnapshotMerge(
+    snapshotId: string,
+    mergeStatus: MergeStatus,
+    mergedCommit?: string | null,
+    detail?: string
+  ): { snapshot: ReviewSnapshot; event: HarnessEvent } {
+    const res = this.database.transaction(() => {
+      const snap = this.getReviewSnapshot(snapshotId);
+      if (!snap) throw new Error(`ReviewSnapshot not found: ${snapshotId}`);
+      this.db
+        .prepare(`UPDATE review_snapshots SET merge_status = ?, merged_commit = ? WHERE id = ?`)
+        .run(mergeStatus, mergedCommit ?? null, snapshotId);
+
+      const ev = this.appendEvent({
+        taskId: snap.taskId,
+        runId: snap.runId,
+        eventType: "merge_attempted",
+        payload: { snapshotId, mergeStatus, mergedCommit: mergedCommit ?? null, detail: detail ?? null },
+      });
+      return { snapshot: this.getReviewSnapshot(snapshotId)!, event: ev };
+    });
+    this.emit(res.event);
+    return res;
+  }
+
+  getReviewSnapshot(id: string): ReviewSnapshot | null {
+    const row = this.db.prepare(`SELECT * FROM review_snapshots WHERE id = ?`).get(id) as Row | undefined;
+    return row ? mapReviewSnapshot(row) : null;
+  }
+
+  listReviewSnapshots(taskId: string): ReviewSnapshot[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM review_snapshots WHERE task_id = ? ORDER BY created_at DESC`)
+      .all(taskId) as Row[];
+    return rows.map(mapReviewSnapshot);
+  }
+
+  // ---------- Executor Configs ----------
+
+  upsertExecutorConfig(input: {
+    executorId: string;
+    displayName: string;
+    enabled?: boolean;
+    maxConcurrency?: number;
+    defaultModel?: string | null;
+    config?: Record<string, unknown>;
+    capabilities: ExecutorCapabilities;
+  }): ExecutorConfig {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO executor_configs
+          (executor_id, display_name, enabled, max_concurrency, default_model, config_json, capabilities_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(executor_id) DO UPDATE SET
+           display_name = excluded.display_name,
+           enabled = excluded.enabled,
+           max_concurrency = excluded.max_concurrency,
+           default_model = excluded.default_model,
+           config_json = excluded.config_json,
+           capabilities_json = excluded.capabilities_json,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        input.executorId,
+        input.displayName,
+        input.enabled === false ? 0 : 1,
+        input.maxConcurrency ?? 2,
+        input.defaultModel ?? null,
+        JSON.stringify(input.config ?? {}),
+        JSON.stringify(input.capabilities),
+        ts
+      );
+    return this.getExecutorConfig(input.executorId)!;
+  }
+
+  setExecutorCooldown(executorId: string, cooldownUntil: string | null): void {
+    this.db
+      .prepare(`UPDATE executor_configs SET cooldown_until = ?, updated_at = ? WHERE executor_id = ?`)
+      .run(cooldownUntil, nowIso(), executorId);
+  }
+
+  getExecutorConfig(executorId: string): ExecutorConfig | null {
+    const row = this.db
+      .prepare(`SELECT * FROM executor_configs WHERE executor_id = ?`)
+      .get(executorId) as Row | undefined;
+    return row ? mapExecutorConfig(row) : null;
+  }
+
+  listExecutorConfigs(): ExecutorConfig[] {
+    const rows = this.db.prepare(`SELECT * FROM executor_configs ORDER BY executor_id ASC`).all() as Row[];
+    return rows.map(mapExecutorConfig);
+  }
+}

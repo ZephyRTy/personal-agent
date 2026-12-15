@@ -1,0 +1,634 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import type {
+  Approval,
+  CreateProjectInput,
+  PermissionDecision,
+  PermissionLevel,
+  PermissionOutcome,
+  Project,
+  ReviewSnapshot,
+  Run,
+  StopEvidence,
+  Task,
+  TaskStatus,
+  VerificationStatus,
+} from "@personal-agent/shared";
+import { HarnessStore } from "../db/store.ts";
+import type { ExecutorRegistry, ExecutorRunHandle, StreamEvent } from "../executors/types.ts";
+import { writeArtifactAtomic } from "../utils/id.ts";
+import { isProcessGroupAlive } from "../utils/process.ts";
+import { inspectGitRepo, WorktreeManager, type SafeMergeResult, type WorktreeRef } from "../worktree/manager.ts";
+
+export interface StreamDeltaMessage {
+  taskId: string;
+  runId: string;
+  channel: StreamEvent["channel"];
+  data: Record<string, unknown>;
+  timestamp: string;
+}
+
+export type StreamDeltaListener = (msg: StreamDeltaMessage) => void;
+
+interface ActiveRunContext {
+  taskId: string;
+  runId: string;
+  executorId: string;
+  handle: ExecutorRunHandle;
+  pendingApprovalResolvers: Map<string, (outcome: PermissionOutcome) => void>;
+}
+
+export interface TaskRuntimeOptions {
+  dataDir: string;
+  store: HarnessStore;
+  registry: ExecutorRegistry;
+  worktreesRoot?: string;
+}
+
+export class TaskRuntimeEngine {
+  public readonly store: HarnessStore;
+  public readonly registry: ExecutorRegistry;
+  public readonly worktrees: WorktreeManager;
+  public readonly artifactsDir: string;
+  public readonly logsDir: string;
+
+  private activeRuns = new Map<string, ActiveRunContext>(); // keyed by taskId
+  private streamListeners = new Set<StreamDeltaListener>();
+
+  constructor(opts: TaskRuntimeOptions) {
+    this.store = opts.store;
+    this.registry = opts.registry;
+    this.artifactsDir = join(opts.dataDir, "artifacts");
+    this.logsDir = join(opts.dataDir, "logs");
+    mkdirSync(this.artifactsDir, { recursive: true });
+    mkdirSync(this.logsDir, { recursive: true });
+    this.worktrees = new WorktreeManager(opts.worktreesRoot ?? join(opts.dataDir, "worktrees"));
+
+    // Seed executor configs & capabilities into SQLite
+    for (const adapter of this.registry.list()) {
+      const existing = this.store.getExecutorConfig(adapter.id);
+      this.store.upsertExecutorConfig({
+        executorId: adapter.id,
+        displayName: adapter.displayName,
+        enabled: existing ? existing.enabled : true,
+        maxConcurrency: existing ? existing.maxConcurrency : 2,
+        defaultModel: existing?.defaultModel ?? adapter.defaultModel,
+        config: existing?.config ?? {},
+        capabilities: adapter.capabilities,
+      });
+    }
+  }
+
+  onStreamDelta(listener: StreamDeltaListener): () => void {
+    this.streamListeners.add(listener);
+    return () => this.streamListeners.delete(listener);
+  }
+
+  private emitStream(msg: StreamDeltaMessage): void {
+    for (const fn of this.streamListeners) {
+      try {
+        fn(msg);
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  /** T04: Recover any interrupted runs on Daemon boot without silently re-running. */
+  recoverOnBoot(): Task[] {
+    return this.store.recoverInterruptedRunsOnBoot((pid) => isProcessGroupAlive(pid));
+  }
+
+  // ---------- Projects ----------
+
+  registerProject(input: CreateProjectInput): Project {
+    const gitInfo = inspectGitRepo(input.rootPath);
+    return this.store.createProject({
+      ...input,
+      isGitRepo: gitInfo.isGitRepo,
+      defaultBranch: gitInfo.defaultBranch,
+    });
+  }
+
+  // ---------- Task Creation & Dispatch ----------
+
+  async createAndStartTask(input: {
+    idempotencyKey?: string;
+    projectId?: string | null;
+    title: string;
+    goal: string;
+    constraints?: string[];
+    executorId?: string;
+    modelId?: string | null;
+    permLevel?: PermissionLevel;
+    autoStart?: boolean;
+  }): Promise<{ deduplicated: boolean; task: Task; run: Run | null }> {
+    const project = input.projectId ? this.store.getProject(input.projectId) : null;
+    const permLevel = input.permLevel ?? project?.defaultPermLevel ?? "worktree_write";
+    const executorId = input.executorId ?? project?.defaultExecutorId ?? "agy-acp";
+
+    const created = this.store.createTaskWithEvent({
+      idempotencyKey: input.idempotencyKey,
+      projectId: project?.id ?? null,
+      title: input.title,
+      goal: input.goal,
+      constraints: input.constraints,
+      permLevel,
+    });
+
+    if (created.deduplicated) {
+      const existingRun = created.task.activeRunId ? this.store.getRun(created.task.activeRunId) : null;
+      return { deduplicated: true, task: created.task, run: existingRun };
+    }
+
+    let task = created.task;
+
+    // F03: Provision isolated Git Worktree when writing to a Git repo
+    if (project && project.isGitRepo && permLevel === "worktree_write") {
+      const wt = this.worktrees.createWorktree(project.rootPath, project.id, task.id);
+      task = this.store.assignWorktree(task.id, wt);
+    }
+
+    if (input.autoStart === false) {
+      return { deduplicated: false, task, run: null };
+    }
+
+    const run = await this.dispatchRun(task.id, {
+      executorId,
+      modelId: input.modelId,
+      prompt: this.buildInitialPrompt(task),
+    });
+
+    return { deduplicated: false, task: this.store.getTask(task.id)!, run };
+  }
+
+  private countActiveRunsForExecutor(executorId: string): number {
+    let count = 0;
+    for (const ctx of this.activeRuns.values()) {
+      if (ctx.executorId === executorId) count++;
+    }
+    return count;
+  }
+
+  async dispatchRun(
+    taskId: string,
+    opts: {
+      executorId: string;
+      modelId?: string | null;
+      prompt: string;
+      resumeSessionId?: string | null;
+    }
+  ): Promise<Run> {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const adapter = this.registry.get(opts.executorId);
+    if (!adapter) throw new Error(`Unknown executor: ${opts.executorId}`);
+
+    if (task.permLevel === "worktree_write" && !adapter.capabilities.worktreeWrite) {
+      throw new Error(
+        `Executor '${adapter.id}' does not declare worktreeWrite capability (cannot run writable task ${taskId})`
+      );
+    }
+
+    const execCfg = this.store.getExecutorConfig(adapter.id);
+    if (execCfg && !execCfg.enabled) {
+      throw new Error(`Executor '${adapter.id}' is disabled`);
+    }
+    if (execCfg?.cooldownUntil && Date.parse(execCfg.cooldownUntil) > Date.now()) {
+      this.store.transitionTaskStatus(taskId, "rate_limited", {
+        executorId: adapter.id,
+        cooldownUntil: execCfg.cooldownUntil,
+      });
+      throw new Error(`Executor '${adapter.id}' is in rate-limit cooldown until ${execCfg.cooldownUntil}`);
+    }
+    if (execCfg && this.countActiveRunsForExecutor(adapter.id) >= execCfg.maxConcurrency) {
+      throw new Error(
+        `Executor '${adapter.id}' reached max concurrency (${execCfg.maxConcurrency})`
+      );
+    }
+
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    const cwd = task.worktreePath ?? project?.rootPath ?? process.cwd();
+    const logFilePath = join(this.logsDir, `${taskId}-${Date.now()}.log`);
+
+    const started = this.store.startRun(taskId, {
+      executorId: adapter.id,
+      modelId: opts.modelId ?? execCfg?.defaultModel ?? adapter.defaultModel,
+      logFilePath,
+    });
+    const run = started.run;
+
+    const pendingApprovalResolvers = new Map<string, (outcome: PermissionOutcome) => void>();
+
+    const handle = await adapter.startRun({
+      taskId,
+      runId: run.id,
+      cwd,
+      prompt: opts.prompt,
+      modelId: run.modelId,
+      permLevel: task.permLevel,
+      resumeSessionId: opts.resumeSessionId,
+      logFilePath,
+      onRuntimeInfo: (info) => {
+        this.store.updateRunRuntimeInfo(run.id, info);
+      },
+      onStream: (ev) => {
+        this.emitStream({
+          taskId,
+          runId: run.id,
+          channel: ev.channel,
+          data: ev.data,
+          timestamp: new Date().toISOString(),
+        });
+      },
+      onDiagnostic: (diag) => {
+        this.store.appendEvent({
+          taskId,
+          runId: run.id,
+          eventType: "upstream_diagnostic",
+          payload: { ...diag },
+        });
+        if (diag.kind === "rate_limited" || diag.kind === "quota_exhausted") {
+          const until = new Date(Date.now() + 60_000).toISOString();
+          this.store.setExecutorCooldown(adapter.id, until);
+        }
+      },
+      onPermissionRequest: async (payload) => {
+        const { approval } = this.store.createApproval({
+          taskId,
+          runId: run.id,
+          externalRequestId: payload.externalRequestId,
+          toolName: payload.toolName,
+          toolSummary: payload.toolSummary,
+          toolArgs: payload.toolArgs,
+          options: payload.options,
+        });
+        return new Promise<PermissionOutcome>((resolve) => {
+          pendingApprovalResolvers.set(approval.id, resolve);
+        });
+      },
+    });
+
+    const ctx: ActiveRunContext = {
+      taskId,
+      runId: run.id,
+      executorId: adapter.id,
+      handle,
+      pendingApprovalResolvers,
+    };
+    this.activeRuns.set(taskId, ctx);
+
+    // Monitor completion asynchronously and enforce confirmed process-group exit
+    handle.done
+      .then(async (result) => {
+        const stopEvidence = await handle.confirmStop();
+        // Cancel any unresolved approval waiters for this run
+        for (const resolver of pendingApprovalResolvers.values()) {
+          resolver({ outcome: "cancelled", reason: "run_ended" });
+        }
+        pendingApprovalResolvers.clear();
+        if (this.activeRuns.get(taskId)?.runId === run.id) {
+          this.activeRuns.delete(taskId);
+        }
+
+        const currentTask = this.store.getTask(taskId);
+        let nextStatus: TaskStatus;
+        if (currentTask?.status === "paused" || currentTask?.status === "cancelled") {
+          nextStatus = currentTask.status;
+        } else if (result.stopReason === "cancelled") {
+          nextStatus = "cancelled";
+        } else if (result.stopReason === "rate_limited") {
+          nextStatus = "rate_limited";
+        } else if (result.stopReason === "failed") {
+          nextStatus = "failed";
+        } else {
+          nextStatus = "ready_for_review";
+        }
+
+        this.store.confirmRunStopped(run.id, {
+          stopEvidence,
+          nextTaskStatus: nextStatus,
+          usage: result.usage ?? null,
+          resultSummary: result.summary || null,
+          errorMessage: result.errorMessage ?? null,
+        });
+
+        // Automatically capture initial review snapshot when task finishes cleanly with a worktree
+        if (nextStatus === "ready_for_review") {
+          const freshTask = this.store.getTask(taskId);
+          if (freshTask?.worktreePath && freshTask.targetBranch && freshTask.baseCommit) {
+            try {
+              this.captureTaskSnapshot(taskId, {
+                runId: run.id,
+                executorSelfReport: result.summary || null,
+              });
+            } catch {
+              // snapshot capture can be retried explicitly via API
+            }
+          }
+        }
+      })
+      .catch(async (err) => {
+        const stopEvidence = await handle.confirmStop();
+        if (this.activeRuns.get(taskId)?.runId === run.id) {
+          this.activeRuns.delete(taskId);
+        }
+        this.store.confirmRunStopped(run.id, {
+          stopEvidence,
+          nextTaskStatus: "failed",
+          errorMessage: err?.message ?? String(err),
+        });
+      });
+
+    return this.store.getRun(run.id)!;
+  }
+
+  // ---------- Approval Resolution (F01) ----------
+
+  resolveApproval(
+    approvalId: string,
+    input: { runId: string; decision: PermissionDecision; reason?: string }
+  ): { approval: Approval; outcome: PermissionOutcome } {
+    const resolved = this.store.resolveApproval(approvalId, input);
+    const ctx = this.activeRuns.get(resolved.approval.taskId);
+    if (ctx && ctx.runId === resolved.approval.runId) {
+      const waiter = ctx.pendingApprovalResolvers.get(approvalId);
+      if (waiter) {
+        ctx.pendingApprovalResolvers.delete(approvalId);
+        waiter(resolved.outcome);
+      }
+    }
+    return { approval: resolved.approval, outcome: resolved.outcome };
+  }
+
+  // ---------- Two-Phase Stop: Pause / Cancel / Handoff (F02 & F04) ----------
+
+  async stopActiveRun(taskId: string, nextStatus: "paused" | "cancelled", reason: string): Promise<StopEvidence | null> {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const ctx = this.activeRuns.get(taskId);
+
+    if (!ctx) {
+      this.store.transitionTaskStatus(taskId, nextStatus, { reason });
+      return null;
+    }
+
+    // Phase 1: mark stop_requested + send cooperative cancel + release any blocked approval waiter
+    this.store.markRunStopRequested(ctx.runId, reason);
+    for (const resolver of ctx.pendingApprovalResolvers.values()) {
+      resolver({ outcome: "cancelled", reason: `task_${nextStatus}` });
+    }
+    ctx.pendingApprovalResolvers.clear();
+    ctx.handle.requestCancel();
+
+    // Phase 2: actively confirm process-group exit before releasing write ownership
+    const stopEvidence = await ctx.handle.confirmStop();
+    if (this.activeRuns.get(taskId)?.runId === ctx.runId) {
+      this.activeRuns.delete(taskId);
+    }
+
+    this.store.confirmRunStopped(ctx.runId, {
+      stopEvidence,
+      nextTaskStatus: nextStatus,
+    });
+    return stopEvidence;
+  }
+
+  async pauseTask(taskId: string, reason = "user_paused"): Promise<StopEvidence | null> {
+    return this.stopActiveRun(taskId, "paused", reason);
+  }
+
+  async cancelTask(taskId: string, reason = "user_cancelled"): Promise<StopEvidence | null> {
+    return this.stopActiveRun(taskId, "cancelled", reason);
+  }
+
+  /**
+   * F04: Resume or hand off a task to any executor using the independent Task Brief + real Worktree diff.
+   * Refuses to proceed unless any previous active run is confirmed stopped.
+   */
+  async handoffOrResumeTask(
+    taskId: string,
+    opts: { executorId?: string; modelId?: string | null; additionalInstruction?: string }
+  ): Promise<Run> {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+
+    if (this.activeRuns.has(taskId)) {
+      const stopEv = await this.pauseTask(taskId, "handoff_requested");
+      if (stopEv && !stopEv.confirmed) {
+        throw new Error(`Cannot hand off task ${taskId}: previous executor process group could not be confirmed stopped.`);
+      }
+    }
+
+    const latestRuns = this.store.listRunsByTask(taskId);
+    const prevRun = latestRuns[0] ?? null;
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    const targetExecutorId = opts.executorId ?? prevRun?.executorId ?? project?.defaultExecutorId ?? "agy-acp";
+    const adapter = this.registry.get(targetExecutorId);
+    if (!adapter) throw new Error(`Unknown executor: ${targetExecutorId}`);
+
+    // Reuse native session ONLY if same executor & adapter declares sessionResume & sessionId exists
+    const canResumeNative =
+      Boolean(prevRun?.externalSessionId) &&
+      prevRun?.executorId === targetExecutorId &&
+      adapter.capabilities.sessionResume;
+
+    const prompt = canResumeNative
+      ? opts.additionalInstruction ?? "Continue the task from where you left off."
+      : this.buildHandoffBrief(this.store.getTask(taskId)!, opts.additionalInstruction);
+
+    if (!canResumeNative) {
+      // Persist handoff brief as an auditable artifact
+      const briefWrite = writeArtifactAtomic(
+        join(this.artifactsDir, taskId, `handoff_brief_${Date.now()}.md`),
+        prompt
+      );
+      this.store.createArtifact({
+        taskId,
+        artifactType: "handoff_brief",
+        ...briefWrite,
+      });
+      this.store.appendEvent({
+        taskId,
+        eventType: "handoff_started",
+        payload: { fromExecutor: prevRun?.executorId ?? null, toExecutor: targetExecutorId },
+      });
+    }
+
+    return this.dispatchRun(taskId, {
+      executorId: targetExecutorId,
+      modelId: opts.modelId,
+      prompt,
+      resumeSessionId: canResumeNative ? prevRun!.externalSessionId : null,
+    });
+  }
+
+  // ---------- Preview Snapshot & Safe Merge (F03) ----------
+
+  private getWorktreeRef(task: Task): WorktreeRef {
+    if (!task.worktreePath || !task.worktreeBranch || !task.targetBranch || !task.baseCommit) {
+      throw new Error(`Task ${task.id} does not have an assigned Git worktree`);
+    }
+    return {
+      taskId: task.id,
+      targetBranch: task.targetBranch,
+      baseCommit: task.baseCommit,
+      worktreeBranch: task.worktreeBranch,
+      worktreePath: task.worktreePath,
+    };
+  }
+
+  captureTaskSnapshot(
+    taskId: string,
+    opts: {
+      runId?: string | null;
+      verificationStatus?: VerificationStatus;
+      verificationEvidence?: string | null;
+      executorSelfReport?: string | null;
+    } = {}
+  ): { snapshot: ReviewSnapshot; fullDiff: string } {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const wt = this.getWorktreeRef(task);
+    const captured = this.worktrees.captureCandidateSnapshot(wt);
+
+    const diffWrite = writeArtifactAtomic(
+      join(this.artifactsDir, taskId, `diff_${captured.candidateTreeHash.slice(0, 12)}.patch`),
+      captured.fullDiff
+    );
+    const diffArtifact = this.store.createArtifact({
+      taskId,
+      runId: opts.runId ?? null,
+      artifactType: "diff_patch",
+      ...diffWrite,
+    });
+
+    const { snapshot } = this.store.createReviewSnapshot({
+      taskId,
+      runId: opts.runId ?? null,
+      targetBranch: captured.targetBranch,
+      baseCommit: captured.baseCommit,
+      worktreeHead: captured.worktreeHead,
+      candidateTreeHash: captured.candidateTreeHash,
+      changedFiles: captured.changedFiles,
+      diffArtifactId: diffArtifact.id,
+      verificationStatus: opts.verificationStatus ?? "unverified",
+      verificationEvidence: opts.verificationEvidence ?? null,
+      executorSelfReport: opts.executorSelfReport ?? null,
+    });
+
+    return { snapshot, fullDiff: captured.fullDiff };
+  }
+
+  mergeTaskSnapshot(taskId: string, snapshotId: string, commitMessage?: string): SafeMergeResult {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (this.activeRuns.has(taskId)) {
+      throw new Error(`Cannot merge task ${taskId} while an executor run is still active`);
+    }
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    if (!project) throw new Error(`Task ${taskId} has no bound project`);
+
+    const snapshot = this.store.getReviewSnapshot(snapshotId);
+    if (!snapshot || snapshot.taskId !== taskId) {
+      throw new Error(`ReviewSnapshot ${snapshotId} not found for task ${taskId}`);
+    }
+
+    const wt = this.getWorktreeRef(task);
+    const result = this.worktrees.mergeReviewedSnapshot(
+      project.rootPath,
+      wt,
+      snapshot.candidateTreeHash,
+      commitMessage ?? `feat(${task.id}): ${task.title}`
+    );
+
+    if (!result.merged) {
+      const mergeStatus = result.reason === "merge_conflict" ? "conflict" : "rejected_stale";
+      this.store.updateReviewSnapshotMerge(snapshot.id, mergeStatus, null, result.detail);
+      return result;
+    }
+
+    // F03: Cleanup worktree ONLY after merge succeeded
+    this.store.updateReviewSnapshotMerge(snapshot.id, "merged", result.mergedCommit ?? null);
+    this.worktrees.removeWorktree(project.rootPath, wt);
+    this.store.clearWorktree(taskId, "merged_cleanly");
+    this.store.transitionTaskStatus(taskId, "archived", {
+      snapshotId: snapshot.id,
+      mergedCommit: result.mergedCommit ?? null,
+    });
+    return result;
+  }
+
+  discardTaskChanges(taskId: string): void {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (this.activeRuns.has(taskId)) {
+      throw new Error(`Stop active run before discarding task ${taskId}`);
+    }
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    if (project && task.worktreePath && task.worktreeBranch) {
+      this.worktrees.removeWorktree(
+        project.rootPath,
+        { taskId: task.id, worktreePath: task.worktreePath, worktreeBranch: task.worktreeBranch },
+        { forceDiscard: true }
+      );
+      this.store.clearWorktree(taskId, "user_discarded");
+    }
+    this.store.transitionTaskStatus(taskId, "cancelled", { reason: "user_discarded" });
+  }
+
+  async shutdownAll(): Promise<void> {
+    const taskIds = Array.from(this.activeRuns.keys());
+    await Promise.all(taskIds.map((id) => this.pauseTask(id, "daemon_shutdown")));
+  }
+
+  // ---------- Prompt Builders ----------
+
+  private buildInitialPrompt(task: Task): string {
+    const lines = [`Task Title: ${task.title}`, `Goal: ${task.goal}`];
+    if (task.constraints.length > 0) {
+      lines.push("Constraints:\n" + task.constraints.map((c) => `- ${c}`).join("\n"));
+    }
+    return lines.join("\n\n");
+  }
+
+  private buildHandoffBrief(task: Task, additionalInstruction?: string): string {
+    const lines = [
+      "You are taking over an existing task in this workspace from a previous run/executor.",
+      `Task Title: ${task.title}`,
+      `Original Goal: ${task.goal}`,
+    ];
+    if (task.constraints.length > 0) {
+      lines.push("Constraints:\n" + task.constraints.map((c) => `- ${c}`).join("\n"));
+    }
+    if (task.completedItems.length > 0) {
+      lines.push("Completed Items:\n" + task.completedItems.map((c) => `- ${c}`).join("\n"));
+    }
+    if (task.nextStep) {
+      lines.push(`Next Step: ${task.nextStep}`);
+    }
+    if (task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
+      try {
+        const snap = this.worktrees.captureCandidateSnapshot({
+          taskId: task.id,
+          targetBranch: task.targetBranch,
+          baseCommit: task.baseCommit,
+          worktreeBranch: task.worktreeBranch,
+          worktreePath: task.worktreePath,
+        });
+        lines.push(
+          `Observed Workspace Changes (verified vs ${snap.baseCommit.slice(0, 8)}): ${
+            snap.changedFiles.length > 0 ? snap.changedFiles.join(", ") : "(no file changes yet)"
+          }`
+        );
+      } catch {
+        // ignore if non-git
+      }
+    }
+    if (additionalInstruction) {
+      lines.push(`New User Instruction: ${additionalInstruction}`);
+    }
+    lines.push("Preserve valid existing changes, verify your work, and report clearly what was verified vs unverified.");
+    return lines.join("\n\n");
+  }
+}

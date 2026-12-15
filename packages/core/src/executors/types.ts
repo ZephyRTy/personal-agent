@@ -1,0 +1,91 @@
+import type {
+  ExecutorCapabilities,
+  PermissionLevel,
+  PermissionOption,
+  PermissionOutcome,
+  RunUsage,
+  StopEvidence,
+} from "@personal-agent/shared";
+
+export interface UpstreamDiagnostic {
+  code?: number;
+  kind: "quota_exhausted" | "rate_limited" | "model_not_found" | "upstream_error";
+  rawLine: string;
+}
+
+export interface StreamEvent {
+  channel: "thought" | "text" | "tool_call" | "tool_update" | "terminal" | "diagnostic";
+  data: Record<string, unknown>;
+}
+
+export interface PermissionCallbackPayload {
+  externalRequestId: string;
+  toolName: string;
+  toolSummary: string;
+  toolArgs: Record<string, unknown>;
+  options: PermissionOption[];
+}
+
+export interface ExecutorRunRequest {
+  taskId: string;
+  runId: string;
+  cwd: string;
+  prompt: string;
+  modelId?: string | null;
+  permLevel: PermissionLevel;
+  resumeSessionId?: string | null;
+  logFilePath: string;
+  timeoutMs?: number;
+  onStream: (event: StreamEvent) => void;
+  onPermissionRequest: (payload: PermissionCallbackPayload) => Promise<PermissionOutcome>;
+  onDiagnostic?: (diag: UpstreamDiagnostic) => void;
+  onRuntimeInfo?: (info: { pid?: number; externalSessionId?: string }) => void;
+}
+
+export interface ExecutorRunResult {
+  stopReason: "completed" | "cancelled" | "failed" | "rate_limited";
+  summary: string;
+  usage?: RunUsage;
+  errorMessage?: string;
+}
+
+export interface ExecutorRunHandle {
+  pid?: number;
+  done: Promise<ExecutorRunResult>;
+  requestCancel: () => void;
+  confirmStop: () => Promise<StopEvidence>;
+}
+
+export interface ExecutorHealth {
+  executorId: string;
+  available: boolean;
+  version?: string;
+  authSummary?: string;
+  quotaSummary?: string;
+  error?: string;
+}
+
+export interface ExecutorAdapter {
+  readonly id: string;
+  readonly displayName: string;
+  readonly defaultModel: string | null;
+  readonly capabilities: ExecutorCapabilities;
+  checkHealth(): Promise<ExecutorHealth>;
+  startRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle>;
+}
+
+export class ExecutorRegistry {
+  private adapters = new Map<string, ExecutorAdapter>();
+
+  register(adapter: ExecutorAdapter): void {
+    this.adapters.set(adapter.id, adapter);
+  }
+
+  get(id: string): ExecutorAdapter | undefined {
+    return this.adapters.get(id);
+  }
+
+  list(): ExecutorAdapter[] {
+    return Array.from(this.adapters.values());
+  }
+}
