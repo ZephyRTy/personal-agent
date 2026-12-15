@@ -1,6 +1,23 @@
-import type { PermissionOption } from "./schemas.ts";
+import type { PermissionLevel, PermissionOption } from "./schemas.ts";
 
 export type PermissionDecision = "allow_once" | "reject_once";
+
+/**
+ * B03: Enforces task permission level as a strict upper bound.
+ * A step/run may narrow `worktree_write` -> `read_only`, but may NEVER widen `read_only` -> `worktree_write`.
+ */
+export function narrowPermissionLevel(
+  taskCeiling: PermissionLevel,
+  requested?: PermissionLevel | null
+): PermissionLevel {
+  if (!requested) return taskCeiling;
+  if (taskCeiling === "read_only" && requested === "worktree_write") {
+    throw new Error(
+      `Permission ceiling violation: cannot widen step permission to 'worktree_write' under 'read_only' task`
+    );
+  }
+  return requested;
+}
 
 export type PermissionOutcome =
   | { outcome: "selected"; optionId: string; matchedKind: string }

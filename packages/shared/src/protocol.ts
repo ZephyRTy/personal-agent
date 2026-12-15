@@ -73,6 +73,8 @@ export const HandoffTaskInputSchema = z.object({
   executorId: z.string().min(1),
   modelId: z.string().optional(),
   additionalInstruction: z.string().optional(),
+  permLevelOverride: PermissionLevelSchema.optional(),
+  forceFreshSession: z.boolean().optional(),
 });
 export type HandoffTaskInput = z.infer<typeof HandoffTaskInputSchema>;
 

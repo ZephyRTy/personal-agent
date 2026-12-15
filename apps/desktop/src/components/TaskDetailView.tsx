@@ -78,6 +78,8 @@ export function TaskDetailView({
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [handoffExec, setHandoffExec] = useState<string>(executors[0]?.executorId ?? "agy-acp");
+  const [handoffReadOnly, setHandoffReadOnly] = useState(false);
+  const [handoffFreshSession, setHandoffFreshSession] = useState(false);
   const [termCmd, setTermCmd] = useState("");
   const [termOutput, setTermOutput] = useState<string[]>([]);
 
@@ -280,7 +282,23 @@ export function TaskDetailView({
               <section className="panel">
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBlockEnd: 10 }}>
                   <h2 style={{ margin: 0, fontSize: "14px" }}>跨执行器交接 / 换订阅续跑</h2>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: "12px", color: "var(--text-secondary)" }}>
+                      <input
+                        type="checkbox"
+                        checked={handoffReadOnly}
+                        onChange={(e) => setHandoffReadOnly(e.target.checked)}
+                      />
+                      收窄为只读
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: "12px", color: "var(--text-secondary)" }}>
+                      <input
+                        type="checkbox"
+                        checked={handoffFreshSession}
+                        onChange={(e) => setHandoffFreshSession(e.target.checked)}
+                      />
+                      独立新会话
+                    </label>
                     <select
                       aria-label="选择交接执行器"
                       className="select-input"
@@ -302,7 +320,11 @@ export function TaskDetailView({
                       disabled={busy !== null || task.status === "archived"}
                       onClick={() =>
                         void runAction("handoff", async () => {
-                          await client.handoffTask(task.id, { executorId: handoffExec });
+                          await client.handoffTask(task.id, {
+                            executorId: handoffExec,
+                            permLevelOverride: handoffReadOnly ? "read_only" : undefined,
+                            forceFreshSession: handoffFreshSession || undefined,
+                          });
                           setFeedback({ tone: "ok", text: `已将任务安全交接至 ${handoffExec}` });
                         })
                       }

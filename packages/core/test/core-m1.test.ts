@@ -40,13 +40,14 @@ class DeterministicMockAdapter implements ExecutorAdapter {
     streaming: true,
     approvalGate: true,
     cooperativeCancel: true,
-    sessionResume: false,
+    sessionResume: true,
     worktreeWrite: true,
     structuredOutput: false,
     quotaQuery: false,
     verifiedLevel: "verified",
   };
   public runCount = 0;
+  public recordedRuns: Array<{ permLevel: string; resumeSessionId: string | null | undefined }> = [];
 
   async checkHealth() {
     return { executorId: this.id, available: true, version: "1.0.0" };
@@ -54,6 +55,8 @@ class DeterministicMockAdapter implements ExecutorAdapter {
 
   async startRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle> {
     this.runCount++;
+    this.recordedRuns.push({ permLevel: req.permLevel, resumeSessionId: req.resumeSessionId });
+    req.onRuntimeInfo?.({ externalSessionId: `mock-sess-${this.runCount}` });
     let cancelled = false;
     let cancelResolve: (() => void) | null = null;
 
@@ -354,6 +357,93 @@ test("M1 Integration Suite: T01, T02, T03, T04, T06, T07 & Disambiguation", asyn
     assert.equal(recovered.length, 1);
     assert.equal(store.getTask(crashedTask.id)?.status, "paused");
     assert.equal(store.getTask(crashedTask.id)?.activeRunId, null);
+
+    // ---------- B03: Permission narrowing + fresh session isolation + ceiling enforcement ----------
+    // 1. Register a read-only reviewer adapter (worktreeWrite: false)
+    const readOnlyReviewer: ExecutorAdapter = {
+      id: "mock-reviewer",
+      displayName: "Read-Only Reviewer",
+      defaultModel: "rev-v1",
+      capabilities: {
+        streaming: true,
+        approvalGate: false,
+        cooperativeCancel: true,
+        sessionResume: false,
+        worktreeWrite: false,
+        structuredOutput: true,
+        quotaQuery: false,
+        verifiedLevel: "verified",
+      },
+      async checkHealth() {
+        return { executorId: "mock-reviewer", available: true };
+      },
+      async startRun(req) {
+        return {
+          done: Promise.resolve({ stopReason: "completed", summary: `reviewed in ${req.permLevel}` }),
+          requestCancel: () => undefined,
+          confirmStop: async () => ({
+            confirmed: true,
+            cancelSent: false,
+            method: "already_exited",
+            exitCode: 0,
+            exitSignal: null,
+            confirmedAt: new Date().toISOString(),
+          }),
+        };
+      },
+    };
+    registry.register(readOnlyReviewer);
+    store.upsertExecutorConfig({
+      executorId: readOnlyReviewer.id,
+      displayName: readOnlyReviewer.displayName,
+      capabilities: readOnlyReviewer.capabilities,
+    });
+
+    // 2. Writable task hands off a read_only review step to a read-only executor -> succeeds!
+    const b03Cmd = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-b03-write",
+      projectId,
+      text: "WRITE:src/b03.ts=export_const_x=1;",
+      executorId: "mock-coder",
+    });
+    const b03Task = await waitForTaskStatus(store, b03Cmd.json.task.id, ["ready_for_review"]);
+
+    // 2a. Same executor with forceFreshSession=true must NOT reuse externalSessionId
+    const freshHandoff = await api(server, "POST", `/api/tasks/${b03Task.id}/handoff`, {
+      executorId: "mock-coder",
+      forceFreshSession: true,
+      additionalInstruction: "Independent re-check",
+    });
+    assert.equal(freshHandoff.status, 200);
+    await waitForTaskStatus(store, b03Task.id, ["ready_for_review"]);
+    const lastRecorded = mockExec.recordedRuns[mockExec.recordedRuns.length - 1];
+    assert.equal(lastRecorded.resumeSessionId, null, "forceFreshSession=true must not reuse prior session");
+
+    // 2b. Narrowing worktree_write -> read_only allows running on a read-only reviewer adapter
+    const reviewHandoff = await api(server, "POST", `/api/tasks/${b03Task.id}/handoff`, {
+      executorId: "mock-reviewer",
+      permLevelOverride: "read_only",
+      additionalInstruction: "Audit diff strictly read-only",
+    });
+    assert.equal(reviewHandoff.status, 200);
+    await waitForTaskStatus(store, b03Task.id, ["ready_for_review"]);
+    await api(server, "POST", `/api/tasks/${b03Task.id}/discard`);
+
+    // 3. Read-only task attempting to widen to worktree_write MUST be rejected (422)
+    const roCmd = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-b03-ro",
+      projectId,
+      text: "Inspect architecture only",
+      executorId: "mock-reviewer",
+      permLevel: "read_only",
+    });
+    const roTask = await waitForTaskStatus(store, roCmd.json.task.id, ["ready_for_review"]);
+    const widenAttempt = await api(server, "POST", `/api/tasks/${roTask.id}/handoff`, {
+      executorId: "mock-coder",
+      permLevelOverride: "worktree_write",
+    });
+    assert.equal(widenAttempt.status, 422);
+    assert.match(String(widenAttempt.json.error), /Permission ceiling violation/);
   } finally {
     await runtime.shutdownAll();
     await server.stop();

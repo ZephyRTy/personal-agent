@@ -1,18 +1,19 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type {
-  Approval,
-  CreateProjectInput,
-  PermissionDecision,
-  PermissionLevel,
-  PermissionOutcome,
-  Project,
-  ReviewSnapshot,
-  Run,
-  StopEvidence,
-  Task,
-  TaskStatus,
-  VerificationStatus,
+import {
+  narrowPermissionLevel,
+  type Approval,
+  type CreateProjectInput,
+  type PermissionDecision,
+  type PermissionLevel,
+  type PermissionOutcome,
+  type Project,
+  type ReviewSnapshot,
+  type Run,
+  type StopEvidence,
+  type Task,
+  type TaskStatus,
+  type VerificationStatus,
 } from "@personal-agent/shared";
 import { HarnessStore } from "../db/store.ts";
 import type { ExecutorRegistry, ExecutorRunHandle, StreamEvent } from "../executors/types.ts";
@@ -177,6 +178,7 @@ export class TaskRuntimeEngine {
       modelId?: string | null;
       prompt: string;
       resumeSessionId?: string | null;
+      permLevelOverride?: PermissionLevel;
     }
   ): Promise<Run> {
     const task = this.store.getTask(taskId);
@@ -184,9 +186,12 @@ export class TaskRuntimeEngine {
     const adapter = this.registry.get(opts.executorId);
     if (!adapter) throw new Error(`Unknown executor: ${opts.executorId}`);
 
-    if (task.permLevel === "worktree_write" && !adapter.capabilities.worktreeWrite) {
+    // B03: Task permission acts as strict ceiling; individual runs can narrow (e.g. read_only review step)
+    const effectivePermLevel = narrowPermissionLevel(task.permLevel, opts.permLevelOverride);
+
+    if (effectivePermLevel === "worktree_write" && !adapter.capabilities.worktreeWrite) {
       throw new Error(
-        `Executor '${adapter.id}' does not declare worktreeWrite capability (cannot run writable task ${taskId})`
+        `Executor '${adapter.id}' does not declare worktreeWrite capability (cannot run writable step on task ${taskId})`
       );
     }
 
@@ -226,7 +231,7 @@ export class TaskRuntimeEngine {
       cwd,
       prompt: opts.prompt,
       modelId: run.modelId,
-      permLevel: task.permLevel,
+      permLevel: effectivePermLevel,
       resumeSessionId: opts.resumeSessionId,
       logFilePath,
       onRuntimeInfo: (info) => {
@@ -408,10 +413,19 @@ export class TaskRuntimeEngine {
    */
   async handoffOrResumeTask(
     taskId: string,
-    opts: { executorId?: string; modelId?: string | null; additionalInstruction?: string }
+    opts: {
+      executorId?: string;
+      modelId?: string | null;
+      additionalInstruction?: string;
+      permLevelOverride?: PermissionLevel;
+      forceFreshSession?: boolean;
+    }
   ): Promise<Run> {
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
+
+    // Validate permission ceiling before stopping or dispatching (B03)
+    const effectivePermLevel = narrowPermissionLevel(task.permLevel, opts.permLevelOverride);
 
     if (this.activeRuns.has(taskId)) {
       const stopEv = await this.pauseTask(taskId, "handoff_requested");
@@ -427,8 +441,11 @@ export class TaskRuntimeEngine {
     const adapter = this.registry.get(targetExecutorId);
     if (!adapter) throw new Error(`Unknown executor: ${targetExecutorId}`);
 
-    // Reuse native session ONLY if same executor & adapter declares sessionResume & sessionId exists
+    // B03: Re-evaluate session reuse when permission scope narrows or independent judgement is requested.
+    const permissionNarrowed = effectivePermLevel !== task.permLevel;
     const canResumeNative =
+      !opts.forceFreshSession &&
+      !permissionNarrowed &&
       Boolean(prevRun?.externalSessionId) &&
       prevRun?.executorId === targetExecutorId &&
       adapter.capabilities.sessionResume;
@@ -451,7 +468,12 @@ export class TaskRuntimeEngine {
       this.store.appendEvent({
         taskId,
         eventType: "handoff_started",
-        payload: { fromExecutor: prevRun?.executorId ?? null, toExecutor: targetExecutorId },
+        payload: {
+          fromExecutor: prevRun?.executorId ?? null,
+          toExecutor: targetExecutorId,
+          effectivePermLevel,
+          forceFreshSession: Boolean(opts.forceFreshSession || permissionNarrowed),
+        },
       });
     }
 
@@ -460,6 +482,7 @@ export class TaskRuntimeEngine {
       modelId: opts.modelId,
       prompt,
       resumeSessionId: canResumeNative ? prevRun!.externalSessionId : null,
+      permLevelOverride: opts.permLevelOverride,
     });
   }
 

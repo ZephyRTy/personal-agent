@@ -148,7 +148,16 @@ export class HarnessApiClient {
   cancelTask(id: string) {
     return this.request<{ task: Task }>("POST", `/api/tasks/${id}/cancel`);
   }
-  handoffTask(id: string, body: { executorId: string; modelId?: string; additionalInstruction?: string }) {
+  handoffTask(
+    id: string,
+    body: {
+      executorId: string;
+      modelId?: string;
+      additionalInstruction?: string;
+      permLevelOverride?: "read_only" | "worktree_write";
+      forceFreshSession?: boolean;
+    }
+  ) {
     return this.request<{ task: Task; run: Run }>("POST", `/api/tasks/${id}/handoff`, body);
   }
   captureSnapshot(id: string) {

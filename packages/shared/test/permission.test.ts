@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ApprovalLedger, selectPermissionOption } from "../src/permission.ts";
+import { ApprovalLedger, narrowPermissionLevel, selectPermissionOption } from "../src/permission.ts";
 
 test("F01/T02: selectPermissionOption is strictly fail-closed across shuffled, missing, and empty options", () => {
   const shuffled = [
@@ -63,4 +63,14 @@ test("F01/T02: ApprovalLedger rejects duplicate, mismatched, and stale cross-run
   ledger.setActiveRun("run-2");
   const stale = ledger.resolveDecision("run-1", "req-2", "allow_once");
   assert.deepEqual(stale, { outcome: "cancelled", reason: "stale_run_approval_rejected" });
+});
+
+test("B03: narrowPermissionLevel allows narrowing worktree_write -> read_only and rejects widening", () => {
+  assert.equal(narrowPermissionLevel("worktree_write", undefined), "worktree_write");
+  assert.equal(narrowPermissionLevel("worktree_write", "read_only"), "read_only");
+  assert.equal(narrowPermissionLevel("read_only", "read_only"), "read_only");
+  assert.throws(
+    () => narrowPermissionLevel("read_only", "worktree_write"),
+    /Permission ceiling violation/
+  );
 });
