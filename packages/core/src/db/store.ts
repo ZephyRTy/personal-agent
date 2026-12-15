@@ -719,9 +719,10 @@ export class HarnessStore {
   }
 
   /**
-   * T04 Daemon Restart Recovery:
-   * Marks any runs left in `running` or `stop_requested` from a previous crashed daemon as paused/needs-check
-   * without silently re-running anything.
+   * T04 + CR-02 Daemon Restart Recovery:
+   * Scans ALL runs that have not yet reached `stop_confirmed` (including runs left in `stop_requested`
+   * from a prior restart). Keeps `ended_at = NULL` while the process group is still alive so subsequent
+   * restarts re-probe and release the lock once the process exits.
    */
   recoverInterruptedRunsOnBoot(isGroupAliveFn: (pid: number) => boolean): Task[] {
     const recovered: Task[] = [];
@@ -729,7 +730,7 @@ export class HarnessStore {
 
     this.database.transaction(() => {
       const openRuns = this.db
-        .prepare(`SELECT * FROM runs WHERE ended_at IS NULL`)
+        .prepare(`SELECT * FROM runs WHERE ended_at IS NULL OR stop_state != 'stop_confirmed'`)
         .all() as Row[];
       const ts = nowIso();
 
@@ -749,9 +750,17 @@ export class HarnessStore {
 
         this.db
           .prepare(
-            `UPDATE runs SET stop_state = ?, stop_evidence_json = ?, error_message = ?, ended_at = ? WHERE id = ?`
+            `UPDATE runs
+             SET stop_state = ?, stop_evidence_json = ?, error_message = ?, ended_at = ?
+             WHERE id = ?`
           )
-          .run(stopState, JSON.stringify(evidence), "Daemon restarted while run was active", ts, run.id);
+          .run(
+            stopState,
+            JSON.stringify(evidence),
+            alive ? "Daemon restarted while process group was still alive (stop unconfirmed)" : "Daemon restarted while run was active",
+            alive ? null : ts,
+            run.id
+          );
 
         this.db
           .prepare(`UPDATE approvals SET status = 'expired', resolved_at = ? WHERE run_id = ? AND status = 'pending'`)
@@ -1210,5 +1219,100 @@ export class HarnessStore {
       return Number(this.db.prepare(`DELETE FROM assistant_messages WHERE project_id IS NULL`).run().changes);
     }
     return Number(this.db.prepare(`DELETE FROM assistant_messages WHERE project_id = ?`).run(projectId).changes);
+  }
+
+  // ---------- Persisted Queued Supplements (CR-07) ----------
+
+  enqueueSupplement(input: {
+    taskId: string;
+    text: string;
+    executorId?: string;
+    modelId?: string;
+    permLevelOverride?: PermissionLevel;
+  }): {
+    id: string;
+    taskId: string;
+    text: string;
+    executorId?: string;
+    modelId?: string;
+    permLevelOverride?: PermissionLevel;
+    createdAt: string;
+  } {
+    const id = createId("qsp");
+    const createdAt = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO queued_supplements
+          (id, task_id, text, executor_id, model_id, perm_level_override, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`
+      )
+      .run(
+        id,
+        input.taskId,
+        input.text,
+        input.executorId ?? null,
+        input.modelId ?? null,
+        input.permLevelOverride ?? null,
+        createdAt
+      );
+    return {
+      id,
+      taskId: input.taskId,
+      text: input.text,
+      executorId: input.executorId,
+      modelId: input.modelId,
+      permLevelOverride: input.permLevelOverride,
+      createdAt,
+    };
+  }
+
+  listPendingSupplements(taskId: string): Array<{
+    id: string;
+    text: string;
+    executorId?: string;
+    modelId?: string;
+    permLevelOverride?: PermissionLevel;
+    createdAt: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM queued_supplements WHERE task_id = ? AND status = 'pending' ORDER BY created_at ASC, rowid ASC`
+      )
+      .all(taskId) as Row[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      text: String(r.text),
+      executorId: (r.executor_id as string | null) ?? undefined,
+      modelId: (r.model_id as string | null) ?? undefined,
+      permLevelOverride: (r.perm_level_override as PermissionLevel | null) ?? undefined,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  consumePendingSupplements(taskId: string): Array<{
+    id: string;
+    text: string;
+    executorId?: string;
+    modelId?: string;
+    permLevelOverride?: PermissionLevel;
+    createdAt: string;
+  }> {
+    return this.database.transaction(() => {
+      const items = this.listPendingSupplements(taskId);
+      if (items.length > 0) {
+        this.db
+          .prepare(`UPDATE queued_supplements SET status = 'consumed' WHERE task_id = ? AND status = 'pending'`)
+          .run(taskId);
+      }
+      return items;
+    });
+  }
+
+  supersedePendingSupplements(taskId: string): number {
+    return Number(
+      this.db
+        .prepare(`UPDATE queued_supplements SET status = 'superseded' WHERE task_id = ? AND status = 'pending'`)
+        .run(taskId).changes
+    );
   }
 }

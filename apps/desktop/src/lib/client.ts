@@ -173,8 +173,12 @@ export class HarnessApiClient {
     return this.request<{
       snapshot: ReviewSnapshot | null;
       command: string;
+      verifyKind: "typecheck" | "test" | "build" | "custom";
       exitCode: number;
       output: string;
+      truncated: boolean;
+      changedDuringVerify: boolean;
+      artifactId: string;
       verificationStatus: VerificationStatus;
       task: Task;
     }>("POST", `/api/tasks/${id}/verify`, command ? { command } : {});
@@ -205,6 +209,7 @@ export class HarnessApiClient {
       task: Task;
       run: Run | null;
       queued: boolean;
+      supersededQueuedCount?: number;
       queuedSupplements: QueuedSupplementItem[];
     }>("POST", `/api/tasks/${id}/append`, body);
   }

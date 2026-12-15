@@ -56,15 +56,27 @@ export function parseAnchors(raw: string): ParsedAnchors {
   };
 }
 
-function detectControlIntent(text: string): "pause" | "resume" | "cancel" | null {
-  const t = text.trim().toLowerCase();
-  if (/^(暂停|先停|先暂停|pause|stop)\b/.test(t) || /(先暂停|先停一下|暂停一下)$/.test(t)) {
+export function detectControlIntent(text: string): "pause" | "resume" | "cancel" | null {
+  const t = text.trim();
+  const lower = t.toLowerCase();
+  // CR-04: Never use ASCII \b after CJK characters; require explicit end/whitespace/punctuation boundary
+  if (
+    /^(?:先?暂停|先停(?:一下)?|暂停一下)(?:$|[\s，,。.!！?？])/.test(t) ||
+    /(?:先暂停|先停一下|暂停一下)$/.test(t) ||
+    /^(?:pause|stop)(?:$|[\s,.!?])/.test(lower)
+  ) {
     return "pause";
   }
-  if (/^(继续|恢复|接着做|resume|continue)\b/.test(t)) {
+  if (
+    /^(?:继续|恢复|接着做|继续执行|继续吧)(?:$|[\s，,。.!！?？])/.test(t) ||
+    /^(?:resume|continue)(?:$|[\s,.!?])/.test(lower)
+  ) {
     return "resume";
   }
-  if (/^(取消|中止|别做了|cancel|abort)\b/.test(t)) {
+  if (
+    /^(?:取消|中止|别做了|停止任务|算了不做了)(?:$|[\s，,。.!！?？])/.test(t) ||
+    /^(?:cancel|abort)(?:$|[\s,.!?])/.test(lower)
+  ) {
     return "cancel";
   }
   return null;
@@ -135,11 +147,31 @@ export class CommandRouter {
   private readonly directLlm?: DirectLlmAdapter;
   private readonly brain?: AssistantBrain;
   private recentTurnsByScope = new Map<string, Array<{ role: "user" | "assistant"; text: string }>>();
+  private scopeEpoch = new Map<string, number>();
 
   constructor(runtime: TaskRuntimeEngine, directLlm?: DirectLlmAdapter, brain?: AssistantBrain) {
     this.runtime = runtime;
     this.directLlm = directLlm;
     this.brain = brain;
+  }
+
+  private getScopeEpoch(scopeKey: string): number {
+    return this.scopeEpoch.get(scopeKey) ?? 0;
+  }
+
+  /** CR-06: Synchronously invalidates in-memory conversation cache and bumps epoch to block stale in-flight writes. */
+  clearScopeHistory(projectId?: string | null): void {
+    if (projectId === undefined) {
+      for (const k of this.recentTurnsByScope.keys()) {
+        this.scopeEpoch.set(k, (this.scopeEpoch.get(k) ?? 0) + 1);
+      }
+      this.scopeEpoch.set("__global__", (this.scopeEpoch.get("__global__") ?? 0) + 1);
+      this.recentTurnsByScope.clear();
+      return;
+    }
+    const key = projectId ?? "__global__";
+    this.scopeEpoch.set(key, (this.scopeEpoch.get(key) ?? 0) + 1);
+    this.recentTurnsByScope.delete(key);
   }
 
   private getRecentTurns(scopeKey: string, projectId: string | null): Array<{ role: "user" | "assistant"; text: string }> {
@@ -167,7 +199,8 @@ export class CommandRouter {
     return turns;
   }
 
-  private recordTurn(scopeKey: string, userText: string, assistantSummary: string): void {
+  private recordTurn(scopeKey: string, expectedEpoch: number, userText: string, assistantSummary: string): void {
+    if (this.getScopeEpoch(scopeKey) !== expectedEpoch) return;
     const turns = this.recentTurnsByScope.get(scopeKey) ?? [];
     turns.push({ role: "user", text: userText.slice(0, 300) });
     turns.push({ role: "assistant", text: assistantSummary.slice(0, 300) });
@@ -233,12 +266,13 @@ export class CommandRouter {
     const resolvedProject =
       anchoredProject ?? (input.projectId ? this.runtime.store.getProject(input.projectId) : null);
     const scopeKey = resolvedProject?.id ?? "__global__";
+    const reqEpoch = this.getScopeEpoch(scopeKey);
 
     // 1. Explicit control intent fast-path (pause / resume / cancel) — scoped to active project when provided
     const control = detectControlIntent(anchors.cleanText);
     if (control) {
       const res = await this.executeControl(control, explicitTaskId, resolvedProject?.id, explicitExecutorId, input);
-      this.recordTurn(scopeKey, anchors.cleanText, `control:${res.action}`);
+      this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, `control:${res.action}`);
       return res;
     }
 
@@ -265,7 +299,7 @@ export class CommandRouter {
         eventType: "route_decision",
         payload: { action: res.action, text: anchors.cleanText, cachedRouteResult: res },
       });
-      this.recordTurn(scopeKey, anchors.cleanText, res.message);
+      this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.message);
       return res;
     }
 
@@ -294,7 +328,7 @@ export class CommandRouter {
         eventType: "route_decision",
         payload: { action: res.action, cachedRouteResult: res },
       });
-      this.recordTurn(scopeKey, anchors.cleanText, res.reply);
+      this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.reply);
       return res;
     }
 
@@ -340,13 +374,13 @@ export class CommandRouter {
             eventType: "route_decision",
             payload: { action: res.action, brain: decision.providerLabel, cachedRouteResult: res },
           });
-          this.recordTurn(scopeKey, anchors.cleanText, res.reply);
+          this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.reply);
           return res;
         }
 
         if (decision.intent === "append_task" && decision.targetTaskId) {
           const target = this.runtime.store.getTask(decision.targetTaskId);
-          if (target) {
+          if (target && target.status !== "archived" && target.status !== "cancelled") {
             const out = await this.runtime.appendInstruction(target.id, {
               text: anchors.cleanText,
               mode: "interrupt",
@@ -373,7 +407,7 @@ export class CommandRouter {
                 cachedRouteResult: res,
               },
             });
-            this.recordTurn(scopeKey, anchors.cleanText, res.message);
+            this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.message);
             return res;
           }
         }
@@ -390,7 +424,7 @@ export class CommandRouter {
             explicitExecutorId,
             input
           );
-          this.recordTurn(scopeKey, anchors.cleanText, `control:${res.action}`);
+          this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, `control:${res.action}`);
           return res;
         }
 
@@ -415,7 +449,7 @@ export class CommandRouter {
               eventType: "route_decision",
               payload: { action: res.action, brain: decision.providerLabel, cachedRouteResult: res },
             });
-            this.recordTurn(scopeKey, anchors.cleanText, res.prompt);
+            this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.prompt);
             return res;
           }
         }
@@ -428,7 +462,8 @@ export class CommandRouter {
             explicitExecutorId,
             decision.suggestedTitle || deriveReadableTitle(anchors.cleanText),
             input.permLevel ?? decision.permLevel ?? inferInitialPermLevel(anchors.cleanText),
-            scopeKey
+            scopeKey,
+            reqEpoch
           );
         }
       }
@@ -447,7 +482,7 @@ export class CommandRouter {
         eventType: "route_decision",
         payload: { action: res.action, cachedRouteResult: res },
       });
-      this.recordTurn(scopeKey, anchors.cleanText, res.reply);
+      this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.reply);
       return res;
     }
 
@@ -475,7 +510,7 @@ export class CommandRouter {
           eventType: "route_decision",
           payload: { action: res.action, text: anchors.cleanText, autoAttached: true, cachedRouteResult: res },
         });
-        this.recordTurn(scopeKey, anchors.cleanText, res.message);
+        this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.message);
         return res;
       }
       if (target.kind === "ambiguous") {
@@ -507,7 +542,8 @@ export class CommandRouter {
       explicitExecutorId,
       deriveReadableTitle(anchors.cleanText),
       input.permLevel ?? inferInitialPermLevel(anchors.cleanText),
-      scopeKey
+      scopeKey,
+      reqEpoch
     );
   }
 
@@ -518,7 +554,8 @@ export class CommandRouter {
     executorId: string | undefined,
     title: string,
     permLevel: PermissionLevel | undefined,
-    scopeKey: string
+    scopeKey: string,
+    reqEpoch: number
   ): Promise<CommandRouteResult> {
     const initialConstraints = [...(input.constraints ?? [])];
     if (detectReadOnlyConstraint(cleanText) && !initialConstraints.includes(cleanText)) {
@@ -536,7 +573,7 @@ export class CommandRouter {
       permLevel,
     });
 
-    this.recordTurn(scopeKey, cleanText, `已派发子代理「${created.task.title}」(${created.task.id})`);
+    this.recordTurn(scopeKey, reqEpoch, cleanText, `已派发子代理「${created.task.title}」(${created.task.id})`);
     return {
       action: "task_created",
       deduplicated: created.deduplicated,

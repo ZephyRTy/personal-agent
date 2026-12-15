@@ -185,7 +185,10 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
                     : ""
               }`}
             >
-              {friendlyVerificationLabel(latestSnapshot.verificationStatus)}
+              {friendlyVerificationLabel(
+                latestSnapshot.verificationStatus,
+                latestSnapshot.verificationEvidence
+              )}
             </span>
             {!isRunning && (
               <button

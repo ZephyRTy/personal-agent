@@ -34,6 +34,8 @@ interface TaskWorkspaceProps {
   detail: TaskDetailPayload;
   project: Project | null;
   executors: ExecutorConfig[];
+  draft: string;
+  onChangeDraft: (value: string) => void;
   liveStreamLines: string[];
   liveAssistantText: string;
   rightPanelOpen: boolean;
@@ -59,6 +61,8 @@ export function TaskWorkspace({
   detail,
   project,
   executors,
+  draft,
+  onChangeDraft,
   liveStreamLines,
   liveAssistantText,
   rightPanelOpen,
@@ -70,7 +74,6 @@ export function TaskWorkspace({
 }: TaskWorkspaceProps) {
   const { task, runs, approvals, snapshots, events, queuedSupplements = [] } = detail;
 
-  const [inputText, setInputText] = useState("");
   const [selectedExecutor, setSelectedExecutor] = useState<string>("");
   const [appendMode, setAppendMode] = useState<"interrupt" | "queue">("interrupt");
   const [readOnlyFollowUp, setReadOnlyFollowUp] = useState(false);
@@ -94,6 +97,7 @@ export function TaskWorkspace({
   const latestSnapshot = snapshots[0] ?? null;
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
   const isRunning = task.status === "running" || task.status === "needs_input";
+  const isClosed = task.status === "archived" || task.status === "cancelled";
 
   const collaborators = useMemo(() => {
     const names = Array.from(new Set(runs.map((r) => friendlyExecutorName(r.executorId))));
@@ -173,11 +177,11 @@ export function TaskWorkspace({
   }, [events]);
 
   const handleSendSupplement = async () => {
-    const trimmed = inputText.trim();
-    if (!trimmed || sending) return;
+    const trimmed = draft.trim();
+    if (!trimmed || sending || isClosed) return;
     const effectiveMode = isRunning ? appendMode : "interrupt";
-    // Optimistically clear input and append bubble into the thread immediately
-    setInputText("");
+    // Optimistically clear draft and append bubble into the thread immediately
+    onChangeDraft("");
     setOptimisticMsg({
       text: trimmed,
       badge: effectiveMode === "queue" ? "排队补充" : "追加补充",
@@ -194,10 +198,15 @@ export function TaskWorkspace({
       });
       if (out.queued) {
         setNotice({ tone: "sage", text: "已排入下一轮，当前步骤完成后会自动按你的补充继续推进。" });
+      } else if ((out.supersededQueuedCount ?? 0) > 0) {
+        setNotice({
+          tone: "amber",
+          text: `已立即插话补充，并替换了之前排队的 ${out.supersededQueuedCount} 条待执行项。`,
+        });
       }
       await onRefresh();
     } catch (err: any) {
-      setInputText((prev) => prev || trimmed);
+      onChangeDraft(trimmed);
       setNotice({ tone: "rose", text: err?.message ?? String(err) });
     } finally {
       setOptimisticMsg(null);
@@ -210,14 +219,19 @@ export function TaskWorkspace({
     setNotice(null);
     try {
       const res = await client.verifyTask(task.id);
-      setVerifyLog(`$ ${res.command}\n${res.output || `(退出码 ${res.exitCode})`}`);
-      setNotice({
-        tone: res.verificationStatus === "verified_pass" ? "sage" : "rose",
-        text:
-          res.verificationStatus === "verified_pass"
-            ? `校验通过（${res.command}）`
-            : `校验未通过（${res.command}，退出码 ${res.exitCode}）`,
-      });
+      const truncNote = res.truncated ? "\n（完整输出已保存在校验日志产物中）" : "";
+      setVerifyLog(`$ ${res.command}\n${res.output || `(退出码 ${res.exitCode})`}${truncNote}`);
+      if (res.changedDuringVerify) {
+        setNotice({
+          tone: "amber",
+          text: `校验执行期间工作区文件发生变化（${res.command}），结果已标记为未验证，请重新校验。`,
+        });
+      } else {
+        setNotice({
+          tone: res.verificationStatus === "verified_pass" ? "sage" : "rose",
+          text: friendlyVerificationLabel(res.verificationStatus, res.snapshot?.verificationEvidence),
+        });
+      }
       await onRefresh();
     } catch (err: any) {
       setNotice({ tone: "amber", text: err?.message ?? String(err) });
@@ -545,7 +559,10 @@ export function TaskWorkspace({
                         : ""
                   }`}
                 >
-                  {friendlyVerificationLabel(latestSnapshot?.verificationStatus ?? "unverified")}
+                  {friendlyVerificationLabel(
+                    latestSnapshot?.verificationStatus ?? "unverified",
+                    latestSnapshot?.verificationEvidence
+                  )}
                 </span>
               </div>
               <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
@@ -813,15 +830,18 @@ export function TaskWorkspace({
               id="task-composer-input"
               className="composer-input"
               rows={1}
+              disabled={isClosed}
               placeholder={
-                isRunning
-                  ? appendMode === "queue"
-                    ? "排队补充说明（本轮完成后自动执行，不打断当前进度）…"
-                    : "立即插话补充约束或纠偏（会暂停当前步并按新要求继续）…"
-                  : "向当前子代理追加新要求、补充约束或切换助理继续…"
+                isClosed
+                  ? "该任务已归档或已取消；如需基于最新代码继续演进，请在「超级助理」中发起新任务"
+                  : isRunning
+                    ? appendMode === "queue"
+                      ? "排队补充说明（本轮完成后自动执行，不打断当前进度）…"
+                      : "立即插话补充约束或纠偏（会暂停当前步并替换旧排队项）…"
+                    : "向当前子代理追加新要求、补充约束或切换助理继续…"
               }
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
+              value={draft}
+              onChange={(e) => onChangeDraft(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
@@ -890,7 +910,7 @@ export function TaskWorkspace({
                 type="button"
                 className="send-circle-btn"
                 aria-label="发送补充"
-                disabled={sending || !inputText.trim()}
+                disabled={isClosed || sending || !draft.trim()}
                 onClick={() => void handleSendSupplement()}
               >
                 <ArrowUp size={16} aria-hidden="true" />

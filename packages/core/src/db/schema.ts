@@ -140,6 +140,18 @@ CREATE TABLE IF NOT EXISTS assistant_messages (
   created_at          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_messages_project ON assistant_messages(project_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS queued_supplements (
+  id                  TEXT PRIMARY KEY,
+  task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  text                TEXT NOT NULL,
+  executor_id         TEXT,
+  model_id            TEXT,
+  perm_level_override TEXT,
+  status              TEXT NOT NULL DEFAULT 'pending',
+  created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_queued_supplements_task ON queued_supplements(task_id, status, created_at ASC);
 `;
 
 export class HarnessDatabase {

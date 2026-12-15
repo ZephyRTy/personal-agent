@@ -1,0 +1,843 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExecutorCapabilities } from "@personal-agent/shared";
+import {
+  CommandRouter,
+  CoreDaemonServer,
+  detectControlIntent,
+  ExecutorRegistry,
+  HarnessStore,
+  TaskRuntimeEngine,
+  confirmProcessGroupExit,
+  isProcessGroupAlive,
+  type AssistantBrain,
+  type ExecutorAdapter,
+  type ExecutorRunHandle,
+  type ExecutorRunRequest,
+  type ExecutorRunResult,
+} from "../src/index.ts";
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function createRepo(repoDir: string, branch = "feat/audit-reg"): void {
+  mkdirSync(join(repoDir, "src"), { recursive: true });
+  writeFileSync(join(repoDir, "src/index.ts"), 'export const BASE = "initial";\n');
+  writeFileSync(
+    join(repoDir, "package.json"),
+    JSON.stringify(
+      {
+        name: "audit-sample",
+        scripts: {
+          typecheck: "node -e 'process.exit(0)'",
+          test: "node -e 'console.error(\"unit test failed\"); process.exit(1)'",
+        },
+      },
+      null,
+      2
+    )
+  );
+  git(repoDir, ["init", "-b", branch]);
+  git(repoDir, ["config", "user.email", "audit@local"]);
+  git(repoDir, ["config", "user.name", "Audit Bot"]);
+  git(repoDir, ["add", "."]);
+  git(repoDir, ["commit", "-m", "initial commit"]);
+}
+
+function makeSimpleAdapter(id = "mock-exec"): ExecutorAdapter {
+  const capabilities: ExecutorCapabilities = {
+    streaming: true,
+    approvalGate: false,
+    cooperativeCancel: true,
+    sessionResume: false,
+    worktreeWrite: true,
+    structuredOutput: true,
+    quotaQuery: false,
+    verifiedLevel: "verified",
+  };
+  return {
+    id,
+    displayName: "Simple Mock",
+    defaultModel: "mock-1",
+    capabilities,
+    async checkHealth() {
+      return { executorId: id, available: true };
+    },
+    async startRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle> {
+      return {
+        done: Promise.resolve({ stopReason: "completed", summary: `done:${req.cwd}` }),
+        requestCancel: () => undefined,
+        confirmStop: async () => ({
+          confirmed: true,
+          cancelSent: false,
+          method: "already_exited",
+          exitCode: 0,
+          exitSignal: null,
+          confirmedAt: new Date().toISOString(),
+        }),
+      };
+    },
+  };
+}
+
+async function waitForStatus(store: HarnessStore, taskId: string, expected: string[], timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const t = store.getTask(taskId);
+    if (t && expected.includes(t.status)) return t;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out waiting for ${taskId} to reach ${expected.join("|")}, got ${store.getTask(taskId)?.status}`);
+}
+
+test("M1-01, M1-02, M1-03 & T07 Git Merge Conflict: Delivery & Byte-Exact Fidelity", async () => {
+  const baseDir = join(tmpdir(), `harness-audit-git-${Date.now()}`);
+  const dataDir = join(baseDir, "data");
+  const repoDir = join(baseDir, "repo");
+  mkdirSync(dataDir, { recursive: true });
+  createRepo(repoDir);
+
+  const store = new HarnessStore(join(dataDir, "harness.db"));
+  const registry = new ExecutorRegistry();
+  registry.register(makeSimpleAdapter());
+  const runtime = new TaskRuntimeEngine({ dataDir, store, registry });
+
+  try {
+    const project = runtime.registerProject({
+      name: "audit-repo",
+      rootPath: repoDir,
+      scopePartition: "work",
+      defaultExecutorId: "mock-exec",
+      defaultPermLevel: "worktree_write",
+    });
+
+    // --- M1-01: completeTask preserves uncommitted changes AND unmerged commits on task branch ---
+    // Case 1a: Clean zero-diff worktree -> completeTask archives & cleans empty worktree
+    const zeroTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "zero-diff",
+        goal: "no edits",
+        autoStart: false,
+      })
+    ).task;
+    const completedZero = runtime.completeTask(zeroTask.id);
+    assert.equal(completedZero.status, "archived");
+    assert.equal(existsSync(zeroTask.worktreePath!), false);
+
+    // Case 1b: Uncommitted edit -> completeTask MUST refuse & preserve worktree
+    const dirtyTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "dirty-uncommitted",
+        goal: "uncommitted file",
+        autoStart: false,
+      })
+    ).task;
+    writeFileSync(join(dirtyTask.worktreePath!, "uncommitted.txt"), "draft\n");
+    assert.throws(() => runtime.completeTask(dirtyTask.id), /未交付/);
+    assert.equal(existsSync(dirtyTask.worktreePath!), true);
+    runtime.discardTaskChanges(dirtyTask.id);
+
+    // Case 1c: Committed on task branch (clean worktree!) without merging -> completeTask MUST refuse & preserve branch!
+    const committedTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "committed-unmerged",
+        goal: "committed file",
+        autoStart: false,
+      })
+    ).task;
+    writeFileSync(join(committedTask.worktreePath!, "pending.txt"), "important commit\n");
+    git(committedTask.worktreePath!, ["add", "pending.txt"]);
+    git(committedTask.worktreePath!, ["commit", "-m", "unmerged work"]);
+    assert.equal(git(committedTask.worktreePath!, ["status", "--porcelain"]), "");
+    assert.throws(() => runtime.completeTask(committedTask.id), /未合并提交/);
+    assert.equal(existsSync(committedTask.worktreePath!), true);
+    assert.ok(git(repoDir, ["branch", "--list", committedTask.worktreeBranch!]).includes(committedTask.worktreeBranch!));
+    runtime.discardTaskChanges(committedTask.id);
+
+    // --- M1-02: Task worktree switched to another branch or detached HEAD MUST be rejected on merge ---
+    const switchTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "switch-branch",
+        goal: "branch switch guard",
+        autoStart: false,
+      })
+    ).task;
+    writeFileSync(join(switchTask.worktreePath!, "important.txt"), "must not drop\n");
+    const snapSwitch = runtime.captureTaskSnapshot(switchTask.id).snapshot;
+    // Switch worktree to a different branch while keeping file contents identical
+    git(switchTask.worktreePath!, ["checkout", "-b", "manual-other"]);
+    const switchedMerge = runtime.mergeTaskSnapshot(switchTask.id, snapSwitch.id);
+    assert.equal(switchedMerge.merged, false);
+    assert.equal(switchedMerge.reason, "worktree_branch_changed");
+    assert.equal(existsSync(switchTask.worktreePath!), true);
+
+    // Also reject detached HEAD
+    git(switchTask.worktreePath!, ["checkout", "--detach"]);
+    const detachedMerge = runtime.mergeTaskSnapshot(switchTask.id, snapSwitch.id);
+    assert.equal(detachedMerge.merged, false);
+    assert.equal(detachedMerge.reason, "worktree_branch_changed");
+
+    // Switch back to expected branch -> merge succeeds and delivers file
+    git(switchTask.worktreePath!, ["checkout", switchTask.worktreeBranch!]);
+    const cleanMerge = runtime.mergeTaskSnapshot(switchTask.id, snapSwitch.id);
+    assert.equal(cleanMerge.merged, true);
+    assert.equal(readFileSync(join(repoDir, "important.txt"), "utf8"), "must not drop\n");
+
+    // --- M1-03: Byte-exact apply fidelity (trailing spaces, blank lines, no EOF newline, binary) + unrelated local edit preserved ---
+    const byteTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "byte-exact",
+        goal: "preserve exact bytes",
+        autoStart: false,
+      })
+    ).task;
+    const trailingBytes = Buffer.from("trailing   \n", "utf8");
+    const blankLinesBytes = Buffer.from("line1\n\n\nline2\n\n", "utf8");
+    const noEofBytes = Buffer.from("no-eof-newline", "utf8");
+    const binBytes = Buffer.from([0x00, 0x01, 0x02, 0xfe, 0xff, 0x42, 0x20, 0x20]);
+
+    writeFileSync(join(byteTask.worktreePath!, "trailing.md"), trailingBytes);
+    writeFileSync(join(byteTask.worktreePath!, "blanks.txt"), blankLinesBytes);
+    writeFileSync(join(byteTask.worktreePath!, "noeof.txt"), noEofBytes);
+    writeFileSync(join(byteTask.worktreePath!, "data.bin"), binBytes);
+
+    // Add unrelated dirty local file in repoDir to verify it is preserved untouched
+    writeFileSync(join(repoDir, "unrelated_local.txt"), "keep-me\n");
+
+    const byteSnap = runtime.captureTaskSnapshot(byteTask.id).snapshot;
+    const applyRes = runtime.applyTaskSnapshot(byteTask.id, byteSnap.id);
+    assert.equal(applyRes.applied, true);
+    assert.equal(readFileSync(join(repoDir, "trailing.md")).equals(trailingBytes), true, "Trailing spaces MUST survive");
+    assert.equal(readFileSync(join(repoDir, "blanks.txt")).equals(blankLinesBytes), true, "Blank lines MUST survive");
+    assert.equal(readFileSync(join(repoDir, "noeof.txt")).equals(noEofBytes), true, "Missing EOF newline MUST survive");
+    assert.equal(readFileSync(join(repoDir, "data.bin")).equals(binBytes), true, "Binary bytes MUST survive");
+    assert.equal(readFileSync(join(repoDir, "unrelated_local.txt"), "utf8"), "keep-me\n");
+    rmSync(join(repoDir, "unrelated_local.txt"), { force: true });
+    rmSync(join(repoDir, "trailing.md"), { force: true });
+    rmSync(join(repoDir, "blanks.txt"), { force: true });
+    rmSync(join(repoDir, "noeof.txt"), { force: true });
+    rmSync(join(repoDir, "data.bin"), { force: true });
+
+    // --- T07: True Git merge conflict aborts cleanly & preserves both sides ---
+    const conflictTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "real-git-conflict",
+        goal: "conflicting line",
+        autoStart: false,
+      })
+    ).task;
+    writeFileSync(join(conflictTask.worktreePath!, "src/index.ts"), 'export const BASE = "agent-change";\n');
+    const cSnap = runtime.captureTaskSnapshot(conflictTask.id).snapshot;
+
+    // Advance target branch with conflicting commit on the same line
+    writeFileSync(join(repoDir, "src/index.ts"), 'export const BASE = "main-change";\n');
+    git(repoDir, ["add", "src/index.ts"]);
+    git(repoDir, ["commit", "-m", "main conflicting change"]);
+
+    const conflictMerge = runtime.mergeTaskSnapshot(conflictTask.id, cSnap.id);
+    assert.equal(conflictMerge.merged, false);
+    assert.equal(conflictMerge.reason, "merge_conflict");
+    assert.equal(git(repoDir, ["status", "--porcelain"]), "", "Main repo must remain clean after aborted merge");
+    assert.equal(readFileSync(join(repoDir, "src/index.ts"), "utf8"), 'export const BASE = "main-change";\n');
+    assert.equal(existsSync(conflictTask.worktreePath!), true, "Worktree preserved on merge conflict");
+    runtime.discardTaskChanges(conflictTask.id);
+  } finally {
+    await runtime.shutdownAll();
+    store.close();
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test("M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07", async () => {
+  const baseDir = join(tmpdir(), `harness-audit-runtime-${Date.now()}`);
+  const dataDir = join(baseDir, "data");
+  const repoDir = join(baseDir, "repo");
+  mkdirSync(dataDir, { recursive: true });
+  createRepo(repoDir);
+
+  const store = new HarnessStore(join(dataDir, "harness.db"));
+  const registry = new ExecutorRegistry();
+
+  // Delayed-start & throwing adapters for CR-03 and CR-05
+  let releaseDelayedStart!: () => void;
+  let delayedStartReached!: () => void;
+  const delayedStartReachedPromise = new Promise<void>((r) => {
+    delayedStartReached = r;
+  });
+  let delayedWroteLateFile = false;
+
+  const delayedAdapter: ExecutorAdapter = {
+    id: "delayed-exec",
+    displayName: "Delayed Mock",
+    defaultModel: "d-1",
+    capabilities: {
+      streaming: false,
+      approvalGate: false,
+      cooperativeCancel: true,
+      sessionResume: false,
+      worktreeWrite: true,
+      structuredOutput: false,
+      quotaQuery: false,
+      verifiedLevel: "verified",
+    },
+    async checkHealth() {
+      return { executorId: "delayed-exec", available: true };
+    },
+    async startRun(req) {
+      let cancelled = false;
+      delayedStartReached();
+      await new Promise<void>((r) => {
+        releaseDelayedStart = r;
+      });
+      let resolveDone!: (res: ExecutorRunResult) => void;
+      const done = new Promise<ExecutorRunResult>((r) => {
+        resolveDone = r;
+      });
+      const timer = setTimeout(() => {
+        if (!cancelled) {
+          delayedWroteLateFile = true;
+          writeFileSync(join(req.cwd, "late_after_cancel.txt"), "bad\n");
+          resolveDone({ stopReason: "completed", summary: "late write" });
+        }
+      }, 60);
+      timer.unref();
+      return {
+        done,
+        requestCancel: () => {
+          cancelled = true;
+          clearTimeout(timer);
+          resolveDone({ stopReason: "cancelled", summary: "cancelled during start" });
+        },
+        confirmStop: async () => {
+          cancelled = true;
+          clearTimeout(timer);
+          resolveDone({ stopReason: "cancelled", summary: "confirmed" });
+          await done;
+          return {
+            confirmed: true,
+            cancelSent: true,
+            method: "already_exited",
+            exitCode: 0,
+            exitSignal: null,
+            confirmedAt: new Date().toISOString(),
+          };
+        },
+      };
+    },
+  };
+
+  let shouldThrowStart = true;
+  const flakyStartAdapter: ExecutorAdapter = {
+    id: "flaky-start",
+    displayName: "Flaky Start",
+    defaultModel: "f-1",
+    capabilities: {
+      streaming: false,
+      approvalGate: false,
+      cooperativeCancel: true,
+      sessionResume: false,
+      worktreeWrite: true,
+      structuredOutput: false,
+      quotaQuery: false,
+      verifiedLevel: "verified",
+    },
+    async checkHealth() {
+      return { executorId: "flaky-start", available: true };
+    },
+    async startRun() {
+      if (shouldThrowStart) {
+        throw new Error("spawn failed before pid");
+      }
+      return {
+        done: Promise.resolve({ stopReason: "completed", summary: "retry succeeded" }),
+        requestCancel: () => undefined,
+        confirmStop: async () => ({
+          confirmed: true,
+          cancelSent: false,
+          method: "already_exited",
+          exitCode: 0,
+          exitSignal: null,
+          confirmedAt: new Date().toISOString(),
+        }),
+      };
+    },
+  };
+
+  let slowGate!: () => void;
+  const slowStartConcurrentAdapter: ExecutorAdapter = {
+    id: "capped-exec",
+    displayName: "Capped Mock",
+    defaultModel: "c-1",
+    capabilities: {
+      streaming: false,
+      approvalGate: false,
+      cooperativeCancel: true,
+      sessionResume: false,
+      worktreeWrite: true,
+      structuredOutput: false,
+      quotaQuery: false,
+      verifiedLevel: "verified",
+    },
+    async checkHealth() {
+      return { executorId: "capped-exec", available: true };
+    },
+    async startRun() {
+      await new Promise<void>((r) => {
+        const prev = slowGate;
+        slowGate = () => {
+          prev?.();
+          r();
+        };
+      });
+      let resolveDone!: (res: ExecutorRunResult) => void;
+      const done = new Promise<ExecutorRunResult>((r) => {
+        resolveDone = r;
+      });
+      return {
+        done,
+        requestCancel: () => resolveDone({ stopReason: "cancelled", summary: "" }),
+        confirmStop: async () => {
+          resolveDone({ stopReason: "cancelled", summary: "" });
+          await done;
+          return {
+            confirmed: true,
+            cancelSent: true,
+            method: "already_exited",
+            exitCode: 0,
+            exitSignal: null,
+            confirmedAt: new Date().toISOString(),
+          };
+        },
+      };
+    },
+  };
+
+  registry.register(makeSimpleAdapter());
+  registry.register(delayedAdapter);
+  registry.register(flakyStartAdapter);
+  registry.register(slowStartConcurrentAdapter);
+
+  const runtime = new TaskRuntimeEngine({ dataDir, store, registry });
+
+  try {
+    const project = runtime.registerProject({
+      name: "runtime-repo",
+      rootPath: repoDir,
+      scopePartition: "work",
+      defaultExecutorId: "mock-exec",
+      defaultPermLevel: "worktree_write",
+    });
+
+    // --- M1-04: Honest verifyKind, full artifact log, truncation marker, & mutation-during-verify detection ---
+    const vTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "verify-honesty",
+        goal: "test M1-04",
+        autoStart: false,
+      })
+    ).task;
+    writeFileSync(join(vTask.worktreePath!, "src/v.ts"), "export const v = 1;\n");
+
+    const defaultVerify = await runtime.verifyTaskSnapshot(vTask.id);
+    assert.equal(defaultVerify.verifyKind, "typecheck");
+    assert.equal(defaultVerify.verificationStatus, "verified_pass");
+    assert.equal(defaultVerify.snapshot?.verificationEvidence?.includes("kind=typecheck"), true);
+
+    const explicitTestVerify = await runtime.verifyTaskSnapshot(vTask.id, { command: "npm test" });
+    assert.equal(explicitTestVerify.verifyKind, "test");
+    assert.equal(explicitTestVerify.verificationStatus, "failed");
+
+    // Full log saved in artifact even when > 4000 chars, with explicit truncation marker in DB summary
+    const bigLogVerify = await runtime.verifyTaskSnapshot(vTask.id, {
+      command: "node -e 'console.log(\"X\".repeat(5200))'",
+    });
+    assert.equal(bigLogVerify.truncated, true);
+    assert.equal(bigLogVerify.snapshot?.verificationEvidence?.includes("日志已截断"), true);
+    const art = store.getArtifact(bigLogVerify.artifactId)!;
+    assert.ok(readFileSync(art.filePath, "utf8").length > 5200, "Artifact must store FULL untrimmed log");
+
+    // Mutating worktree during verify invalidates verdict -> unverified
+    const mutateVerify = await runtime.verifyTaskSnapshot(vTask.id, {
+      command: "node -e 'require(\"fs\").writeFileSync(\"mutated_during_verify.txt\", \"dirty\")'",
+    });
+    assert.equal(mutateVerify.changedDuringVerify, true);
+    assert.equal(mutateVerify.verificationStatus, "unverified");
+    runtime.discardTaskChanges(vTask.id);
+
+    // --- CR-01: Archived/cancelled task MUST NOT append/resume or fall back to main project root ---
+    const archivedTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "archived-guard",
+        goal: "test CR-01",
+        autoStart: false,
+      })
+    ).task;
+    runtime.completeTask(archivedTask.id);
+    await assert.rejects(
+      () => runtime.appendInstruction(archivedTask.id, { text: "keep coding", mode: "interrupt", addAsConstraint: false }),
+      /已归档/
+    );
+    await assert.rejects(
+      () => runtime.handoffOrResumeTask(archivedTask.id, { additionalInstruction: "keep coding" }),
+      /已归档/
+    );
+    await assert.rejects(
+      () => runtime.dispatchRun(archivedTask.id, { executorId: "mock-exec", prompt: "direct write" }),
+      /no valid isolated worktree/
+    );
+
+    // --- CR-02: Multi-restart unconfirmed stop guard ---
+    const stuckTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "stuck-recovery",
+        goal: "test CR-02",
+        autoStart: false,
+      })
+    ).task;
+    const stuckRun = store.startRun(stuckTask.id, { executorId: "mock-exec" }).run;
+    store.updateRunRuntimeInfo(stuckRun.id, { pid: 999991 });
+
+    // First boot recovery: process still alive -> stop_requested, ended_at stays NULL, workspace mutations blocked!
+    let probeCalls = 0;
+    runtime.recoverOnBoot(() => {
+      probeCalls++;
+      return true;
+    });
+    assert.equal(probeCalls, 1);
+    assert.equal(store.getRun(stuckRun.id)?.stopState, "stop_requested");
+    assert.equal(store.getRun(stuckRun.id)?.endedAt, null);
+    assert.throws(() => runtime.completeTask(stuckTask.id), /stop_state='stop_requested'/);
+    assert.throws(() => runtime.deleteTask(stuckTask.id), /stop_state='stop_requested'/);
+    assert.throws(() => runtime.discardTaskChanges(stuckTask.id), /stop_state='stop_requested'/);
+
+    // Second boot recovery: process now exited -> probe IS called again, stop_confirmed, lock released!
+    runtime.recoverOnBoot(() => {
+      probeCalls++;
+      return false;
+    });
+    assert.equal(probeCalls, 2);
+    assert.equal(store.getRun(stuckRun.id)?.stopState, "stop_confirmed");
+    assert.equal(store.getTask(stuckTask.id)?.activeRunId, null);
+    assert.equal(runtime.completeTask(stuckTask.id).status, "archived");
+
+    // --- CR-03a: Cancel during adapter.startRun() awaits handle, cancels cleanly, zero late writes ---
+    const startCancelTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "cancel-during-start",
+        goal: "test CR-03",
+        autoStart: false,
+      })
+    ).task;
+    const dispatchPromise = runtime.dispatchRun(startCancelTask.id, {
+      executorId: "delayed-exec",
+      prompt: "start slowly",
+    });
+    await delayedStartReachedPromise;
+    const cancelPromise = runtime.cancelTask(startCancelTask.id);
+    // Release adapter startup AFTER cancel was requested
+    releaseDelayedStart();
+    const [stopEv] = await Promise.all([cancelPromise, dispatchPromise]);
+    assert.equal(stopEv?.confirmed, true);
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(delayedWroteLateFile, false, "Cancelled-during-start run MUST NOT write late files");
+    assert.equal(store.getTask(startCancelTask.id)?.status, "cancelled");
+    runtime.deleteTask(startCancelTask.id);
+
+    // --- CR-03b: Startup exception releases lock cleanly so retry succeeds ---
+    const flakyTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "flaky-start-task",
+        goal: "test CR-03 throw",
+        autoStart: false,
+      })
+    ).task;
+    await assert.rejects(
+      () => runtime.dispatchRun(flakyTask.id, { executorId: "flaky-start", prompt: "try 1" }),
+      /spawn failed/
+    );
+    assert.equal(store.getTask(flakyTask.id)?.status, "failed");
+    assert.equal(store.getTask(flakyTask.id)?.activeRunId, null);
+    shouldThrowStart = false;
+    await runtime.handoffOrResumeTask(flakyTask.id, { executorId: "flaky-start", additionalInstruction: "retry" });
+    await waitForStatus(store, flakyTask.id, ["ready_for_review"]);
+    runtime.completeTask(flakyTask.id);
+
+    // --- CR-05: Concurrency cap enforced synchronously during startup wait ---
+    const t1 = (await runtime.createAndStartTask({ projectId: project.id, title: "c1", goal: "c1", autoStart: false })).task;
+    const t2 = (await runtime.createAndStartTask({ projectId: project.id, title: "c2", goal: "c2", autoStart: false })).task;
+    const t3 = (await runtime.createAndStartTask({ projectId: project.id, title: "c3", goal: "c3", autoStart: false })).task;
+    const p1 = runtime.dispatchRun(t1.id, { executorId: "capped-exec", prompt: "1" });
+    const p2 = runtime.dispatchRun(t2.id, { executorId: "capped-exec", prompt: "2" });
+    await assert.rejects(
+      () => runtime.dispatchRun(t3.id, { executorId: "capped-exec", prompt: "3" }),
+      /reached max concurrency \(2\)/
+    );
+    slowGate?.();
+    await Promise.all([p1, p2]);
+    await runtime.cancelTask(t1.id);
+    await runtime.cancelTask(t2.id);
+    runtime.deleteTask(t1.id);
+    runtime.deleteTask(t2.id);
+    runtime.deleteTask(t3.id);
+
+    // --- CR-07: Queued supplements persist in SQLite across Runtime restart without auto-running ---
+    const qTask = (
+      await runtime.createAndStartTask({
+        projectId: project.id,
+        title: "queued-persist",
+        goal: "test CR-07",
+        autoStart: false,
+      })
+    ).task;
+    store.enqueueSupplement({ taskId: qTask.id, text: "Step A" });
+    store.enqueueSupplement({ taskId: qTask.id, text: "Step B" });
+    // Construct a fresh TaskRuntimeEngine sharing the same SQLite DB (simulating restart)
+    const runtime2 = new TaskRuntimeEngine({ dataDir, store, registry });
+    const pendingAfterRestart = runtime2.getQueuedSupplements(qTask.id);
+    assert.deepEqual(
+      pendingAfterRestart.map((x) => x.text),
+      ["Step A", "Step B"]
+    );
+    // Resuming consumes persisted supplements in order
+    await runtime2.handoffOrResumeTask(qTask.id, { executorId: "mock-exec" });
+    await waitForStatus(store, qTask.id, ["ready_for_review"]);
+    assert.equal(runtime2.getQueuedSupplements(qTask.id).length, 0);
+    runtime2.completeTask(qTask.id);
+  } finally {
+    await runtime.shutdownAll();
+    store.close();
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test("CR-04 (Chinese Control Intent), CR-06 (Clear Assistant Cache) & Real Process-Group T03", async () => {
+  const baseDir = join(tmpdir(), `harness-audit-router-${Date.now()}`);
+  const dataDir = join(baseDir, "data");
+  const repoDir = join(baseDir, "repo");
+  mkdirSync(dataDir, { recursive: true });
+  createRepo(repoDir);
+
+  // Unit assertions for CR-04 Chinese control intent (zero false positives)
+  assert.equal(detectControlIntent("暂停"), "pause");
+  assert.equal(detectControlIntent("暂停一下"), "pause");
+  assert.equal(detectControlIntent("先暂停"), "pause");
+  assert.equal(detectControlIntent("继续"), "resume");
+  assert.equal(detectControlIntent("取消"), "cancel");
+  assert.equal(detectControlIntent("暂停，我先看下代码"), "pause");
+  assert.equal(detectControlIntent("暂停功能怎么实现"), null, "Normal question MUST NOT match pause control");
+  assert.equal(detectControlIntent("取消订单接口怎么设计"), null, "Normal question MUST NOT match cancel control");
+
+  const store = new HarnessStore(join(dataDir, "harness.db"));
+  const registry = new ExecutorRegistry();
+
+  // Real detached OS process-group adapter for true T03 (cancel A, B completes naturally)
+  const procAdapter: ExecutorAdapter = {
+    id: "proc-exec",
+    displayName: "Real Process Group",
+    defaultModel: "p-1",
+    capabilities: {
+      streaming: false,
+      approvalGate: false,
+      cooperativeCancel: true,
+      sessionResume: false,
+      worktreeWrite: true,
+      structuredOutput: false,
+      quotaQuery: false,
+      verifiedLevel: "verified",
+    },
+    async checkHealth() {
+      return { executorId: "proc-exec", available: true };
+    },
+    async startRun(req) {
+      const targetFile = req.prompt.includes("TASK_B") ? "b_done.txt" : "a_late.txt";
+      const delayMs = req.prompt.includes("TASK_B") ? 350 : 2500;
+      const script = `
+        const fs = require("fs");
+        fs.writeFileSync("ready.flag", String(process.pid));
+        setTimeout(() => { fs.writeFileSync(${JSON.stringify(targetFile)}, "written"); }, ${delayMs});
+      `;
+      const child = spawn(process.execPath, ["-e", script], {
+        cwd: req.cwd,
+        detached: true,
+        stdio: "ignore",
+      });
+      const pid = child.pid!;
+      req.onRuntimeInfo?.({ pid });
+      let cancelSent = false;
+      let exited = false;
+      let exitCode: number | null = null;
+      let exitSignal: string | null = null;
+      const done = new Promise<ExecutorRunResult>((resolve) => {
+        child.once("exit", (code, signal) => {
+          exited = true;
+          exitCode = code;
+          exitSignal = signal;
+          resolve({
+            stopReason: cancelSent || signal ? "cancelled" : code === 0 ? "completed" : "failed",
+            summary: `pid=${pid} exited`,
+          });
+        });
+      });
+      return {
+        pid,
+        done,
+        requestCancel: () => {
+          cancelSent = true;
+          try {
+            process.kill(-pid, "SIGTERM");
+          } catch {
+            // already exited
+          }
+        },
+        confirmStop: async () =>
+          confirmProcessGroupExit({
+            pid,
+            isExited: () => exited,
+            getExitInfo: () => ({ exitCode, exitSignal }),
+            cancelSent,
+            gracefulMs: 800,
+            killWaitMs: 800,
+          }),
+      };
+    },
+  };
+  registry.register(procAdapter);
+
+  const recordedBrainTurns: Array<Array<{ role: string; text: string }>> = [];
+  const spyBrain: AssistantBrain = {
+    async decide(ctx) {
+      recordedBrainTurns.push([...ctx.recentTurns]);
+      return {
+        intent: "direct_reply",
+        reply: `echo:${ctx.userText}`,
+        providerLabel: "spy-brain",
+      };
+    },
+    async close() {
+      return undefined;
+    },
+  };
+
+  const runtime = new TaskRuntimeEngine({ dataDir, store, registry });
+  const router = new CommandRouter(runtime, undefined, spyBrain);
+  const server = new CoreDaemonServer({ runtime, router, port: 0 });
+  await server.start();
+
+  const callApi = async (method: string, path: string, body?: unknown) => {
+    const res = await fetch(`${server.baseUrl}${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${server.authToken}`, "Content-Type": "application/json" },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, json: (await res.json()) as any };
+  };
+
+  try {
+    const proj = (
+      await callApi("POST", "/api/projects", {
+        name: "proc-repo",
+        rootPath: repoDir,
+        defaultExecutorId: "proc-exec",
+      })
+    ).json.project;
+
+    // --- CR-06: Clearing assistant messages invalidates Router in-memory cache ---
+    await callApi("POST", "/api/commands", {
+      idempotencyKey: "cr06-1",
+      projectId: proj.id,
+      source: "assistant",
+      scopeLabel: "proc-repo",
+      text: "第一轮秘密上下文",
+    });
+    await callApi("POST", "/api/commands", {
+      idempotencyKey: "cr06-2",
+      projectId: proj.id,
+      source: "assistant",
+      scopeLabel: "proc-repo",
+      text: "第二轮追问",
+    });
+    assert.ok(recordedBrainTurns[1].some((t) => t.text.includes("第一轮秘密上下文")));
+
+    await callApi("DELETE", `/api/assistant/messages?projectId=${proj.id}`);
+    await callApi("POST", "/api/commands", {
+      idempotencyKey: "cr06-3",
+      projectId: proj.id,
+      source: "assistant",
+      scopeLabel: "proc-repo",
+      text: "清空后的新对话",
+    });
+    assert.equal(recordedBrainTurns[2].length, 0, "Cleared scope MUST NOT leak old turns into brain");
+
+    // --- CR-04 + Real Process-Group T03: Pause/Cancel via pure Chinese "暂停"/"取消" with taskId NEVER spawns extra runs ---
+    const taskA = (
+      await runtime.createAndStartTask({
+        projectId: proj.id,
+        title: "proc-A",
+        goal: "TASK_A",
+        executorId: "proc-exec",
+      })
+    ).task;
+    const taskB = (
+      await runtime.createAndStartTask({
+        projectId: proj.id,
+        title: "proc-B",
+        goal: "TASK_B",
+        executorId: "proc-exec",
+      })
+    ).task;
+
+    // Wait until both OS child processes are genuinely running & ready
+    const readyDeadline = Date.now() + 3000;
+    while (
+      Date.now() < readyDeadline &&
+      (!existsSync(join(taskA.worktreePath!, "ready.flag")) || !existsSync(join(taskB.worktreePath!, "ready.flag")))
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const pidA = Number(readFileSync(join(taskA.worktreePath!, "ready.flag"), "utf8"));
+    const pidB = Number(readFileSync(join(taskB.worktreePath!, "ready.flag"), "utf8"));
+
+    // Send pure Chinese "取消" with explicit taskId=taskA -> must cancel A directly with NO new Run created!
+    const runsBeforeCancel = store.listRunsByTask(taskA.id).length;
+    const cancelRes = await callApi("POST", "/api/commands", {
+      idempotencyKey: "cr04-cancel-a",
+      projectId: proj.id,
+      taskId: taskA.id,
+      text: "取消",
+    });
+    assert.equal(cancelRes.json.action, "control_executed");
+    assert.equal(cancelRes.json.control, "cancel");
+    assert.equal(store.listRunsByTask(taskA.id).length, runsBeforeCancel, "Cancel must NOT create a new Run");
+    assert.equal(isProcessGroupAlive(pidA), false, "Process group A MUST be exited");
+
+    // Task B completes naturally and writes b_done.txt
+    await waitForStatus(store, taskB.id, ["ready_for_review"], 5000);
+    assert.equal(existsSync(join(taskB.worktreePath!, "b_done.txt")), true, "Task B must finish naturally");
+    assert.equal(existsSync(join(taskA.worktreePath!, "a_late.txt")), false, "Task A must produce no delayed write");
+    assert.equal(isProcessGroupAlive(pidB), false, "Process group B exited cleanly");
+
+    runtime.discardTaskChanges(taskA.id);
+    runtime.discardTaskChanges(taskB.id);
+  } finally {
+    await runtime.shutdownAll();
+    await server.stop();
+    store.close();
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});

@@ -34,10 +34,29 @@ export function statusTone(status: TaskStatus): "amber" | "blue" | "sage" | "ros
   return "neutral";
 }
 
-export function friendlyVerificationLabel(status: VerificationStatus): string {
-  if (status === "verified_pass") return "核心测试已通过";
-  if (status === "failed") return "测试未通过，请查看详情";
-  return "尚未自动运行测试";
+export function friendlyVerificationLabel(
+  status: VerificationStatus,
+  evidence?: string | null
+): string {
+  const kindMatch = evidence?.match(/^kind=(\w+)/m)?.[1];
+  const cmdMatch = evidence?.match(/^command=(.+)$/m)?.[1]?.trim();
+  const changedDuring = Boolean(evidence?.includes("校验期间工作区文件发生变化"));
+
+  if (status === "verified_pass") {
+    if (kindMatch === "test") return "测试已通过";
+    if (kindMatch === "typecheck") return "类型检查已通过（未运行单测）";
+    if (kindMatch === "build") return "构建校验已通过（未运行单测）";
+    if (cmdMatch) return `校验已通过（${cmdMatch}）`;
+    return "指定校验已通过";
+  }
+  if (status === "failed") {
+    if (kindMatch === "test") return "测试未通过，请查看详情";
+    if (kindMatch === "typecheck") return "类型检查未通过，请查看详情";
+    if (kindMatch === "build") return "构建校验未通过，请查看详情";
+    return cmdMatch ? `校验未通过（${cmdMatch}）` : "校验未通过，请查看详情";
+  }
+  if (changedDuring) return "校验期间文件有变化，请重新校验";
+  return "尚未运行校验";
 }
 
 export function friendlyMergeAdvice(reason?: string, detail?: string): string {
@@ -47,11 +66,15 @@ export function friendlyMergeAdvice(reason?: string, detail?: string): string {
     case "target_repo_dirty":
       return "你的本地主目录有尚未提交的改动，为避免覆盖你的代码已暂停合并。建议先提交或暂存本地改动，或点击「在 IDE 打开」处理。";
     case "target_branch_changed":
-      return "你当前切换到了其他分支，请切回任务原来的分支后再点合并。";
+      return "你当前切换到了其他分支，请切回任务原来的分支后再操作。";
+    case "worktree_branch_changed":
+      return "任务隔离目录内的 Git 分支已被切换或处于游离状态，为防止漏交文件已中止合并，已完整保留现场。";
     case "merge_conflict":
       return "与目标分支存在代码冲突，已安全中止合并且双方改动均完整保留。建议点击「在 IDE 打开」解决冲突，或让助理继续处理。";
     case "apply_conflict":
       return "目标工作区里的部分文件与这份改动存在冲突，已安全中止且未改动你的本地文件。建议先处理本地修改，或点击「在 IDE 打开」对照处理。";
+    case "apply_verification_mismatch":
+      return "应用补丁后的文件内容字节校验与审阅快照不一致，已保留任务隔离工作区供你核对。";
     case "empty_diff":
       return "当前没有可应用的代码文件改动。";
     default:

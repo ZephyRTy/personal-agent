@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+/** Metadata-only git helper (trims surrounding whitespace). Never use for raw diffs or file blobs. */
 function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): string {
   return execFileSync("git", args, {
     cwd,
@@ -10,6 +11,16 @@ function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): string {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
+}
+
+/** Raw byte-exact git helper (M1-03: preserves trailing spaces, blank lines, missing EOF newline, binary). */
+function gitRaw(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Buffer {
+  return execFileSync("git", args, {
+    cwd,
+    env: env ?? process.env,
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 32 * 1024 * 1024,
+  });
 }
 
 export interface GitRepoInspection {
@@ -47,15 +58,25 @@ export interface CapturedSnapshot {
   worktreeHead: string;
   candidateTreeHash: string;
   fullDiff: string;
+  fullDiffBytes: Buffer;
   changedFiles: string[];
+}
+
+export interface UndeliveredWorkCheck {
+  hasUncommitted: boolean;
+  unmergedCommitCount: number;
+  hasCandidateDiff: boolean;
+  hasAny: boolean;
 }
 
 export type MergeFailureReason =
   | "target_branch_changed"
+  | "worktree_branch_changed"
   | "target_repo_dirty"
   | "candidate_changed_since_review"
   | "merge_conflict"
   | "apply_conflict"
+  | "apply_verification_mismatch"
   | "empty_diff";
 
 export interface SafeMergeResult {
@@ -72,6 +93,24 @@ export interface SafeApplyResult {
   changedFiles?: string[];
 }
 
+function parsePorcelainPaths(porcelainOutput: string): Set<string> {
+  const out = new Set<string>();
+  for (const line of porcelainOutput.split("\n")) {
+    if (!line) continue;
+    const rawPath = line.slice(3).trim();
+    if (!rawPath) continue;
+    // Handle rename lines "old -> new"
+    const arrow = rawPath.indexOf(" -> ");
+    if (arrow >= 0) {
+      out.add(rawPath.slice(0, arrow));
+      out.add(rawPath.slice(arrow + 4));
+    } else {
+      out.add(rawPath);
+    }
+  }
+  return out;
+}
+
 export class WorktreeManager {
   private readonly worktreesRoot: string;
 
@@ -82,6 +121,14 @@ export class WorktreeManager {
 
   getCurrentBranch(repoDir: string): string {
     return git(repoDir, ["symbolic-ref", "--short", "HEAD"]);
+  }
+
+  getCurrentBranchOrNull(repoDir: string): string | null {
+    try {
+      return git(repoDir, ["symbolic-ref", "--short", "HEAD"]);
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -100,8 +147,8 @@ export class WorktreeManager {
   }
 
   /**
-   * F03: Captures complete candidate state (branch commits + staged + unstaged + untracked)
-   * using a temporary GIT_INDEX_FILE so the real worktree index is never mutated prematurely.
+   * F03 + M1-03: Captures complete candidate state (branch commits + staged + unstaged + untracked)
+   * using a temporary GIT_INDEX_FILE and raw untrimmed binary diff bytes.
    */
   captureCandidateSnapshot(wt: WorktreeRef): CapturedSnapshot {
     const worktreeHead = git(wt.worktreePath, ["rev-parse", "HEAD"]);
@@ -123,7 +170,9 @@ export class WorktreeManager {
       git(wt.worktreePath, ["add", "-A"], tempEnv);
       const candidateTreeHash = git(wt.worktreePath, ["write-tree"], tempEnv);
 
-      const fullDiff = git(wt.worktreePath, ["diff", "--binary", wt.baseCommit, candidateTreeHash]);
+      // M1-03: Use gitRaw so trailing spaces, blank lines, and missing EOF newlines are never stripped!
+      const fullDiffBytes = gitRaw(wt.worktreePath, ["diff", "--binary", wt.baseCommit, candidateTreeHash]);
+      const fullDiff = fullDiffBytes.toString("utf8");
       const nameOnly = git(wt.worktreePath, ["diff", "--name-only", wt.baseCommit, candidateTreeHash]);
       const changedFiles = nameOnly ? nameOnly.split("\n").filter(Boolean) : [];
 
@@ -133,6 +182,7 @@ export class WorktreeManager {
         worktreeHead,
         candidateTreeHash,
         fullDiff,
+        fullDiffBytes,
         changedFiles,
       };
     } finally {
@@ -141,21 +191,62 @@ export class WorktreeManager {
   }
 
   /**
-   * Codex-style Apply: verifies snapshot invariants and applies the exact reviewed diff
-   * directly to the local working tree WITHOUT creating a git commit.
-   * Runs `git apply --check` first so conflicting local files are never mutated.
+   * M1-01: Inspects whether a task worktree still holds ANY undelivered work
+   * (uncommitted files, unmerged commits on the task branch, or tree diff vs base).
+   */
+  inspectUndeliveredWork(repoDir: string, wt: WorktreeRef): UndeliveredWorkCheck {
+    let hasUncommitted = false;
+    let hasCandidateDiff = false;
+    let unmergedCommitCount = 0;
+
+    if (existsSync(wt.worktreePath)) {
+      const status = git(wt.worktreePath, ["status", "--porcelain"]);
+      hasUncommitted = Boolean(status);
+      try {
+        const snap = this.captureCandidateSnapshot(wt);
+        hasCandidateDiff = snap.changedFiles.length > 0;
+      } catch {
+        // Conservative fail-closed: if we cannot inspect, assume undelivered work exists
+        hasCandidateDiff = true;
+      }
+    }
+
+    try {
+      const countStr = git(repoDir, ["rev-list", "--count", `${wt.targetBranch}..${wt.worktreeBranch}`]);
+      unmergedCommitCount = Number(countStr) || 0;
+    } catch {
+      try {
+        const countStr = git(repoDir, ["rev-list", "--count", `${wt.baseCommit}..${wt.worktreeBranch}`]);
+        unmergedCommitCount = Number(countStr) || 0;
+      } catch {
+        unmergedCommitCount = 0;
+      }
+    }
+
+    return {
+      hasUncommitted,
+      unmergedCommitCount,
+      hasCandidateDiff,
+      hasAny: hasUncommitted || unmergedCommitCount > 0 || hasCandidateDiff,
+    };
+  }
+
+  /**
+   * Codex-style Apply (M1-03 hardened):
+   * Verifies snapshot invariants, writes raw untrimmed binary patch bytes, checks with `git apply --check`,
+   * applies cleanly without creating a commit, and verifies byte-for-byte fidelity on clean target files.
    */
   applyReviewedSnapshot(
     repoDir: string,
     wt: WorktreeRef,
     expectedCandidateTreeHash: string
   ): SafeApplyResult {
-    const currentBranch = this.getCurrentBranch(repoDir);
+    const currentBranch = this.getCurrentBranchOrNull(repoDir);
     if (currentBranch !== wt.targetBranch) {
       return {
         applied: false,
         reason: "target_branch_changed",
-        detail: `Target repo branch changed from '${wt.targetBranch}' to '${currentBranch}'.`,
+        detail: `Target repo branch changed from '${wt.targetBranch}' to '${currentBranch ?? "DETACHED"}'.`,
       };
     }
 
@@ -168,7 +259,7 @@ export class WorktreeManager {
       };
     }
 
-    if (!live.fullDiff.trim()) {
+    if (live.changedFiles.length === 0 || live.fullDiffBytes.length === 0) {
       return {
         applied: false,
         reason: "empty_diff",
@@ -176,12 +267,17 @@ export class WorktreeManager {
       };
     }
 
+    // Track any pre-existing unrelated dirty files in target repo before applying
+    const preDirtyRaw = gitRaw(repoDir, ["status", "--porcelain"]).toString("utf8");
+    const preDirtyPaths = parsePorcelainPaths(preDirtyRaw);
+
     const patchFile = join(
       tmpdir(),
       `harness-apply-${wt.taskId}-${Date.now()}-${Math.random().toString(16).slice(2)}.patch`
     );
     try {
-      writeFileSync(patchFile, `${live.fullDiff}\n`, "utf8");
+      // M1-03: Write raw untrimmed bytes directly (zero trailing-space loss or extra newline corruption)
+      writeFileSync(patchFile, live.fullDiffBytes);
       try {
         git(repoDir, ["apply", "--check", "--whitespace=nowarn", patchFile]);
       } catch (err: any) {
@@ -193,6 +289,45 @@ export class WorktreeManager {
       }
 
       git(repoDir, ["apply", "--whitespace=nowarn", patchFile]);
+
+      // M1-03 Byte-fidelity check on every changed file that had no pre-existing local edits
+      for (const relPath of live.changedFiles) {
+        if (preDirtyPaths.has(relPath)) continue;
+        const targetAbs = join(repoDir, relPath);
+        let expectedBlob: Buffer | null = null;
+        try {
+          expectedBlob = gitRaw(wt.worktreePath, ["cat-file", "blob", `${live.candidateTreeHash}:${relPath}`]);
+        } catch {
+          expectedBlob = null; // File was deleted in candidateTreeHash
+        }
+
+        if (expectedBlob === null) {
+          if (existsSync(targetAbs)) {
+            return {
+              applied: false,
+              reason: "apply_verification_mismatch",
+              detail: `Applied file '${relPath}' still exists on disk after expected deletion.`,
+            };
+          }
+        } else {
+          if (!existsSync(targetAbs)) {
+            return {
+              applied: false,
+              reason: "apply_verification_mismatch",
+              detail: `Expected file '${relPath}' missing after patch apply.`,
+            };
+          }
+          const actualBytes = readFileSync(targetAbs);
+          if (!actualBytes.equals(expectedBlob)) {
+            return {
+              applied: false,
+              reason: "apply_verification_mismatch",
+              detail: `Byte content mismatch after applying '${relPath}' (expected ${expectedBlob.length} bytes, got ${actualBytes.length} bytes).`,
+            };
+          }
+        }
+      }
+
       return {
         applied: true,
         changedFiles: live.changedFiles,
@@ -203,7 +338,8 @@ export class WorktreeManager {
   }
 
   /**
-   * F03: Verifies all 3 invariants before merging; aborts cleanly on conflict and preserves both sides.
+   * F03 + M1-02: Verifies target branch, worktree branch identity (non-detached, unswitched),
+   * target cleanliness, and candidateTreeHash before committing and merging the exact verified commit SHA.
    */
   mergeReviewedSnapshot(
     repoDir: string,
@@ -211,12 +347,22 @@ export class WorktreeManager {
     expectedCandidateTreeHash: string,
     commitMessage: string
   ): SafeMergeResult {
-    const currentBranch = this.getCurrentBranch(repoDir);
+    const currentBranch = this.getCurrentBranchOrNull(repoDir);
     if (currentBranch !== wt.targetBranch) {
       return {
         merged: false,
         reason: "target_branch_changed",
-        detail: `Target repo branch changed from '${wt.targetBranch}' to '${currentBranch}'.`,
+        detail: `Target repo branch changed from '${wt.targetBranch}' to '${currentBranch ?? "DETACHED"}'.`,
+      };
+    }
+
+    // M1-02: Guard against task worktree branch switches or detached HEAD
+    const wtCurrentBranch = this.getCurrentBranchOrNull(wt.worktreePath);
+    if (wtCurrentBranch !== wt.worktreeBranch) {
+      return {
+        merged: false,
+        reason: "worktree_branch_changed",
+        detail: `Task worktree branch changed from '${wt.worktreeBranch}' to '${wtCurrentBranch ?? "DETACHED"}'.`,
       };
     }
 
@@ -244,8 +390,19 @@ export class WorktreeManager {
       git(wt.worktreePath, ["commit", "-m", commitMessage]);
     }
 
+    // M1-02: Merge the exact verified commit SHA whose tree matches expectedCandidateTreeHash
+    const commitToMerge = git(wt.worktreePath, ["rev-parse", "HEAD"]);
+    const commitTreeHash = git(wt.worktreePath, ["rev-parse", `${commitToMerge}^{tree}`]);
+    if (commitTreeHash !== expectedCandidateTreeHash) {
+      return {
+        merged: false,
+        reason: "candidate_changed_since_review",
+        detail: `Committed tree ${commitTreeHash} does not match reviewed tree ${expectedCandidateTreeHash}.`,
+      };
+    }
+
     try {
-      git(repoDir, ["merge", "--no-ff", wt.worktreeBranch, "-m", `merge: ${wt.taskId}`]);
+      git(repoDir, ["merge", "--no-ff", commitToMerge, "-m", `merge: ${wt.taskId}`]);
       const mergedCommit = git(repoDir, ["rev-parse", "HEAD"]);
       return { merged: true, mergedCommit };
     } catch (err: any) {
@@ -263,15 +420,37 @@ export class WorktreeManager {
   }
 
   /**
-   * F03: Refuses deleting a dirty worktree unless explicitly discarded (`forceDiscard: true`).
+   * F03 + M1-01: Refuses deleting a worktree/branch with uncommitted edits OR unmerged commits
+   * unless explicitly discarded (`forceDiscard: true`).
    */
-  removeWorktree(repoDir: string, wt: Pick<WorktreeRef, "taskId" | "worktreePath" | "worktreeBranch">, opts: { forceDiscard?: boolean } = {}): void {
-    if (!opts.forceDiscard && existsSync(wt.worktreePath)) {
-      const status = git(wt.worktreePath, ["status", "--porcelain"]);
-      if (status) {
-        throw new Error(
-          `Refusing to remove worktree '${wt.taskId}' with uncommitted changes without forceDiscard=true`
-        );
+  removeWorktree(
+    repoDir: string,
+    wt: Pick<WorktreeRef, "taskId" | "worktreePath" | "worktreeBranch"> &
+      Partial<Pick<WorktreeRef, "targetBranch" | "baseCommit">>,
+    opts: { forceDiscard?: boolean } = {}
+  ): void {
+    if (!opts.forceDiscard) {
+      if (existsSync(wt.worktreePath)) {
+        const status = git(wt.worktreePath, ["status", "--porcelain"]);
+        if (status) {
+          throw new Error(
+            `Refusing to remove worktree '${wt.taskId}' with uncommitted changes without forceDiscard=true`
+          );
+        }
+      }
+      const refBase = wt.targetBranch ?? wt.baseCommit;
+      if (refBase) {
+        let unmergedCount = 0;
+        try {
+          unmergedCount = Number(git(repoDir, ["rev-list", "--count", `${refBase}..${wt.worktreeBranch}`])) || 0;
+        } catch {
+          unmergedCount = 0;
+        }
+        if (unmergedCount > 0) {
+          throw new Error(
+            `Refusing to remove worktree branch '${wt.worktreeBranch}' with ${unmergedCount} unmerged commit(s) without forceDiscard=true`
+          );
+        }
       }
     }
     if (existsSync(wt.worktreePath)) {

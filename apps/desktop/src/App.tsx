@@ -62,6 +62,7 @@ export function App() {
   const [assistantFeed, setAssistantFeed] = useState<GlobalFeedEntry[]>([]);
   const [streamLogs, setStreamLogs] = useState<Record<string, string[]>>({});
   const [liveAssistantText, setLiveAssistantText] = useState<Record<string, string>>({});
+  const [draftByTask, setDraftByTask] = useState<Record<string, string>>({});
 
   const [theme, setTheme] = useState<ThemePreference>(() => {
     const saved = localStorage.getItem("harness.theme") as ThemePreference | null;
@@ -72,6 +73,7 @@ export function App() {
   });
 
   const initializedBoot = useRef(false);
+  const taskDetailRequestSeq = useRef(0);
   const selectedTaskIdRef = useRef<string | null>(selectedTaskId);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   const lastTaskByProjectRef = useRef<Record<string, string>>(lastTaskByProject);
@@ -137,9 +139,16 @@ export function App() {
   }, []);
 
   const openTaskDetail = useCallback(async (c: HarnessApiClient, taskId: string, autoRightPanel: boolean) => {
+    const reqSeq = ++taskDetailRequestSeq.current;
+    selectedTaskIdRef.current = taskId;
     setSelectedTaskId(taskId);
     setActiveView("task");
+    // CR-08: Immediately clear mismatched detail so user never sees or acts on stale task while switching
+    setTaskDetail((prev) => (prev?.task.id === taskId ? prev : null));
     const det = await c.getTaskDetail(taskId).catch(() => null);
+    if (reqSeq !== taskDetailRequestSeq.current || selectedTaskIdRef.current !== taskId) {
+      return;
+    }
     setTaskDetail(det);
     if (autoRightPanel) {
       setRightPanelOpen(
@@ -173,6 +182,7 @@ export function App() {
             return;
           }
         }
+        selectedTaskIdRef.current = null;
         setSelectedTaskId(null);
         setTaskDetail(null);
         setRightPanelOpen(false);
@@ -182,7 +192,12 @@ export function App() {
 
       const taskIdToReload = overrideTaskId !== undefined ? overrideTaskId : selectedTaskIdRef.current;
       if (taskIdToReload) {
+        const reqSeq = ++taskDetailRequestSeq.current;
         const det = await c.getTaskDetail(taskIdToReload).catch(() => null);
+        // CR-08: Discard stale background refresh if user switched to another task mid-flight
+        if (reqSeq !== taskDetailRequestSeq.current || selectedTaskIdRef.current !== taskIdToReload) {
+          return;
+        }
         setTaskDetail(det);
       }
     },
@@ -534,12 +549,26 @@ export function App() {
           />
         )}
 
-        {activeView === "task" && taskDetail && (
+        {activeView === "task" && selectedTaskId && (!taskDetail || taskDetail.task.id !== selectedTaskId) && (
+          <div style={{ padding: 48, color: "var(--ink-muted)", fontSize: "13.5px" }}>
+            正在加载子代理空间…
+          </div>
+        )}
+
+        {activeView === "task" && taskDetail && taskDetail.task.id === selectedTaskId && (
           <TaskWorkspace
+            key={taskDetail.task.id}
             client={client}
             detail={taskDetail}
             project={taskProject}
             executors={executors}
+            draft={draftByTask[taskDetail.task.id] ?? ""}
+            onChangeDraft={(val) =>
+              setDraftByTask((prev) => ({
+                ...prev,
+                [taskDetail.task.id]: val,
+              }))
+            }
             liveStreamLines={streamLogs[taskDetail.task.id] ?? []}
             liveAssistantText={liveAssistantText[taskDetail.task.id] ?? ""}
             rightPanelOpen={rightPanelOpen}
@@ -583,8 +612,9 @@ export function App() {
         )}
       </main>
 
-      {showRightPanel && taskDetail && (
+      {showRightPanel && taskDetail && taskDetail.task.id === selectedTaskId && (
         <ChangesPanel
+          key={taskDetail.task.id}
           client={client}
           detail={taskDetail}
           defaultIde={defaultIde}

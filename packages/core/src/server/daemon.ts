@@ -350,6 +350,8 @@ export class CoreDaemonServer {
         const pidParam = url.searchParams.get("projectId");
         const projectId = pidParam === null ? undefined : pidParam === "all" ? null : pidParam;
         const deleted = this.runtime.store.clearAssistantMessages(projectId);
+        // CR-06: Synchronously clear in-memory router history & bump epoch
+        this.router.clearScopeHistory(projectId);
         sendJson(res, 200, { deleted });
         return;
       }
@@ -544,6 +546,8 @@ export class CoreDaemonServer {
       this.wss = null;
     }
     if (this.httpServer) {
+      this.httpServer.closeIdleConnections?.();
+      this.httpServer.closeAllConnections?.();
       await new Promise<void>((resolve) => this.httpServer!.close(() => resolve()));
       this.httpServer = null;
     }
