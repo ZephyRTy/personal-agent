@@ -1,0 +1,10 @@
+{
+  "name": "phase0-acp-worktree-spike",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "verify:local": "node src/verify-local.ts",
+    "spike:live": "node src/run-spike.ts"
+  }
+}
