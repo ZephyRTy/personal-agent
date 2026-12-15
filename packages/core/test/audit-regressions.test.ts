@@ -4,7 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExecutorCapabilities } from "@personal-agent/shared";
+import { formatVerificationLabel, type ExecutorCapabilities } from "@personal-agent/shared";
 import {
   CommandRouter,
   CoreDaemonServer,
@@ -35,7 +35,7 @@ function createRepo(repoDir: string, branch = "feat/audit-reg"): void {
         name: "audit-sample",
         scripts: {
           typecheck: "node -e 'process.exit(0)'",
-          test: "node -e 'console.error(\"unit test failed\"); process.exit(1)'",
+          test: "node -e 'console.log(\"REAL_TEST_INVOKED\"); console.error(\"unit test failed\"); process.exit(1)'",
         },
       },
       null,
@@ -482,16 +482,55 @@ test("M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07", asyn
     assert.equal(defaultVerify.verifyKind, "typecheck");
     assert.equal(defaultVerify.verificationStatus, "verified_pass");
     assert.equal(defaultVerify.snapshot?.verificationEvidence?.includes("kind=typecheck"), true);
+    assert.equal(
+      formatVerificationLabel(defaultVerify.verificationStatus, defaultVerify.snapshot?.verificationEvidence),
+      "类型检查已通过（未运行单测）"
+    );
 
+    // Real failing test script outputs REAL_TEST_INVOKED -> classified as test + failed
     const explicitTestVerify = await runtime.verifyTaskSnapshot(vTask.id, { command: "npm test" });
     assert.equal(explicitTestVerify.verifyKind, "test");
     assert.equal(explicitTestVerify.verificationStatus, "failed");
+    assert.equal(explicitTestVerify.output.includes("REAL_TEST_INVOKED"), true);
+    assert.equal(
+      formatVerificationLabel(explicitTestVerify.verificationStatus, explicitTestVerify.snapshot?.verificationEvidence),
+      "测试未通过，请查看详情"
+    );
 
-    // M1-04 re-audit counterexample: `echo npm test` MUST be classified as `custom`, NEVER `test`!
-    const echoTestVerify = await runtime.verifyTaskSnapshot(vTask.id, { command: "echo npm test" });
-    assert.equal(echoTestVerify.verifyKind, "custom", "echo npm test MUST NOT be classified as test");
-    assert.equal(echoTestVerify.snapshot?.verificationEvidence?.includes("kind=custom"), true);
-    assert.equal(echoTestVerify.snapshot?.verificationEvidence?.includes("source=harness_exec"), true);
+    // M1-04 Round-2 counterexamples: echo / --help / --version MUST ALL be `custom` and NEVER display "测试已通过"
+    for (const deceptiveCmd of ["echo npm test", "npm test --help", "npm test --version", "node --test --help"]) {
+      const decRes = await runtime.verifyTaskSnapshot(vTask.id, { command: deceptiveCmd });
+      assert.equal(decRes.verifyKind, "custom", `${deceptiveCmd} must be classified as custom`);
+      assert.equal(decRes.output.includes("REAL_TEST_INVOKED"), false, `${deceptiveCmd} did not invoke real test script`);
+      const label = formatVerificationLabel(decRes.verificationStatus, decRes.snapshot?.verificationEvidence);
+      assert.equal(label, `自定义命令已通过（${deceptiveCmd}）`);
+      assert.notEqual(label, "测试已通过");
+    }
+
+    // Legitimate passing real test (including legal pass-through args) IS classified as `test` -> "测试已通过"
+    writeFileSync(
+      join(vTask.worktreePath!, "package.json"),
+      JSON.stringify(
+        {
+          name: "audit-sample",
+          scripts: {
+            typecheck: "node -e 'process.exit(0)'",
+            test: "node -e 'console.log(\"REAL_TEST_INVOKED\", process.argv.slice(1).join(\" \")); process.exit(0)' --",
+          },
+        },
+        null,
+        2
+      )
+    );
+    const passTestVerify = await runtime.verifyTaskSnapshot(vTask.id, { command: "npm test -- --tag=smoke" });
+    assert.equal(passTestVerify.verifyKind, "test");
+    assert.equal(passTestVerify.verificationStatus, "verified_pass");
+    assert.equal(passTestVerify.output.includes("REAL_TEST_INVOKED"), true);
+    assert.equal(passTestVerify.output.includes("--tag=smoke"), true);
+    assert.equal(
+      formatVerificationLabel(passTestVerify.verificationStatus, passTestVerify.snapshot?.verificationEvidence),
+      "测试已通过"
+    );
 
     const chainedVerify = await runtime.verifyTaskSnapshot(vTask.id, { command: "echo ok && npm run typecheck" });
     assert.equal(chainedVerify.verifyKind, "custom", "Chained shell commands MUST be classified as custom");

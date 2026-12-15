@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  classifyVerifyCommand,
   narrowPermissionLevel,
   type AppendTaskInput,
   type Approval,
@@ -16,6 +17,7 @@ import {
   type Task,
   type TaskStatus,
   type VerificationStatus,
+  type VerifyKind,
 } from "@personal-agent/shared";
 import { HarnessStore } from "../db/store.ts";
 import type { ExecutorRegistry, ExecutorRunHandle, StreamEvent } from "../executors/types.ts";
@@ -71,39 +73,7 @@ export interface QueuedSupplement {
   createdAt: string;
 }
 
-export type VerifyKind = "typecheck" | "test" | "build" | "custom";
-
-export function classifyVerifyCommand(command: string): VerifyKind {
-  const trimmed = command.trim();
-  if (!trimmed) return "custom";
-  // M1-04: Reject shell chaining, redirection, command substitution, pipes, or multiline scripts as "custom"
-  if (/[;&|><`\n]|\$\(/.test(trimmed)) {
-    return "custom";
-  }
-  const lower = trimmed.toLowerCase();
-  if (
-    /^(?:npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+(?:run\s+)?test|npx\s+(?:vitest|jest)|vitest|jest|pytest|go\s+test|cargo\s+test|node\s+(?:--[^\s]+\s+)*--test)(?:\s+.*)?$/.test(
-      lower
-    )
-  ) {
-    return "test";
-  }
-  if (
-    /^(?:npm\s+run\s+typecheck|pnpm\s+(?:run\s+)?typecheck|yarn\s+(?:run\s+)?typecheck|npx\s+tsc|tsc|mypy|pyright|cargo\s+check)(?:\s+.*)?$/.test(
-      lower
-    )
-  ) {
-    return "typecheck";
-  }
-  if (
-    /^(?:npm\s+run\s+build|pnpm\s+(?:run\s+)?build|yarn\s+(?:run\s+)?build|vite\s+build|cargo\s+build|go\s+build)(?:\s+.*)?$/.test(
-      lower
-    )
-  ) {
-    return "build";
-  }
-  return "custom";
-}
+export { classifyVerifyCommand, type VerifyKind } from "@personal-agent/shared";
 
 export function detectReadOnlyConstraint(text: string): boolean {
   const t = text.trim().toLowerCase();

@@ -561,7 +561,8 @@ export function TaskWorkspace({
                 >
                   {friendlyVerificationLabel(
                     latestSnapshot?.verificationStatus ?? "unverified",
-                    latestSnapshot?.verificationEvidence
+                    latestSnapshot?.verificationEvidence,
+                    latestSnapshot?.executorSelfReport
                   )}
                 </span>
               </div>

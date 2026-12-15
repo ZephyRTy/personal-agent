@@ -187,7 +187,8 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
             >
               {friendlyVerificationLabel(
                 latestSnapshot.verificationStatus,
-                latestSnapshot.verificationEvidence
+                latestSnapshot.verificationEvidence,
+                latestSnapshot.executorSelfReport
               )}
             </span>
             {!isRunning && (

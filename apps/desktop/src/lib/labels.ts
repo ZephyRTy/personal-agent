@@ -1,4 +1,4 @@
-import type { TaskStatus, VerificationStatus } from "@personal-agent/shared";
+import { formatVerificationLabel, type TaskStatus, type VerificationStatus } from "@personal-agent/shared";
 
 export function friendlyExecutorName(executorId: string | null | undefined): string {
   if (!executorId) return "默认助理";
@@ -36,29 +36,10 @@ export function statusTone(status: TaskStatus): "amber" | "blue" | "sage" | "ros
 
 export function friendlyVerificationLabel(
   status: VerificationStatus,
-  evidence?: string | null
+  evidence?: string | null,
+  executorSelfReport?: string | null
 ): string {
-  const kindMatch = evidence?.match(/^kind=(\w+)/m)?.[1];
-  const cmdMatch = evidence?.match(/^command=(.+)$/m)?.[1]?.trim();
-  const sourceMatch = evidence?.match(/^source=(\w+)/m)?.[1];
-  const changedDuring = Boolean(evidence?.includes("校验期间工作区文件发生变化"));
-
-  if (status === "verified_pass") {
-    if (kindMatch === "test") return "测试已通过";
-    if (kindMatch === "typecheck") return "类型检查已通过（未运行单测）";
-    if (kindMatch === "build") return "构建校验已通过（未运行单测）";
-    if (kindMatch === "custom" && cmdMatch) return `自定义命令已通过（${cmdMatch}）`;
-    if (cmdMatch) return `校验已通过（${cmdMatch}）`;
-    return sourceMatch === "harness_exec" ? "指定校验已通过" : "校验状态待确认";
-  }
-  if (status === "failed") {
-    if (kindMatch === "test") return "测试未通过，请查看详情";
-    if (kindMatch === "typecheck") return "类型检查未通过，请查看详情";
-    if (kindMatch === "build") return "构建校验未通过，请查看详情";
-    return cmdMatch ? `自定义命令未通过（${cmdMatch}）` : "校验未通过，请查看详情";
-  }
-  if (changedDuring) return "校验期间文件有变化，请重新校验";
-  return "尚未运行校验";
+  return formatVerificationLabel(status, evidence, executorSelfReport);
 }
 
 export function friendlyMergeAdvice(reason?: string, detail?: string): string {
