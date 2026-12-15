@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { CommandRouteResult, ExecutorConfig, Project } from "@personal-agent/shared";
-import { ArrowUp, ArrowUpRight, CornerDownRight, FolderGit2, FolderPlus, ShieldCheck, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, CornerDownRight, FolderGit2, FolderPlus, ShieldCheck, Trash2, X } from "lucide-react";
 import { friendlyExecutorName, friendlyStatusLabel } from "../lib/labels.ts";
 import { MarkdownContent } from "./MarkdownContent.tsx";
 
@@ -20,6 +20,7 @@ interface GlobalAssistantViewProps {
   feed: GlobalFeedEntry[];
   attachedTask: { id: string; title: string } | null;
   onDetachTask: () => void;
+  onClearFeed: () => Promise<void>;
   onAddProjectFolder: () => Promise<void>;
   onSubmitAssistant: (payload: {
     text: string;
@@ -40,6 +41,7 @@ export function GlobalAssistantView({
   feed,
   attachedTask,
   onDetachTask,
+  onClearFeed,
   onAddProjectFolder,
   onSubmitAssistant,
   onOpenTask,
@@ -140,7 +142,20 @@ export function GlobalAssistantView({
       <div className="canvas-scroll">
         <div className="reading-column">
           <header className="doc-header">
-            <h1 className="doc-title">超级助理</h1>
+            <div className="doc-title-row">
+              <h1 className="doc-title">超级助理</h1>
+              {feed.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ fontSize: "12.5px" }}
+                  onClick={() => void onClearFeed()}
+                >
+                  <Trash2 size={13} aria-hidden="true" />
+                  <span>清空记录</span>
+                </button>
+              )}
+            </div>
             <div className="doc-meta-line">
               <span>
                 {effectiveScope === "project" && activeProject

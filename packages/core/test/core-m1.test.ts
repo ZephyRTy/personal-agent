@@ -644,14 +644,25 @@ test("Super Assistant Semantic Brain Routing, Codex-style Apply Diff, and Daemon
     });
     const projectId = projRes.json.project.id as string;
 
-    // 2. Meta question "你是什么模型" -> direct_reply with ZERO subagents spawned
+    // 2. Meta question "你是什么模型" -> direct_reply with ZERO subagents spawned + persisted in assistant_messages
     const metaRes = await api(server, "POST", "/api/commands", {
       idempotencyKey: "cmd-meta-model",
       projectId,
+      source: "assistant",
+      scopeLabel: "brain-repo",
       text: "你是什么模型",
     });
     assert.equal(metaRes.json.action, "direct_reply");
     assert.equal(store.listTasks({ projectId }).length, 0, "Meta chat must never spawn a subagent");
+
+    const savedFeed = await api(server, "GET", `/api/assistant/messages?projectId=${projectId}`);
+    assert.equal(savedFeed.status, 200);
+    assert.equal(savedFeed.json.messages.length, 1);
+    assert.equal(savedFeed.json.messages[0].inputText, "你是什么模型");
+
+    const clearedFeed = await api(server, "DELETE", `/api/assistant/messages?projectId=${projectId}`);
+    assert.equal(clearedFeed.status, 200);
+    assert.equal(clearedFeed.json.deleted, 1);
 
     // 3. Semantic new_task + semantic append_task ("JWT 过期时间改成 7 天" without any keyword prefix!)
     const authRes = await api(server, "POST", "/api/commands", {
@@ -733,7 +744,43 @@ test("Super Assistant Semantic Brain Routing, Codex-style Apply Diff, and Daemon
     assert.equal(conflictApply.status, 409);
     assert.equal(conflictApply.json.applyResult.reason, "apply_conflict");
     assert.equal(readFileSync(join(repoDir, "src/applied_only.ts"), "utf8"), "export_const_applied=user_local_edit;\n");
-    await api(server, "POST", `/api/tasks/${conflictTaskId}/discard`);
+    git(repoDir, ["checkout", "--", "src/applied_only.ts"]);
+
+    // 7. T06: External edit inside worktree after preview MUST invalidate old snapshot (409 candidate_changed_since_review)
+    const conflictTask = store.getTask(conflictTaskId)!;
+    writeFileSync(join(conflictTask.worktreePath!, "src/ide_edit.ts"), "export const ide = 1;\n");
+    const staleApply = await api(server, "POST", `/api/tasks/${conflictTaskId}/apply`, {
+      snapshotId: conflictSnap.json.snapshot.id,
+    });
+    assert.equal(staleApply.status, 409);
+    assert.equal(staleApply.json.applyResult.reason, "candidate_changed_since_review");
+
+    // 8. T08: Verification runner records honest failed -> verified_pass on live snapshot
+    const failVerify = await api(server, "POST", `/api/tasks/${conflictTaskId}/verify`, {
+      command: "echo 'boom' >&2; exit 1",
+    });
+    assert.equal(failVerify.status, 200);
+    assert.equal(failVerify.json.verificationStatus, "failed");
+    assert.equal(failVerify.json.snapshot.verificationStatus, "failed");
+
+    const passVerify = await api(server, "POST", `/api/tasks/${conflictTaskId}/verify`, {
+      command: "echo 'all-green-ok'",
+    });
+    assert.equal(passVerify.status, 200);
+    assert.equal(passVerify.json.verificationStatus, "verified_pass");
+    assert.equal(passVerify.json.snapshot.verificationStatus, "verified_pass");
+    assert.equal(passVerify.json.snapshot.verificationEvidence.includes("all-green-ok"), true);
+
+    // 9. Complete & Delete task cleanly (including worktree cleanup & cascade DB delete)
+    const completeRes = await api(server, "POST", `/api/tasks/${conflictTaskId}/complete`);
+    assert.equal(completeRes.status, 200);
+    assert.equal(completeRes.json.task.status, "archived");
+
+    const delRes = await api(server, "DELETE", `/api/tasks/${conflictTaskId}`);
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.deleted, true);
+    assert.equal(store.getTask(conflictTaskId), null);
+    assert.equal(existsSync(conflictTask.worktreePath!), false);
   } finally {
     await mockBrain.close();
     await runtime.shutdownAll();

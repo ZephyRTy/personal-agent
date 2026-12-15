@@ -2,6 +2,7 @@ import type {
   AppendTaskInput,
   Approval,
   Artifact,
+  AssistantMessageRecord,
   CommandRouteResult,
   CreateProjectInput,
   ExecutorConfig,
@@ -12,6 +13,7 @@ import type {
   Run,
   SubmitCommandInput,
   Task,
+  VerificationStatus,
   WsServerMessage,
 } from "@personal-agent/shared";
 
@@ -146,12 +148,36 @@ export class HarnessApiClient {
   submitCommand(input: SubmitCommandInput) {
     return this.request<CommandRouteResult>("POST", "/api/commands", input);
   }
+  listAssistantMessages(projectId?: string | null) {
+    const q = projectId === undefined ? "" : `?projectId=${encodeURIComponent(projectId === null ? "all" : projectId)}`;
+    return this.request<{ messages: AssistantMessageRecord[] }>("GET", `/api/assistant/messages${q}`);
+  }
+  clearAssistantMessages(projectId?: string | null) {
+    const q = projectId === undefined ? "" : `?projectId=${encodeURIComponent(projectId === null ? "all" : projectId)}`;
+    return this.request<{ deleted: number }>("DELETE", `/api/assistant/messages${q}`);
+  }
 
   listTasks() {
     return this.request<{ tasks: Task[] }>("GET", "/api/tasks");
   }
   getTaskDetail(id: string) {
     return this.request<TaskDetailPayload>("GET", `/api/tasks/${id}`);
+  }
+  deleteTask(id: string) {
+    return this.request<{ deleted: boolean }>("DELETE", `/api/tasks/${id}`);
+  }
+  completeTask(id: string) {
+    return this.request<{ task: Task }>("POST", `/api/tasks/${id}/complete`);
+  }
+  verifyTask(id: string, command?: string) {
+    return this.request<{
+      snapshot: ReviewSnapshot | null;
+      command: string;
+      exitCode: number;
+      output: string;
+      verificationStatus: VerificationStatus;
+      task: Task;
+    }>("POST", `/api/tasks/${id}/verify`, command ? { command } : {});
   }
   pauseTask(id: string) {
     return this.request<{ task: Task }>("POST", `/api/tasks/${id}/pause`);

@@ -12,6 +12,7 @@ import {
   MergeTaskInputSchema,
   ResolveApprovalInputSchema,
   SubmitCommandInputSchema,
+  VerifyTaskInputSchema,
   type WsServerMessage,
 } from "@personal-agent/shared";
 import { DirectLlmAdapter } from "../executors/direct-llm.ts";
@@ -338,10 +339,34 @@ export class CoreDaemonServer {
         return;
       }
 
+      // Super Assistant Persistent Messages
+      if (method === "GET" && path === "/api/assistant/messages") {
+        const pidParam = url.searchParams.get("projectId");
+        const projectId = pidParam === null ? undefined : pidParam === "all" ? null : pidParam;
+        sendJson(res, 200, { messages: this.runtime.store.listAssistantMessages({ projectId }) });
+        return;
+      }
+      if (method === "DELETE" && path === "/api/assistant/messages") {
+        const pidParam = url.searchParams.get("projectId");
+        const projectId = pidParam === null ? undefined : pidParam === "all" ? null : pidParam;
+        const deleted = this.runtime.store.clearAssistantMessages(projectId);
+        sendJson(res, 200, { deleted });
+        return;
+      }
+
       // Commands (Single Entry Command Center)
       if (method === "POST" && path === "/api/commands") {
         const body = SubmitCommandInputSchema.parse(await readJsonBody(req));
         const result = await this.router.handleCommand(body);
+        if (body.source === "assistant" && !result.deduplicated) {
+          this.runtime.store.appendAssistantMessage({
+            id: body.idempotencyKey,
+            projectId: body.projectId ?? null,
+            scopeLabel: body.scopeLabel ?? (body.projectId ? "当前项目" : "全部项目"),
+            inputText: body.text,
+            result,
+          });
+        }
         sendJson(res, 200, result);
         return;
       }
@@ -369,9 +394,14 @@ export class CoreDaemonServer {
         });
         return;
       }
+      if (method === "DELETE" && taskDetail) {
+        const deleted = this.runtime.deleteTask(taskDetail[1]);
+        sendJson(res, deleted ? 200 : 404, { deleted });
+        return;
+      }
 
       const taskAction = path.match(
-        /^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|append|snapshot|apply|merge|discard|open-ide|terminal-exec)$/
+        /^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|append|snapshot|verify|apply|merge|complete|discard|open-ide|terminal-exec)$/
       );
       if (method === "POST" && taskAction) {
         const [, taskId, action] = taskAction;
@@ -445,6 +475,20 @@ export class CoreDaemonServer {
         if (action === "snapshot") {
           const snap = this.runtime.captureTaskSnapshot(taskId);
           sendJson(res, 200, snap);
+          return;
+        }
+        if (action === "verify") {
+          const body = VerifyTaskInputSchema.parse(await readJsonBody(req));
+          const verifyResult = await this.runtime.verifyTaskSnapshot(taskId, body);
+          sendJson(res, 200, {
+            ...verifyResult,
+            task: this.runtime.store.getTask(taskId),
+          });
+          return;
+        }
+        if (action === "complete") {
+          const task = this.runtime.completeTask(taskId);
+          sendJson(res, 200, { task });
           return;
         }
         if (action === "apply") {

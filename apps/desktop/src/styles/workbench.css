@@ -973,6 +973,31 @@
   white-space: nowrap;
 }
 
+.kanban-card-wrap {
+  position: relative;
+  min-inline-size: 0;
+}
+
+.kanban-card-quick-actions {
+  position: absolute;
+  inset-block-start: 6px;
+  inset-inline-end: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  opacity: 0;
+  transition: opacity 140ms var(--ease-out);
+}
+
+.kanban-card-wrap:hover .kanban-card-quick-actions,
+.kanban-card-wrap:focus-within .kanban-card-quick-actions {
+  opacity: 1;
+}
+
 /* ---------- Clean Settings & Sections ---------- */
 .clean-section {
   padding: 18px 20px;

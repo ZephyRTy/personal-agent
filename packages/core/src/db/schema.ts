@@ -130,6 +130,16 @@ CREATE TABLE IF NOT EXISTS executor_configs (
   cooldown_until      TEXT,
   updated_at          TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS assistant_messages (
+  id                  TEXT PRIMARY KEY,
+  project_id          TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  scope_label         TEXT NOT NULL,
+  input_text          TEXT NOT NULL,
+  result_json         TEXT NOT NULL,
+  created_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_messages_project ON assistant_messages(project_id, created_at ASC);
 `;
 
 export class HarnessDatabase {

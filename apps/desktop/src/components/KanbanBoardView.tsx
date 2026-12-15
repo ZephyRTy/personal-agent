@@ -1,11 +1,13 @@
 import type { Project, Task } from "@personal-agent/shared";
-import { Sparkles } from "lucide-react";
+import { Check, Sparkles, Trash2 } from "lucide-react";
 import { friendlyStatusLabel } from "../lib/labels.ts";
 
 interface KanbanBoardViewProps {
   activeProject: Project | null;
   tasks: Task[];
   onOpenTask: (taskId: string) => void;
+  onCompleteTask: (taskId: string) => void;
+  onDeleteTask: (taskId: string) => void;
   onOpenAssistant: () => void;
 }
 
@@ -21,7 +23,14 @@ const COLUMNS: Array<{
   { key: "done", label: "已完成", dot: "neutral", statuses: ["archived", "cancelled", "failed"] },
 ];
 
-export function KanbanBoardView({ activeProject, tasks, onOpenTask, onOpenAssistant }: KanbanBoardViewProps) {
+export function KanbanBoardView({
+  activeProject,
+  tasks,
+  onOpenTask,
+  onCompleteTask,
+  onDeleteTask,
+  onOpenAssistant,
+}: KanbanBoardViewProps) {
   return (
     <>
       <div className="canvas-top-strip" />
@@ -62,22 +71,58 @@ export function KanbanBoardView({ activeProject, tasks, onOpenTask, onOpenAssist
                   {items.length === 0 ? (
                     <div style={{ padding: "12px 6px", fontSize: "12.5px", color: "var(--ink-muted)" }}>暂无</div>
                   ) : (
-                    items.map((t) => (
-                      <button
-                        key={t.id}
-                        type="button"
-                        className="kanban-card"
-                        title={t.title}
-                        onClick={() => onOpenTask(t.id)}
-                      >
-                        <div className="kanban-card-title">{t.title}</div>
-                        <div className="kanban-card-meta">
-                          <span>{friendlyStatusLabel(t.status)}</span>
-                          {t.permLevel === "read_only" && <span>· 只读分析</span>}
-                          {t.targetBranch && <span className="kanban-card-meta-branch">· {t.targetBranch}</span>}
+                    items.map((t) => {
+                      const isRunning = t.status === "running" || t.status === "needs_input";
+                      return (
+                        <div key={t.id} className="kanban-card-wrap">
+                          <button
+                            type="button"
+                            className="kanban-card"
+                            title={t.title}
+                            onClick={() => onOpenTask(t.id)}
+                          >
+                            <div className="kanban-card-title">{t.title}</div>
+                            <div className="kanban-card-meta">
+                              <span>{friendlyStatusLabel(t.status)}</span>
+                              {t.permLevel === "read_only" && <span>· 只读分析</span>}
+                              {t.targetBranch && <span className="kanban-card-meta-branch">· {t.targetBranch}</span>}
+                            </div>
+                          </button>
+                          {!isRunning && (
+                            <div className="kanban-card-quick-actions">
+                              {t.status === "ready_for_review" && (
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  style={{ inlineSize: 24, blockSize: 24 }}
+                                  title="标为已完成"
+                                  aria-label={`标为已完成：${t.title}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onCompleteTask(t.id);
+                                  }}
+                                >
+                                  <Check size={13} aria-hidden="true" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ inlineSize: 24, blockSize: 24, color: "var(--rose)" }}
+                                title="删除任务"
+                                aria-label={`删除任务：${t.title}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDeleteTask(t.id);
+                                }}
+                              >
+                                <Trash2 size={13} aria-hidden="true" />
+                              </button>
+                            </div>
+                          )}
                         </div>
-                      </button>
-                    ))
+                      );
+                    })
                   )}
                 </section>
               );

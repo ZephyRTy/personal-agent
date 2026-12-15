@@ -2,6 +2,8 @@ import {
   selectPermissionOption,
   type Approval,
   type Artifact,
+  type AssistantMessageRecord,
+  type CommandRouteResult,
   type CreateProjectInput,
   type EventType,
   type ExecutorCapabilities,
@@ -505,6 +507,28 @@ export class HarnessStore {
     return res;
   }
 
+  deleteTask(taskId: string): boolean {
+    let deleted = false;
+    let ev: HarnessEvent | null = null;
+    this.database.transaction(() => {
+      const existing = this.getTask(taskId);
+      if (!existing) return;
+      // Delete review_snapshots first so diff_artifact_id FK doesn't block cascade delete of artifacts
+      this.db.prepare(`DELETE FROM review_snapshots WHERE task_id = ?`).run(taskId);
+      const res = this.db.prepare(`DELETE FROM tasks WHERE id = ?`).run(taskId);
+      deleted = Number(res.changes) > 0;
+      if (deleted) {
+        ev = this.appendEvent({
+          taskId: null,
+          eventType: "task_state_changed",
+          payload: { deletedTaskId: taskId, title: existing.title },
+        });
+      }
+    });
+    if (ev) this.emit(ev);
+    return deleted;
+  }
+
   // ---------- Runs & Lease State Machine (Atomic with Events) ----------
 
   startRun(
@@ -993,6 +1017,37 @@ export class HarnessStore {
     return res;
   }
 
+  updateReviewSnapshotVerification(
+    snapshotId: string,
+    verificationStatus: VerificationStatus,
+    verificationEvidence: string | null
+  ): { snapshot: ReviewSnapshot; event: HarnessEvent } {
+    const res = this.database.transaction(() => {
+      const snap = this.getReviewSnapshot(snapshotId);
+      if (!snap) throw new Error(`ReviewSnapshot not found: ${snapshotId}`);
+      this.db
+        .prepare(`UPDATE review_snapshots SET verification_status = ?, verification_evidence = ? WHERE id = ?`)
+        .run(verificationStatus, verificationEvidence, snapshotId);
+
+      const ev = this.appendEvent({
+        taskId: snap.taskId,
+        runId: snap.runId,
+        eventType: "snapshot_captured",
+        payload: {
+          snapshotId,
+          targetBranch: snap.targetBranch,
+          candidateTreeHash: snap.candidateTreeHash,
+          changedFileCount: snap.changedFiles.length,
+          verificationStatus,
+          verified: true,
+        },
+      });
+      return { snapshot: this.getReviewSnapshot(snapshotId)!, event: ev };
+    });
+    this.emit(res.event);
+    return res;
+  }
+
   updateReviewSnapshotMerge(
     snapshotId: string,
     mergeStatus: MergeStatus,
@@ -1085,5 +1140,75 @@ export class HarnessStore {
   listExecutorConfigs(): ExecutorConfig[] {
     const rows = this.db.prepare(`SELECT * FROM executor_configs ORDER BY executor_id ASC`).all() as Row[];
     return rows.map(mapExecutorConfig);
+  }
+
+  // ---------- Super Assistant Persistent Chat History ----------
+
+  appendAssistantMessage(input: {
+    id: string;
+    projectId: string | null;
+    scopeLabel: string;
+    inputText: string;
+    result: CommandRouteResult;
+  }): AssistantMessageRecord {
+    const createdAt = nowIso();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO assistant_messages
+          (id, project_id, scope_label, input_text, result_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.projectId,
+        input.scopeLabel,
+        input.inputText,
+        JSON.stringify(input.result),
+        createdAt
+      );
+    return {
+      id: input.id,
+      projectId: input.projectId,
+      scopeLabel: input.scopeLabel,
+      inputText: input.inputText,
+      result: input.result,
+      createdAt,
+    };
+  }
+
+  listAssistantMessages(opts: { projectId?: string | null; limit?: number } = {}): AssistantMessageRecord[] {
+    const limit = opts.limit ?? 80;
+    let rows: Row[];
+    if (opts.projectId === undefined) {
+      rows = this.db
+        .prepare(`SELECT * FROM assistant_messages ORDER BY created_at DESC LIMIT ?`)
+        .all(limit) as Row[];
+    } else if (opts.projectId === null) {
+      rows = this.db
+        .prepare(`SELECT * FROM assistant_messages WHERE project_id IS NULL ORDER BY created_at DESC LIMIT ?`)
+        .all(limit) as Row[];
+    } else {
+      rows = this.db
+        .prepare(`SELECT * FROM assistant_messages WHERE project_id = ? ORDER BY created_at DESC LIMIT ?`)
+        .all(opts.projectId, limit) as Row[];
+    }
+    return rows.reverse().map((r) => ({
+      id: String(r.id),
+      projectId: (r.project_id as string | null) ?? null,
+      scopeLabel: String(r.scope_label),
+      inputText: String(r.input_text),
+      result: JSON.parse(String(r.result_json)) as CommandRouteResult,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  clearAssistantMessages(projectId?: string | null): number {
+    if (projectId === undefined) {
+      return Number(this.db.prepare(`DELETE FROM assistant_messages`).run().changes);
+    }
+    if (projectId === null) {
+      return Number(this.db.prepare(`DELETE FROM assistant_messages WHERE project_id IS NULL`).run().changes);
+    }
+    return Number(this.db.prepare(`DELETE FROM assistant_messages WHERE project_id = ?`).run(projectId).changes);
   }
 }

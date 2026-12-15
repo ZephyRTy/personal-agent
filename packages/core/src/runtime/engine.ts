@@ -1,4 +1,5 @@
-import { mkdirSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   narrowPermissionLevel,
@@ -740,6 +741,131 @@ export class TaskRuntimeEngine {
       mergedCommit: result.mergedCommit ?? null,
     });
     return result;
+  }
+
+  /**
+   * T08: Runs a real verification command inside the task workspace and records an honest
+   * `verified_pass` or `failed` verdict bound to the live candidate snapshot.
+   */
+  detectDefaultVerifyCommand(cwd: string): string | null {
+    const pkgPath = join(cwd, "package.json");
+    if (existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> };
+        if (pkg.scripts?.typecheck) return "npm run typecheck";
+        if (pkg.scripts?.test) return "npm test";
+        if (pkg.scripts?.build) return "npm run build";
+      } catch {
+        // ignore invalid package.json
+      }
+    }
+    if (existsSync(join(cwd, "Cargo.toml"))) return "cargo check";
+    if (existsSync(join(cwd, "go.mod"))) return "go test ./...";
+    if (existsSync(join(cwd, "pyproject.toml")) || existsSync(join(cwd, "pytest.ini"))) return "pytest";
+    return null;
+  }
+
+  async verifyTaskSnapshot(
+    taskId: string,
+    opts: { command?: string } = {}
+  ): Promise<{
+    snapshot: ReviewSnapshot | null;
+    command: string;
+    exitCode: number;
+    output: string;
+    verificationStatus: VerificationStatus;
+  }> {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (this.activeRuns.has(taskId)) {
+      throw new Error(`Cannot verify task ${taskId} while an executor run is still active`);
+    }
+
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    const cwd = task.worktreePath ?? project?.rootPath;
+    if (!cwd || !existsSync(cwd)) {
+      throw new Error(`No accessible workspace directory for task ${taskId}`);
+    }
+
+    const command = opts.command?.trim() || this.detectDefaultVerifyCommand(cwd);
+    if (!command) {
+      throw new Error("未自动识别到可用的校验命令，请在命令框中指定要运行的校验命令（如 npm test）");
+    }
+
+    // Bind verification to the live candidate snapshot when a Git worktree is present
+    let snapshot: ReviewSnapshot | null = null;
+    if (task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
+      snapshot = this.captureTaskSnapshot(taskId).snapshot;
+    }
+
+    const execRes = await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
+      execFile(
+        "/bin/zsh",
+        ["-lc", command],
+        { cwd, timeout: 120_000, maxBuffer: 2 * 1024 * 1024 },
+        (err, stdout, stderr) => {
+          const code = err && typeof (err as any).code === "number" ? (err as any).code : err ? 1 : 0;
+          resolve({ exitCode: code, stdout: stdout ?? "", stderr: stderr ?? "" });
+        }
+      );
+    });
+
+    const combinedOutput = [execRes.stdout, execRes.stderr].filter(Boolean).join("\n").trim();
+    const verificationStatus: VerificationStatus = execRes.exitCode === 0 ? "verified_pass" : "failed";
+    const evidenceText = `$ ${command}\nexit_code=${execRes.exitCode}\n${combinedOutput.slice(-4000)}`.trim();
+
+    const logWrite = writeArtifactAtomic(
+      join(this.artifactsDir, taskId, `verify_${Date.now()}.log`),
+      evidenceText
+    );
+    this.store.createArtifact({
+      taskId,
+      artifactType: "verification_log",
+      ...logWrite,
+    });
+
+    if (snapshot) {
+      snapshot = this.store.updateReviewSnapshotVerification(snapshot.id, verificationStatus, evidenceText).snapshot;
+    }
+
+    return {
+      snapshot,
+      command,
+      exitCode: execRes.exitCode,
+      output: combinedOutput,
+      verificationStatus,
+    };
+  }
+
+  completeTask(taskId: string): Task {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (this.activeRuns.has(taskId)) {
+      throw new Error(`Stop active run before completing task ${taskId}`);
+    }
+    return this.store.transitionTaskStatus(taskId, "archived", { reason: "user_completed" }).task;
+  }
+
+  deleteTask(taskId: string): boolean {
+    const task = this.store.getTask(taskId);
+    if (!task) return false;
+    if (this.activeRuns.has(taskId)) {
+      throw new Error(`Stop active run before deleting task ${taskId}`);
+    }
+    this.queuedSupplements.delete(taskId);
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    if (project && task.worktreePath && task.worktreeBranch) {
+      try {
+        this.worktrees.removeWorktree(
+          project.rootPath,
+          { taskId: task.id, worktreePath: task.worktreePath, worktreeBranch: task.worktreeBranch },
+          { forceDiscard: true }
+        );
+      } catch {
+        // best-effort cleanup if worktree already removed manually
+      }
+    }
+    return this.store.deleteTask(taskId);
   }
 
   discardTaskChanges(taskId: string): void {

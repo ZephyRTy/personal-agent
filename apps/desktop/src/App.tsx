@@ -327,6 +327,60 @@ export function App() {
     [client, refreshAll]
   );
 
+  // Hydrate persistent Super Assistant conversation history whenever client or active project changes
+  useEffect(() => {
+    if (!client) return;
+    let cancelled = false;
+    client
+      .listAssistantMessages(activeProjectId ?? null)
+      .then((res) => {
+        if (cancelled) return;
+        setAssistantFeed(
+          res.messages.map((m) => ({
+            id: m.id,
+            inputText: m.inputText,
+            scopeLabel: m.scopeLabel,
+            status: "done",
+            result: m.result,
+          }))
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [client, activeProjectId]);
+
+  const handleClearAssistantFeed = useCallback(async () => {
+    if (!client) return;
+    await client.clearAssistantMessages(activeProjectIdRef.current ?? null);
+    setAssistantFeed([]);
+  }, [client]);
+
+  const handleDeleteTask = useCallback(
+    async (taskId: string) => {
+      if (!client) return;
+      await client.deleteTask(taskId);
+      if (selectedTaskIdRef.current === taskId) {
+        setSelectedTaskId(null);
+        setTaskDetail(null);
+        setRightPanelOpen(false);
+        setActiveView("assistant");
+      }
+      await refreshAll(client, selectedTaskIdRef.current === taskId ? null : undefined);
+    },
+    [client, refreshAll]
+  );
+
+  const handleCompleteTask = useCallback(
+    async (taskId: string) => {
+      if (!client) return;
+      await client.completeTask(taskId);
+      await refreshAll(client);
+    },
+    [client, refreshAll]
+  );
+
   const handleSubmitAssistant = useCallback(
     async (payload: {
       text: string;
@@ -348,7 +402,12 @@ export function App() {
       ]);
 
       try {
-        const result = await client.submitCommand({ idempotencyKey, ...cmdPayload });
+        const result = await client.submitCommand({
+          idempotencyKey,
+          source: "assistant",
+          scopeLabel,
+          ...cmdPayload,
+        });
         setAssistantFeed((prev) =>
           prev.map((item) => (item.id === idempotencyKey ? { ...item, status: "done", result } : item))
         );
@@ -468,6 +527,7 @@ export function App() {
                 [scopeKey]: null,
               }))
             }
+            onClearFeed={handleClearAssistantFeed}
             onAddProjectFolder={handleAddProjectFolder}
             onSubmitAssistant={handleSubmitAssistant}
             onOpenTask={(id) => void handleSelectTask(id)}
@@ -486,6 +546,7 @@ export function App() {
             defaultIde={defaultIde}
             onToggleRightPanel={(open) => setRightPanelOpen((prev) => (open !== undefined ? open : !prev))}
             onRefresh={() => refreshAll(client, taskDetail.task.id)}
+            onDeleted={() => handleDeleteTask(taskDetail.task.id)}
             onResolveApproval={handleResolveApproval}
           />
         )}
@@ -495,6 +556,8 @@ export function App() {
             activeProject={activeProject}
             tasks={projectTasks}
             onOpenTask={(id) => void handleSelectTask(id)}
+            onCompleteTask={(id) => void handleCompleteTask(id)}
+            onDeleteTask={(id) => void handleDeleteTask(id)}
             onOpenAssistant={() => {
               setAttachedTaskByProject((prev) => ({ ...prev, [scopeKey]: null }));
               setActiveView("assistant");

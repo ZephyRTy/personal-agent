@@ -11,8 +11,15 @@ export const SubmitCommandInputSchema = z.object({
   permLevel: PermissionLevelSchema.optional(),
   constraints: z.array(z.string()).optional(),
   forceNewTask: z.boolean().optional(),
+  source: z.enum(["assistant", "task"]).optional(),
+  scopeLabel: z.string().optional(),
 });
 export type SubmitCommandInput = z.infer<typeof SubmitCommandInputSchema>;
+
+export const VerifyTaskInputSchema = z.object({
+  command: z.string().min(1).optional(),
+});
+export type VerifyTaskInput = z.infer<typeof VerifyTaskInputSchema>;
 
 export const AppendTaskInputSchema = z.object({
   text: z.string().min(1),
@@ -67,6 +74,16 @@ export const CommandRouteResultSchema = z.discriminatedUnion("action", [
   }),
 ]);
 export type CommandRouteResult = z.infer<typeof CommandRouteResultSchema>;
+
+export const AssistantMessageRecordSchema = z.object({
+  id: z.string(),
+  projectId: z.string().nullable(),
+  scopeLabel: z.string(),
+  inputText: z.string(),
+  result: CommandRouteResultSchema,
+  createdAt: z.string(),
+});
+export type AssistantMessageRecord = z.infer<typeof AssistantMessageRecordSchema>;
 
 export const ResolveApprovalInputSchema = z.object({
   runId: z.string().min(1),

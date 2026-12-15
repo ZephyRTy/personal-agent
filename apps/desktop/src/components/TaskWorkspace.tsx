@@ -3,11 +3,13 @@ import type { ExecutorConfig, PermissionDecision, Project } from "@personal-agen
 import {
   ArrowUp,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
   ExternalLink,
   FileDiff,
+  FlaskConical,
   MoreHorizontal,
   Pause,
   Play,
@@ -38,6 +40,7 @@ interface TaskWorkspaceProps {
   defaultIde: "cursor" | "vscode" | "antigravity" | "zed" | "finder";
   onToggleRightPanel: (open?: boolean) => void;
   onRefresh: () => Promise<void>;
+  onDeleted: () => Promise<void>;
   onResolveApproval: (approvalId: string, runId: string, decision: PermissionDecision) => Promise<void>;
 }
 
@@ -62,6 +65,7 @@ export function TaskWorkspace({
   defaultIde,
   onToggleRightPanel,
   onRefresh,
+  onDeleted,
   onResolveApproval,
 }: TaskWorkspaceProps) {
   const { task, runs, approvals, snapshots, events, queuedSupplements = [] } = detail;
@@ -84,6 +88,8 @@ export function TaskWorkspace({
   const [termLines, setTermLines] = useState<string[]>([]);
   const [notice, setNotice] = useState<{ tone: "sage" | "amber" | "rose"; text: string } | null>(null);
   const [merging, setMerging] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyLog, setVerifyLog] = useState<string | null>(null);
 
   const latestSnapshot = snapshots[0] ?? null;
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
@@ -196,6 +202,42 @@ export function TaskWorkspace({
     } finally {
       setOptimisticMsg(null);
       setSending(false);
+    }
+  };
+
+  const handleVerify = async () => {
+    setVerifying(true);
+    setNotice(null);
+    try {
+      const res = await client.verifyTask(task.id);
+      setVerifyLog(`$ ${res.command}\n${res.output || `(退出码 ${res.exitCode})`}`);
+      setNotice({
+        tone: res.verificationStatus === "verified_pass" ? "sage" : "rose",
+        text:
+          res.verificationStatus === "verified_pass"
+            ? `校验通过（${res.command}）`
+            : `校验未通过（${res.command}，退出码 ${res.exitCode}）`,
+      });
+      await onRefresh();
+    } catch (err: any) {
+      setNotice({ tone: "amber", text: err?.message ?? String(err) });
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleComplete = async () => {
+    setMerging(true);
+    setNotice(null);
+    try {
+      await client.completeTask(task.id);
+      setNotice({ tone: "sage", text: "已将该任务标记为已完成并归档。" });
+      onToggleRightPanel(false);
+      await onRefresh();
+    } catch (err: any) {
+      setNotice({ tone: "rose", text: err?.message ?? String(err) });
+    } finally {
+      setMerging(false);
     }
   };
 
@@ -369,6 +411,38 @@ export function TaskWorkspace({
                   <span>打开工作区终端</span>
                 </button>
 
+                {!isRunning && task.status !== "archived" && (
+                  <button
+                    type="button"
+                    className="menu-item"
+                    role="menuitem"
+                    disabled={merging}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void handleComplete();
+                    }}
+                  >
+                    <CheckCircle2 size={14} aria-hidden="true" />
+                    <span>标为已完成</span>
+                  </button>
+                )}
+
+                {!isRunning && (
+                  <button
+                    type="button"
+                    className="menu-item"
+                    role="menuitem"
+                    disabled={verifying}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void handleVerify();
+                    }}
+                  >
+                    <FlaskConical size={14} aria-hidden="true" />
+                    <span>{verifying ? "校验中…" : "运行项目校验"}</span>
+                  </button>
+                )}
+
                 {task.worktreePath && !isRunning && (
                   <button
                     type="button"
@@ -399,6 +473,21 @@ export function TaskWorkspace({
                   >
                     <Trash2 size={14} aria-hidden="true" />
                     <span>放弃本次改动</span>
+                  </button>
+                )}
+
+                {!isRunning && (
+                  <button
+                    type="button"
+                    className="menu-item danger"
+                    role="menuitem"
+                    onClick={async () => {
+                      setMenuOpen(false);
+                      await onDeleted();
+                    }}
+                  >
+                    <Trash2 size={14} aria-hidden="true" />
+                    <span>删除此任务</span>
                   </button>
                 )}
               </div>
@@ -443,20 +532,31 @@ export function TaskWorkspace({
           {/* Calm Delivery Summary Bar when ready to review */}
           {task.status === "ready_for_review" && hasChanges && (
             <section className="delivery-bar" aria-label="交付验收摘要">
-              <div className="delivery-bar-text">
+              <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
                 <Check size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
-                <span>
-                  {changedCount > 0 ? `改动了 ${changedCount} 个文件` : "已完成修改"}
-                  {" · "}
+                <span>{changedCount > 0 ? `改动了 ${changedCount} 个文件` : "已完成修改"}</span>
+                <span
+                  className={`pill ${
+                    latestSnapshot?.verificationStatus === "verified_pass"
+                      ? "sage"
+                      : latestSnapshot?.verificationStatus === "failed"
+                        ? "rose"
+                        : ""
+                  }`}
+                >
                   {friendlyVerificationLabel(latestSnapshot?.verificationStatus ?? "unverified")}
                 </span>
               </div>
-              <div className="delivery-bar-actions">
-                {task.worktreePath && (
-                  <button type="button" className="btn btn-ghost" onClick={() => void handleOpenIde()}>
-                    在 IDE 打开
-                  </button>
-                )}
+              <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={verifying}
+                  onClick={() => void handleVerify()}
+                >
+                  <FlaskConical size={13} aria-hidden="true" />
+                  <span>{verifying ? "校验中…" : "运行校验"}</span>
+                </button>
                 <button type="button" className="btn" onClick={() => onToggleRightPanel(true)}>
                   查看改动
                 </button>
@@ -470,6 +570,35 @@ export function TaskWorkspace({
                 </button>
               </div>
             </section>
+          )}
+
+          {/* Read-only / non-worktree task completion bar */}
+          {task.status === "ready_for_review" && !hasChanges && (
+            <section className="delivery-bar neutral" aria-label="分析任务收尾">
+              <div className="delivery-bar-text">
+                <CheckCircle2 size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
+                <span>本次子代理任务已产出结果，确认无误后可归档完成</span>
+              </div>
+              <div className="delivery-bar-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={merging}
+                  onClick={() => void handleComplete()}
+                >
+                  标为已完成
+                </button>
+              </div>
+            </section>
+          )}
+
+          {verifyLog && (
+            <details open={latestSnapshot?.verificationStatus === "failed"} className="process-drawer-box">
+              <summary style={{ cursor: "pointer", fontSize: "12.5px", color: "var(--ink-secondary)", fontWeight: 500 }}>
+                校验执行输出
+              </summary>
+              <pre className="terminal-mini">{verifyLog}</pre>
+            </details>
           )}
 
           {notice && (

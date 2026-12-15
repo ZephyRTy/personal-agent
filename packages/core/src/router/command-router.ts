@@ -142,6 +142,31 @@ export class CommandRouter {
     this.brain = brain;
   }
 
+  private getRecentTurns(scopeKey: string, projectId: string | null): Array<{ role: "user" | "assistant"; text: string }> {
+    const cached = this.recentTurnsByScope.get(scopeKey);
+    if (cached && cached.length > 0) return cached;
+
+    // Hydrate from persisted assistant_messages so conversation context survives restarts
+    const saved = this.runtime.store.listAssistantMessages({ projectId, limit: 6 });
+    const turns: Array<{ role: "user" | "assistant"; text: string }> = [];
+    for (const m of saved) {
+      turns.push({ role: "user", text: m.inputText.slice(0, 300) });
+      const summary =
+        m.result.action === "direct_reply"
+          ? m.result.reply
+          : m.result.action === "task_created"
+            ? `已派发子代理「${m.result.task.title}」(${m.result.task.id})`
+            : m.result.action === "task_appended"
+              ? m.result.message
+              : m.result.action;
+      turns.push({ role: "assistant", text: summary.slice(0, 300) });
+    }
+    if (turns.length > 0) {
+      this.recentTurnsByScope.set(scopeKey, turns.slice(-12));
+    }
+    return turns;
+  }
+
   private recordTurn(scopeKey: string, userText: string, assistantSummary: string): void {
     const turns = this.recentTurnsByScope.get(scopeKey) ?? [];
     turns.push({ role: "user", text: userText.slice(0, 300) });
@@ -294,7 +319,7 @@ export class CommandRouter {
           goal: t.goal,
           constraints: t.constraints,
         })),
-        recentTurns: this.recentTurnsByScope.get(scopeKey) ?? [],
+        recentTurns: this.getRecentTurns(scopeKey, resolvedProject?.id ?? null),
         preferredProvider: this.getBrainPreference(),
         availableExecutors: this.runtime.store
           .listExecutorConfigs()

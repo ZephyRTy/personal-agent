@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { ExternalLink, RefreshCw, X } from "lucide-react";
+import { ExternalLink, FlaskConical, RefreshCw, X } from "lucide-react";
 import type { HarnessApiClient, TaskDetailPayload } from "../lib/client.ts";
-import { friendlyMergeAdvice } from "../lib/labels.ts";
+import { friendlyMergeAdvice, friendlyVerificationLabel } from "../lib/labels.ts";
 
 interface ChangesPanelProps {
   client: HarnessApiClient;
@@ -49,7 +49,23 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [merging, setMerging] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [verifyOutput, setVerifyOutput] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  const handleVerify = async () => {
+    setVerifying(true);
+    setStatusMsg(null);
+    try {
+      const res = await client.verifyTask(task.id);
+      setVerifyOutput(`$ ${res.command}\n${res.output || `(退出码 ${res.exitCode})`}`);
+      await onRefresh();
+    } catch (err: any) {
+      setStatusMsg(err?.message ?? String(err));
+    } finally {
+      setVerifying(false);
+    }
+  };
 
   const loadSnapshotDiff = async (forceRefresh = false) => {
     if (!task.worktreePath && !latestSnapshot?.diffArtifactId) {
@@ -158,6 +174,45 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
       </div>
 
       <div className="right-panel-scroll">
+        {latestSnapshot && (
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span
+              className={`pill ${
+                latestSnapshot.verificationStatus === "verified_pass"
+                  ? "sage"
+                  : latestSnapshot.verificationStatus === "failed"
+                    ? "rose"
+                    : ""
+              }`}
+            >
+              {friendlyVerificationLabel(latestSnapshot.verificationStatus)}
+            </span>
+            {!isRunning && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ minBlockSize: 28, padding: "3px 9px", fontSize: "12px" }}
+                disabled={verifying}
+                onClick={() => void handleVerify()}
+              >
+                <FlaskConical size={12} aria-hidden="true" />
+                <span>{verifying ? "校验中…" : "运行校验"}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {(verifyOutput || latestSnapshot?.verificationEvidence) && (
+          <details open={latestSnapshot?.verificationStatus === "failed"}>
+            <summary style={{ cursor: "pointer", fontSize: "12px", color: "var(--ink-muted)" }}>
+              查看最近校验日志
+            </summary>
+            <pre className="terminal-mini" style={{ marginBlockStart: 6 }}>
+              {verifyOutput ?? latestSnapshot?.verificationEvidence}
+            </pre>
+          </details>
+        )}
+
         {statusMsg && (
           <div className="delivery-bar amber" style={{ padding: "10px 12px", fontSize: "12.5px" }}>
             {statusMsg}
