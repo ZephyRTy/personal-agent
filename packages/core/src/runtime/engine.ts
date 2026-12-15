@@ -20,7 +20,13 @@ import { HarnessStore } from "../db/store.ts";
 import type { ExecutorRegistry, ExecutorRunHandle, StreamEvent } from "../executors/types.ts";
 import { writeArtifactAtomic } from "../utils/id.ts";
 import { isProcessGroupAlive } from "../utils/process.ts";
-import { inspectGitRepo, WorktreeManager, type SafeMergeResult, type WorktreeRef } from "../worktree/manager.ts";
+import {
+  inspectGitRepo,
+  WorktreeManager,
+  type SafeApplyResult,
+  type SafeMergeResult,
+  type WorktreeRef,
+} from "../worktree/manager.ts";
 
 export interface StreamDeltaMessage {
   taskId: string;
@@ -58,7 +64,7 @@ export interface QueuedSupplement {
 
 export function detectReadOnlyConstraint(text: string): boolean {
   const t = text.trim().toLowerCase();
-  return /(不要改代码|先别改代码|别改代码|不改代码|不要修改|别修改|不修改文件|先出方案|先给方案|只分析|只看代码|只做分析|只读|don't modify|do not modify|no code changes|read[\s-]?only)/.test(
+  return /(不要改代码|先别改代码|别改代码|不改代码|别动代码|不要修改|别修改|不修改文件|先出方案|只出方案|支出方案|先给方案|只给方案|只分析|只看代码|只做分析|只读|don't modify|do not modify|no code changes|read[\s-]?only)/.test(
     t
   );
 }
@@ -179,6 +185,10 @@ export class TaskRuntimeEngine {
     });
 
     return { deduplicated: false, task: this.store.getTask(task.id)!, run };
+  }
+
+  getActiveRunCount(): number {
+    return this.activeRuns.size;
   }
 
   private countActiveRunsForExecutor(executorId: string): number {
@@ -653,6 +663,44 @@ export class TaskRuntimeEngine {
     });
 
     return { snapshot, fullDiff: captured.fullDiff };
+  }
+
+  /**
+   * Codex-style Apply: applies the reviewed snapshot patch directly to the local working tree
+   * without creating a git commit, then cleans up the temporary worktree.
+   */
+  applyTaskSnapshot(taskId: string, snapshotId: string): SafeApplyResult {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (this.activeRuns.has(taskId)) {
+      throw new Error(`Cannot apply task ${taskId} while an executor run is still active`);
+    }
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    if (!project) throw new Error(`Task ${taskId} has no bound project`);
+
+    const snapshot = this.store.getReviewSnapshot(snapshotId);
+    if (!snapshot || snapshot.taskId !== taskId) {
+      throw new Error(`ReviewSnapshot ${snapshotId} not found for task ${taskId}`);
+    }
+
+    const wt = this.getWorktreeRef(task);
+    const result = this.worktrees.applyReviewedSnapshot(project.rootPath, wt, snapshot.candidateTreeHash);
+
+    if (!result.applied) {
+      const mergeStatus = result.reason === "apply_conflict" ? "conflict" : "rejected_stale";
+      this.store.updateReviewSnapshotMerge(snapshot.id, mergeStatus, null, result.detail);
+      return result;
+    }
+
+    this.store.updateReviewSnapshotMerge(snapshot.id, "applied", null);
+    this.worktrees.removeWorktree(project.rootPath, wt, { forceDiscard: true });
+    this.store.clearWorktree(taskId, "applied_to_workspace");
+    this.store.transitionTaskStatus(taskId, "archived", {
+      snapshotId: snapshot.id,
+      applyMode: "working_tree",
+      changedFiles: result.changedFiles ?? [],
+    });
+    return result;
   }
 
   mergeTaskSnapshot(taskId: string, snapshotId: string, commitMessage?: string): SafeMergeResult {

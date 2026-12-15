@@ -1,6 +1,7 @@
 import type { CommandRouteResult, PermissionLevel, SubmitCommandInput, Task } from "@personal-agent/shared";
 import { DirectLlmAdapter } from "../executors/direct-llm.ts";
 import { detectReadOnlyConstraint, TaskRuntimeEngine } from "../runtime/engine.ts";
+import type { AssistantBrain, BrainProviderPref } from "./assistant-brain.ts";
 
 const EXECUTOR_ALIASES: Record<string, string> = {
   agy: "agy-acp",
@@ -69,8 +70,16 @@ function detectControlIntent(text: string): "pause" | "resume" | "cancel" | null
   return null;
 }
 
+function detectSimpleMetaChat(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  if (t.length > 40) return false;
+  return /^(你好|hi|hello|在吗|你是谁|你是什么模型|你用的什么模型|当前是什么模型|你能做什么|帮我介绍一下你自己|what model are you|who are you)[？?！!。.]*$/.test(
+    t
+  );
+}
+
 /**
- * Detects conversational follow-up constraints / supplements (e.g. "先出方案，不要改代码", "补充一下...", "顺便...")
+ * Detects conversational follow-up constraints / supplements (including common typos like "支出方案，不改代码")
  * that should attach to the active/recent subagent instead of spawning a bogus second subagent.
  */
 export function detectFollowUpSupplementIntent(text: string): boolean {
@@ -78,7 +87,7 @@ export function detectFollowUpSupplementIntent(text: string): boolean {
   if (!t || t.length > 120) return false;
   if (/https?:\/\//i.test(t)) return false;
   if (detectReadOnlyConstraint(t)) return true;
-  return /^(补充|另外|顺便|还有|再加|加上|改成|改用|换成|先别|别|不要|注意|记住|等等|顺带|帮我再|对了|把刚才|上面的|这个任务)/.test(
+  return /^(补充|另外|顺便|还有|再加|加上|改成|改用|换成|先别|别|不要|不改|只出|支出方案|注意|记住|等等|顺带|帮我再|对了|把刚才|上面的|这个任务)/.test(
     t
   );
 }
@@ -113,7 +122,7 @@ export function deriveReadableTitle(raw: string): string {
 function inferInitialPermLevel(text: string): PermissionLevel | undefined {
   if (detectReadOnlyConstraint(text)) return "read_only";
   const t = text.trim().toLowerCase();
-  const isAnalysisRequest = /(分析一下|梳理一下|帮我看看|评估一下|先看下|调研|拆解需求|评审)/.test(t);
+  const isAnalysisRequest = /(分析一下|分析|看下|看看|梳理|评估|调研|拆解需求|评审|出方案)/.test(t);
   const hasWriteIntent = /(修改|修复|实现|编写|新增|重构|写一个|开发|改动|改一下|补齐|加一个|删除|fix|implement|refactor|write:)/.test(
     t
   );
@@ -124,10 +133,47 @@ function inferInitialPermLevel(text: string): PermissionLevel | undefined {
 export class CommandRouter {
   private readonly runtime: TaskRuntimeEngine;
   private readonly directLlm?: DirectLlmAdapter;
+  private readonly brain?: AssistantBrain;
+  private recentTurnsByScope = new Map<string, Array<{ role: "user" | "assistant"; text: string }>>();
 
-  constructor(runtime: TaskRuntimeEngine, directLlm?: DirectLlmAdapter) {
+  constructor(runtime: TaskRuntimeEngine, directLlm?: DirectLlmAdapter, brain?: AssistantBrain) {
     this.runtime = runtime;
     this.directLlm = directLlm;
+    this.brain = brain;
+  }
+
+  private recordTurn(scopeKey: string, userText: string, assistantSummary: string): void {
+    const turns = this.recentTurnsByScope.get(scopeKey) ?? [];
+    turns.push({ role: "user", text: userText.slice(0, 300) });
+    turns.push({ role: "assistant", text: assistantSummary.slice(0, 300) });
+    this.recentTurnsByScope.set(scopeKey, turns.slice(-12));
+  }
+
+  private getBrainPreference(): BrainProviderPref {
+    const cfg = this.runtime.store.getExecutorConfig("direct-llm");
+    const raw = cfg?.config?.assistantBrainProvider;
+    if (raw === "agy" || raw === "direct-llm" || raw === "auto") return raw;
+    return "auto";
+  }
+
+  private buildMetaReply(): string {
+    const pref = this.getBrainPreference();
+    const directReady = Boolean(this.directLlm?.isConfigured());
+    const brainLabel =
+      pref === "direct-llm" || (pref === "auto" && directReady)
+        ? `DeepSeek / 直连模型（\`${this.directLlm?.defaultModel ?? "deepseek-chat"}\`）`
+        : "AGY 官方订阅常驻对话主脑（`gemini-4-neon-low`）";
+    const enabled = this.runtime.store
+      .listExecutorConfigs()
+      .filter((e) => e.enabled)
+      .map((e) => `- **${e.displayName}**（默认模型：\`${e.defaultModel ?? "默认"}\`）`)
+      .join("\n");
+    return [
+      `我是你的本地研发工作台 **超级助理**，负责理解你的意图、直接解答问题，并在需要读写代码仓库时为你派发和管理隔离运行的子代理。`,
+      `- **当前对话主脑**：${brainLabel}`,
+      `- **可调度的执行器**：\n${enabled}`,
+      `你可以直接在这里讨论方案、让我分析需求文档，或者派发子代理去修改代码。你可以在「设置」中切换主脑模型。`,
+    ].join("\n\n");
   }
 
   async handleCommand(input: SubmitCommandInput): Promise<CommandRouteResult> {
@@ -161,68 +207,17 @@ export class CommandRouter {
       : null;
     const resolvedProject =
       anchoredProject ?? (input.projectId ? this.runtime.store.getProject(input.projectId) : null);
+    const scopeKey = resolvedProject?.id ?? "__global__";
 
-    // 1. Control intent fast-path (pause / resume / cancel) — scoped to active project when provided
+    // 1. Explicit control intent fast-path (pause / resume / cancel) — scoped to active project when provided
     const control = detectControlIntent(anchors.cleanText);
     if (control) {
-      const target = this.resolveControlTarget(control, explicitTaskId, resolvedProject?.id);
-      if (target.kind === "ambiguous") {
-        const res: CommandRouteResult = {
-          action: "disambiguation_required",
-          deduplicated: false,
-          prompt: `当前有多个任务可${control === "pause" ? "暂停" : control === "resume" ? "恢复" : "取消"}，请选择具体任务：`,
-          candidates: target.candidates.map((t) => ({
-            taskId: t.id,
-            title: t.title,
-            status: t.status,
-            projectId: t.projectId,
-          })),
-        };
-        this.runtime.store.appendEvent({
-          idempotencyKey: input.idempotencyKey,
-          eventType: "route_decision",
-          payload: { action: res.action, cachedRouteResult: res },
-        });
-        return res;
-      }
-      if (target.kind === "none") {
-        return {
-          action: "direct_reply",
-          deduplicated: false,
-          reply: "当前没有可操作的对应任务。",
-          executorId: "router",
-        };
-      }
-
-      if (control === "pause") {
-        await this.runtime.pauseTask(target.task.id, "command_router_pause");
-      } else if (control === "cancel") {
-        await this.runtime.cancelTask(target.task.id, "command_router_cancel");
-      } else {
-        await this.runtime.handoffOrResumeTask(target.task.id, {
-          executorId: explicitExecutorId,
-          modelId: input.modelId,
-        });
-      }
-
-      const updated = this.runtime.store.getTask(target.task.id)!;
-      const res: CommandRouteResult = {
-        action: "control_executed",
-        deduplicated: false,
-        control,
-        taskId: updated.id,
-        status: updated.status,
-      };
-      this.runtime.store.appendEvent({
-        idempotencyKey: input.idempotencyKey,
-        taskId: updated.id,
-        eventType: "route_decision",
-        payload: { action: res.action, control, cachedRouteResult: res },
-      });
+      const res = await this.executeControl(control, explicitTaskId, resolvedProject?.id, explicitExecutorId, input);
+      this.recordTurn(scopeKey, anchors.cleanText, `control:${res.action}`);
       return res;
     }
 
-    // 2. Explicit task supplement -> append instruction & persist constraints cleanly
+    // 2. Explicit task supplement (from context pill, @tsk_xxx, or disambiguation click)
     if (explicitTaskId) {
       const out = await this.runtime.appendInstruction(explicitTaskId, {
         text: anchors.cleanText,
@@ -245,58 +240,11 @@ export class CommandRouter {
         eventType: "route_decision",
         payload: { action: res.action, text: anchors.cleanText, cachedRouteResult: res },
       });
+      this.recordTurn(scopeKey, anchors.cleanText, res.message);
       return res;
     }
 
-    // 3. Conversational follow-up / constraint detection (prevents spawning a bogus 2nd subagent!)
-    if (!input.forceNewTask && detectFollowUpSupplementIntent(anchors.cleanText)) {
-      const target = this.resolveRecentSupplementTarget(resolvedProject?.id);
-      if (target.kind === "single") {
-        const out = await this.runtime.appendInstruction(target.task.id, {
-          text: anchors.cleanText,
-          mode: "interrupt",
-          executorId: explicitExecutorId,
-          modelId: input.modelId,
-          permLevelOverride: input.permLevel,
-          addAsConstraint: true,
-        });
-        const res: CommandRouteResult = {
-          action: "task_appended",
-          deduplicated: false,
-          taskId: out.task.id,
-          queued: out.queued,
-          message: `已自动将补充说明追加给子代理「${out.task.title}」`,
-        };
-        this.runtime.store.appendEvent({
-          idempotencyKey: input.idempotencyKey,
-          taskId: out.task.id,
-          eventType: "route_decision",
-          payload: { action: res.action, text: anchors.cleanText, autoAttached: true, cachedRouteResult: res },
-        });
-        return res;
-      }
-      if (target.kind === "ambiguous") {
-        const res: CommandRouteResult = {
-          action: "disambiguation_required",
-          deduplicated: false,
-          prompt: "这条补充说明要追加给哪个进行中的子代理？",
-          candidates: target.candidates.map((t) => ({
-            taskId: t.id,
-            title: t.title,
-            status: t.status,
-            projectId: t.projectId,
-          })),
-        };
-        this.runtime.store.appendEvent({
-          idempotencyKey: input.idempotencyKey,
-          eventType: "route_decision",
-          payload: { action: res.action, cachedRouteResult: res },
-        });
-        return res;
-      }
-    }
-
-    // 4. Direct read-only Q&A if user explicitly anchored @deepseek / direct-llm
+    // 3. Explicit @deepseek direct Q&A
     if (explicitExecutorId === "direct-llm" && this.directLlm?.isConfigured()) {
       const handle = await this.directLlm.startRun({
         taskId: "direct",
@@ -321,34 +269,319 @@ export class CommandRouter {
         eventType: "route_decision",
         payload: { action: res.action, cachedRouteResult: res },
       });
+      this.recordTurn(scopeKey, anchors.cleanText, res.reply);
       return res;
     }
 
-    // 5. Default: dispatch a new subagent task from Super Assistant
-    const title = deriveReadableTitle(anchors.cleanText);
-    const inferredPermLevel = input.permLevel ?? inferInitialPermLevel(anchors.cleanText);
+    // 4. Semantic LLM Brain Routing (only when not forced to create a new task directly and no explicit non-brain executor forced)
+    if (!input.forceNewTask && this.brain && !explicitExecutorId) {
+      const projectTasks = this.runtime.store.listTasks(resolvedProject ? { projectId: resolvedProject.id } : undefined);
+      const decision = await this.brain.decide({
+        userText: anchors.cleanText,
+        activeProject: resolvedProject
+          ? {
+              id: resolvedProject.id,
+              name: resolvedProject.name,
+              rootPath: resolvedProject.rootPath,
+              defaultBranch: resolvedProject.defaultBranch,
+            }
+          : null,
+        tasks: projectTasks.map((t) => ({
+          id: t.id,
+          title: t.title,
+          status: t.status,
+          permLevel: t.permLevel,
+          goal: t.goal,
+          constraints: t.constraints,
+        })),
+        recentTurns: this.recentTurnsByScope.get(scopeKey) ?? [],
+        preferredProvider: this.getBrainPreference(),
+        availableExecutors: this.runtime.store
+          .listExecutorConfigs()
+          .filter((e) => e.enabled)
+          .map((e) => e.displayName),
+      });
+
+      if (decision) {
+        if (decision.intent === "direct_reply" && decision.reply) {
+          const res: CommandRouteResult = {
+            action: "direct_reply",
+            deduplicated: false,
+            reply: decision.reply,
+            executorId: decision.providerLabel ?? "assistant-brain",
+          };
+          this.runtime.store.appendEvent({
+            idempotencyKey: input.idempotencyKey,
+            eventType: "route_decision",
+            payload: { action: res.action, brain: decision.providerLabel, cachedRouteResult: res },
+          });
+          this.recordTurn(scopeKey, anchors.cleanText, res.reply);
+          return res;
+        }
+
+        if (decision.intent === "append_task" && decision.targetTaskId) {
+          const target = this.runtime.store.getTask(decision.targetTaskId);
+          if (target) {
+            const out = await this.runtime.appendInstruction(target.id, {
+              text: anchors.cleanText,
+              mode: "interrupt",
+              executorId: explicitExecutorId,
+              modelId: input.modelId,
+              permLevelOverride: input.permLevel ?? decision.permLevel ?? undefined,
+              addAsConstraint: Boolean(decision.addAsConstraint || detectReadOnlyConstraint(anchors.cleanText)),
+            });
+            const res: CommandRouteResult = {
+              action: "task_appended",
+              deduplicated: false,
+              taskId: out.task.id,
+              queued: out.queued,
+              message: `已识别为对「${out.task.title}」的补充说明并传达给子代理`,
+            };
+            this.runtime.store.appendEvent({
+              idempotencyKey: input.idempotencyKey,
+              taskId: out.task.id,
+              eventType: "route_decision",
+              payload: {
+                action: res.action,
+                text: anchors.cleanText,
+                brain: decision.providerLabel,
+                cachedRouteResult: res,
+              },
+            });
+            this.recordTurn(scopeKey, anchors.cleanText, res.message);
+            return res;
+          }
+        }
+
+        if (decision.intent === "control_task" && decision.control) {
+          const validTargetId =
+            decision.targetTaskId && this.runtime.store.getTask(decision.targetTaskId)
+              ? decision.targetTaskId
+              : undefined;
+          const res = await this.executeControl(
+            decision.control,
+            validTargetId,
+            resolvedProject?.id,
+            explicitExecutorId,
+            input
+          );
+          this.recordTurn(scopeKey, anchors.cleanText, `control:${res.action}`);
+          return res;
+        }
+
+        if (decision.intent === "disambiguate") {
+          const candidates = (decision.candidateTaskIds ?? [])
+            .map((id) => this.runtime.store.getTask(id))
+            .filter((t): t is Task => Boolean(t));
+          if (candidates.length > 0) {
+            const res: CommandRouteResult = {
+              action: "disambiguation_required",
+              deduplicated: false,
+              prompt: decision.prompt || "请确认这条消息要交给哪个子代理，还是另起新任务：",
+              candidates: candidates.map((t) => ({
+                taskId: t.id,
+                title: t.title,
+                status: t.status,
+                projectId: t.projectId,
+              })),
+            };
+            this.runtime.store.appendEvent({
+              idempotencyKey: input.idempotencyKey,
+              eventType: "route_decision",
+              payload: { action: res.action, brain: decision.providerLabel, cachedRouteResult: res },
+            });
+            this.recordTurn(scopeKey, anchors.cleanText, res.prompt);
+            return res;
+          }
+        }
+
+        if (decision.intent === "new_task") {
+          return this.dispatchNewSubagent(
+            input,
+            anchors.cleanText,
+            resolvedProject?.id ?? null,
+            explicitExecutorId,
+            decision.suggestedTitle || deriveReadableTitle(anchors.cleanText),
+            input.permLevel ?? decision.permLevel ?? inferInitialPermLevel(anchors.cleanText),
+            scopeKey
+          );
+        }
+      }
+    }
+
+    // 5. Fallback heuristics (when LLM brain is disabled, offline, or user explicitly specified an executor)
+    if (!input.forceNewTask && !explicitExecutorId && detectSimpleMetaChat(anchors.cleanText)) {
+      const res: CommandRouteResult = {
+        action: "direct_reply",
+        deduplicated: false,
+        reply: this.buildMetaReply(),
+        executorId: "assistant-router",
+      };
+      this.runtime.store.appendEvent({
+        idempotencyKey: input.idempotencyKey,
+        eventType: "route_decision",
+        payload: { action: res.action, cachedRouteResult: res },
+      });
+      this.recordTurn(scopeKey, anchors.cleanText, res.reply);
+      return res;
+    }
+
+    if (!input.forceNewTask && detectFollowUpSupplementIntent(anchors.cleanText)) {
+      const target = this.resolveRecentSupplementTarget(resolvedProject?.id);
+      if (target.kind === "single") {
+        const out = await this.runtime.appendInstruction(target.task.id, {
+          text: anchors.cleanText,
+          mode: "interrupt",
+          executorId: explicitExecutorId,
+          modelId: input.modelId,
+          permLevelOverride: input.permLevel,
+          addAsConstraint: true,
+        });
+        const res: CommandRouteResult = {
+          action: "task_appended",
+          deduplicated: false,
+          taskId: out.task.id,
+          queued: out.queued,
+          message: `已自动将补充说明追加给子代理「${out.task.title}」`,
+        };
+        this.runtime.store.appendEvent({
+          idempotencyKey: input.idempotencyKey,
+          taskId: out.task.id,
+          eventType: "route_decision",
+          payload: { action: res.action, text: anchors.cleanText, autoAttached: true, cachedRouteResult: res },
+        });
+        this.recordTurn(scopeKey, anchors.cleanText, res.message);
+        return res;
+      }
+      if (target.kind === "ambiguous") {
+        const res: CommandRouteResult = {
+          action: "disambiguation_required",
+          deduplicated: false,
+          prompt: "这条补充说明要追加给哪个进行中的子代理？",
+          candidates: target.candidates.map((t) => ({
+            taskId: t.id,
+            title: t.title,
+            status: t.status,
+            projectId: t.projectId,
+          })),
+        };
+        this.runtime.store.appendEvent({
+          idempotencyKey: input.idempotencyKey,
+          eventType: "route_decision",
+          payload: { action: res.action, cachedRouteResult: res },
+        });
+        return res;
+      }
+    }
+
+    // 6. Default: dispatch a new subagent task
+    return this.dispatchNewSubagent(
+      input,
+      anchors.cleanText,
+      resolvedProject?.id ?? null,
+      explicitExecutorId,
+      deriveReadableTitle(anchors.cleanText),
+      input.permLevel ?? inferInitialPermLevel(anchors.cleanText),
+      scopeKey
+    );
+  }
+
+  private async dispatchNewSubagent(
+    input: SubmitCommandInput,
+    cleanText: string,
+    projectId: string | null,
+    executorId: string | undefined,
+    title: string,
+    permLevel: PermissionLevel | undefined,
+    scopeKey: string
+  ): Promise<CommandRouteResult> {
     const initialConstraints = [...(input.constraints ?? [])];
-    if (detectReadOnlyConstraint(anchors.cleanText) && !initialConstraints.includes(anchors.cleanText)) {
-      initialConstraints.push(anchors.cleanText);
+    if (detectReadOnlyConstraint(cleanText) && !initialConstraints.includes(cleanText)) {
+      initialConstraints.push(cleanText);
     }
 
     const created = await this.runtime.createAndStartTask({
       idempotencyKey: input.idempotencyKey,
-      projectId: resolvedProject?.id ?? null,
+      projectId,
       title,
-      goal: anchors.cleanText,
+      goal: cleanText,
       constraints: initialConstraints,
-      executorId: explicitExecutorId,
+      executorId,
       modelId: input.modelId,
-      permLevel: inferredPermLevel,
+      permLevel,
     });
 
+    this.recordTurn(scopeKey, cleanText, `已派发子代理「${created.task.title}」(${created.task.id})`);
     return {
       action: "task_created",
       deduplicated: created.deduplicated,
       task: created.task,
       runId: created.run?.id ?? null,
     };
+  }
+
+  private async executeControl(
+    control: "pause" | "resume" | "cancel",
+    explicitTaskId: string | undefined,
+    projectId: string | undefined,
+    explicitExecutorId: string | undefined,
+    input: SubmitCommandInput
+  ): Promise<CommandRouteResult> {
+    const target = this.resolveControlTarget(control, explicitTaskId, projectId);
+    if (target.kind === "ambiguous") {
+      const res: CommandRouteResult = {
+        action: "disambiguation_required",
+        deduplicated: false,
+        prompt: `当前有多个任务可${control === "pause" ? "暂停" : control === "resume" ? "恢复" : "取消"}，请选择具体任务：`,
+        candidates: target.candidates.map((t) => ({
+          taskId: t.id,
+          title: t.title,
+          status: t.status,
+          projectId: t.projectId,
+        })),
+      };
+      this.runtime.store.appendEvent({
+        idempotencyKey: input.idempotencyKey,
+        eventType: "route_decision",
+        payload: { action: res.action, cachedRouteResult: res },
+      });
+      return res;
+    }
+    if (target.kind === "none") {
+      return {
+        action: "direct_reply",
+        deduplicated: false,
+        reply: "当前没有可操作的对应任务。",
+        executorId: "router",
+      };
+    }
+
+    if (control === "pause") {
+      await this.runtime.pauseTask(target.task.id, "command_router_pause");
+    } else if (control === "cancel") {
+      await this.runtime.cancelTask(target.task.id, "command_router_cancel");
+    } else {
+      await this.runtime.handoffOrResumeTask(target.task.id, {
+        executorId: explicitExecutorId,
+        modelId: input.modelId,
+      });
+    }
+
+    const updated = this.runtime.store.getTask(target.task.id)!;
+    const res: CommandRouteResult = {
+      action: "control_executed",
+      deduplicated: false,
+      control,
+      taskId: updated.id,
+      status: updated.status,
+    };
+    this.runtime.store.appendEvent({
+      idempotencyKey: input.idempotencyKey,
+      taskId: updated.id,
+      eventType: "route_decision",
+      payload: { action: res.action, control, cachedRouteResult: res },
+    });
+    return res;
   }
 
   private resolveRecentSupplementTarget(
@@ -361,7 +594,6 @@ export class CommandRouter {
     if (active.length === 1) return { kind: "single", task: active[0] };
     if (active.length > 1) return { kind: "ambiguous", candidates: active.slice(0, 5) };
 
-    // If none is actively running, check if one just finished within the last 15 minutes
     const cutoff = Date.now() - 15 * 60_000;
     const recentReview = all.filter(
       (t) => t.status === "ready_for_review" && Date.parse(t.updatedAt) >= cutoff

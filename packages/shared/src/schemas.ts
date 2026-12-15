@@ -27,6 +27,7 @@ export type VerificationStatus = z.infer<typeof VerificationStatusSchema>;
 
 export const MergeStatusSchema = z.enum([
   "pending",
+  "applied",
   "merged",
   "conflict",
   "rejected_stale",

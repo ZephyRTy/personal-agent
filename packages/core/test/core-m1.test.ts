@@ -12,6 +12,7 @@ import {
   ExecutorRegistry,
   HarnessStore,
   TaskRuntimeEngine,
+  type AssistantBrain,
   type ExecutorAdapter,
   type ExecutorRunHandle,
   type ExecutorRunRequest,
@@ -100,8 +101,8 @@ class DeterministicMockAdapter implements ExecutorAdapter {
         return { stopReason: "completed", summary: "done" };
       }
 
-      // Standard file writer
-      const m = req.prompt.match(/WRITE:([^=\s]+)=([^\n]+)/);
+      // Standard file writer (match Goal line so truncated Task Title never shadows content)
+      const m = req.prompt.match(/Goal:\s*WRITE:([^=\s]+)=([^\n]+)/) ?? req.prompt.match(/WRITE:([^=\s]+)=([^\n]+)/);
       if (m) {
         const [, relPath, content] = m;
         await new Promise((r) => setTimeout(r, 40));
@@ -569,6 +570,172 @@ test("M1 Integration Suite: T01, T02, T03, T04, T06, T07 & Disambiguation", asyn
     assert.equal(store.getTask(subId)?.constraints.includes("先出方案，不要改代码"), true);
     await api(server, "POST", `/api/tasks/${subId}/discard`);
   } finally {
+    await runtime.shutdownAll();
+    await server.stop();
+    store.close();
+    rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test("Super Assistant Semantic Brain Routing, Codex-style Apply Diff, and Daemon Health Fingerprint", async () => {
+  const baseDir = join(tmpdir(), `harness-brain-apply-test-${Date.now()}`);
+  const dataDir = join(baseDir, "data");
+  const repoDir = join(baseDir, "repo");
+  mkdirSync(dataDir, { recursive: true });
+  createTempGitRepo(repoDir, "feat/apply-test");
+
+  const store = new HarnessStore(join(dataDir, "harness.db"));
+  const registry = new ExecutorRegistry();
+  registry.register(new DeterministicMockAdapter());
+
+  const mockBrain: AssistantBrain = {
+    async decide(ctx) {
+      if (ctx.userText.includes("你是什么模型")) {
+        return {
+          intent: "direct_reply",
+          reply: "我是超级助理（AGY 官方订阅常驻主脑），可直接聊天并按需派发子代理。",
+          providerLabel: "mock-brain",
+        };
+      }
+      if (ctx.userText.includes("JWT 过期时间")) {
+        const authTask = ctx.tasks.find((t) => t.title.includes("鉴权"));
+        if (authTask) {
+          return {
+            intent: "append_task",
+            targetTaskId: authTask.id,
+            addAsConstraint: true,
+            providerLabel: "mock-brain",
+          };
+        }
+      }
+      if (ctx.userText.includes("重构登录鉴权")) {
+        return {
+          intent: "new_task",
+          suggestedTitle: "重构登录鉴权模块",
+          permLevel: "worktree_write",
+          providerLabel: "mock-brain",
+        };
+      }
+      return null;
+    },
+    async close() {
+      return undefined;
+    },
+  };
+
+  const runtime = new TaskRuntimeEngine({ dataDir, store, registry });
+  const router = new CommandRouter(runtime, undefined, mockBrain);
+  const server = new CoreDaemonServer({ runtime, router, port: 0 });
+  await server.start();
+
+  try {
+    // 1. /health reports code fingerprint & activeRunCount
+    const healthRes = await fetch(`${server.baseUrl}/health`);
+    const health = (await healthRes.json()) as any;
+    assert.equal(health.ok, true);
+    assert.equal(typeof health.fingerprint, "string");
+    assert.ok(health.fingerprint.length >= 8);
+    assert.equal(health.activeRunCount, 0);
+
+    const projRes = await api(server, "POST", "/api/projects", {
+      name: "brain-repo",
+      rootPath: repoDir,
+      defaultExecutorId: "mock-coder",
+    });
+    const projectId = projRes.json.project.id as string;
+
+    // 2. Meta question "你是什么模型" -> direct_reply with ZERO subagents spawned
+    const metaRes = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-meta-model",
+      projectId,
+      text: "你是什么模型",
+    });
+    assert.equal(metaRes.json.action, "direct_reply");
+    assert.equal(store.listTasks({ projectId }).length, 0, "Meta chat must never spawn a subagent");
+
+    // 3. Semantic new_task + semantic append_task ("JWT 过期时间改成 7 天" without any keyword prefix!)
+    const authRes = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-auth-start",
+      projectId,
+      text: "帮我重构登录鉴权",
+    });
+    assert.equal(authRes.json.action, "task_created");
+    assert.equal(authRes.json.task.title, "重构登录鉴权模块");
+    const authTaskId = authRes.json.task.id as string;
+    await waitForTaskStatus(store, authTaskId, ["ready_for_review"]);
+
+    const jwtFollowUp = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-auth-jwt",
+      projectId,
+      text: "JWT 过期时间改成 7 天",
+    });
+    assert.equal(jwtFollowUp.json.action, "task_appended");
+    assert.equal(jwtFollowUp.json.taskId, authTaskId);
+    assert.equal(store.listTasks({ projectId }).length, 1, "Semantic follow-up must not spawn a 2nd subagent");
+    await waitForTaskStatus(store, authTaskId, ["ready_for_review"]);
+
+    // 4. Typo fallback ("支出方案，不改代码") also appends to existing task instead of creating a new one
+    const typoFollowUp = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-auth-typo",
+      projectId,
+      text: "支出方案，不改代码",
+    });
+    assert.equal(typoFollowUp.json.action, "task_appended");
+    assert.equal(typoFollowUp.json.taskId, authTaskId);
+    assert.equal(store.listTasks({ projectId }).length, 1);
+    await waitForTaskStatus(store, authTaskId, ["ready_for_review"]);
+    await api(server, "POST", `/api/tasks/${authTaskId}/discard`);
+
+    // 5. Codex-style Apply Diff to working tree (NO auto-commit!)
+    const headBefore = git(repoDir, ["rev-parse", "HEAD"]);
+    const applyTaskCmd = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-apply-write",
+      projectId,
+      text: "WRITE:src/applied_only.ts=export_const_applied=true;",
+      executorId: "mock-coder",
+      forceNewTask: true,
+    });
+    const applyTaskId = applyTaskCmd.json.task.id as string;
+    const applyTask = await waitForTaskStatus(store, applyTaskId, ["ready_for_review"]);
+    const snap = await api(server, "POST", `/api/tasks/${applyTaskId}/snapshot`);
+    assert.equal(snap.status, 200);
+
+    const applyRes = await api(server, "POST", `/api/tasks/${applyTaskId}/apply`, {
+      snapshotId: snap.json.snapshot.id,
+    });
+    assert.equal(applyRes.status, 200);
+    assert.equal(applyRes.json.applyResult.applied, true);
+    assert.equal(existsSync(join(repoDir, "src/applied_only.ts")), true);
+    assert.equal(git(repoDir, ["rev-parse", "HEAD"]), headBefore, "Apply must NOT auto-create a git commit");
+    assert.equal(git(repoDir, ["status", "--porcelain"]).includes("src/applied_only.ts"), true);
+    assert.equal(existsSync(applyTask.worktreePath!), false, "Worktree cleaned after clean apply");
+    assert.equal(store.getTask(applyTaskId)?.status, "archived");
+
+    // 6. Apply conflict safety: conflicting local edit on same file aborts cleanly with 409 and preserves local file
+    git(repoDir, ["add", "src/applied_only.ts"]);
+    git(repoDir, ["commit", "-m", "user manually commits applied file"]);
+    const conflictCmd = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-apply-conflict",
+      projectId,
+      text: "WRITE:src/applied_only.ts=export_const_applied=agent_version;",
+      executorId: "mock-coder",
+      forceNewTask: true,
+    });
+    const conflictTaskId = conflictCmd.json.task.id as string;
+    await waitForTaskStatus(store, conflictTaskId, ["ready_for_review"]);
+    const conflictSnap = await api(server, "POST", `/api/tasks/${conflictTaskId}/snapshot`);
+
+    // User locally edits same line in repoDir -> apply MUST fail with 409 apply_conflict and leave local edit intact
+    writeFileSync(join(repoDir, "src/applied_only.ts"), "export_const_applied=user_local_edit;\n");
+    const conflictApply = await api(server, "POST", `/api/tasks/${conflictTaskId}/apply`, {
+      snapshotId: conflictSnap.json.snapshot.id,
+    });
+    assert.equal(conflictApply.status, 409);
+    assert.equal(conflictApply.json.applyResult.reason, "apply_conflict");
+    assert.equal(readFileSync(join(repoDir, "src/applied_only.ts"), "utf8"), "export_const_applied=user_local_edit;\n");
+    await api(server, "POST", `/api/tasks/${conflictTaskId}/discard`);
+  } finally {
+    await mockBrain.close();
     await runtime.shutdownAll();
     await server.stop();
     store.close();

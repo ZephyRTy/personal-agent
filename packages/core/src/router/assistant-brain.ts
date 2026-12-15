@@ -1,0 +1,314 @@
+import { join } from "node:path";
+import type { PermissionLevel } from "@personal-agent/shared";
+import { AcpTransport } from "../executors/acp-transport.ts";
+import { AGY_HARNESS_CLI_DIR, buildOfficialAgyEnv, ensureAgyHarnessProfile } from "../executors/agy-acp.ts";
+import { DirectLlmAdapter } from "../executors/direct-llm.ts";
+
+export type BrainProviderPref = "auto" | "agy" | "direct-llm";
+
+export interface AssistantBrainDecision {
+  intent: "direct_reply" | "append_task" | "new_task" | "control_task" | "disambiguate";
+  reply?: string;
+  targetTaskId?: string | null;
+  control?: "pause" | "resume" | "cancel" | null;
+  suggestedTitle?: string | null;
+  permLevel?: PermissionLevel | null;
+  addAsConstraint?: boolean;
+  confidence?: number;
+  prompt?: string;
+  candidateTaskIds?: string[];
+  providerLabel?: string;
+}
+
+export interface AssistantBrainContext {
+  userText: string;
+  activeProject: { id: string; name: string; rootPath: string; defaultBranch: string | null } | null;
+  tasks: Array<{
+    id: string;
+    title: string;
+    status: string;
+    permLevel: string;
+    goal: string;
+    constraints: string[];
+  }>;
+  recentTurns: Array<{ role: "user" | "assistant"; text: string }>;
+  preferredProvider: BrainProviderPref;
+  availableExecutors: string[];
+}
+
+export interface AssistantBrain {
+  decide(ctx: AssistantBrainContext): Promise<AssistantBrainDecision | null>;
+  close(): Promise<void>;
+}
+
+const BRAIN_SYSTEM_PROMPT = `你是本地研发工作台的「超级助理」（主对话与任务编排大脑）。
+你的职责是理解用户意图，并严格返回一个 JSON 对象（不要输出 JSON 以外的多余说明），决定应该：
+1. "direct_reply"：直接用 Markdown 回复用户，**不要派发子代理**。适用于：
+   - 闲聊、元问题（如「你是什么模型」「你能做什么」「当前有哪些任务」）；
+   - 纯概念讨论、架构对比、轻量问答、不涉及读取或修改本地代码仓库的对话。
+   - 若用户问「你是什么模型」，请如实回答你当前运行的对话主脑信息（上下文里会提供）以及可调度的子代理（AGY / Codex / DeepSeek）。
+2. "append_task"：把用户的补充说明、纠偏或约束追加给一个已有子代理（包括容忍打字错别字，例如「支出方案，不改代码」实际是「只出方案，不改代码」；或语义上明显属于某个已有任务的细节如「JWT 过期时间改成 7 天」）。
+   - 必须填写准确的 targetTaskId（必须来自提供的 tasks 列表）。
+   - 若用户强调不改代码/只出方案/只分析，设 permLevel="read_only" 且 addAsConstraint=true。
+3. "control_task"：暂停 / 恢复 / 取消某个已有子代理，填写 control ("pause"|"resume"|"cancel") 与 targetTaskId。
+4. "disambiguate"：当用户的补充或控制指令可能对应多个已有子代理且拿不准时，填写中文 prompt 与 candidateTaskIds（来自 tasks 列表），绝不瞎猜新建。
+5. "new_task"：只有当用户明确要求针对项目仓库或外部需求链接做实质性工作（分析需求文档、排查代码、写代码、修 Bug、补测试、重构等）时才派发新子代理。
+   - 必须提供简洁可读的中文 suggestedTitle（绝不要把原始 URL 当标题，例如把飞书链接需求概括为「分析飞书文档需求」）。
+   - 若主要是调研/阅读/分析/出方案，设 permLevel="read_only"；若明确要改代码/修 Bug/实现功能，设 permLevel="worktree_write"。
+
+输出 JSON Schema（字段缺失可省略或置 null）：
+{
+  "intent": "direct_reply" | "append_task" | "new_task" | "control_task" | "disambiguate",
+  "reply": "当 intent 为 direct_reply 时的 Markdown 回复正文",
+  "targetTaskId": "已有任务 ID 或 null",
+  "control": "pause" | "resume" | "cancel" | null,
+  "suggestedTitle": "新任务简洁中文标题",
+  "permLevel": "read_only" | "worktree_write" | null,
+  "addAsConstraint": true | false,
+  "confidence": 0.0 ~ 1.0,
+  "prompt": "消歧时的中文提示",
+  "candidateTaskIds": ["tsk_..."]
+}`;
+
+export function extractJsonObject(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // 1. Direct JSON parse
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // try fenced or embedded JSON
+  }
+
+  // 2. Markdown ```json ... ``` fence
+  const fence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence?.[1]) {
+    try {
+      const parsed = JSON.parse(fence[1].trim());
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // continue
+    }
+  }
+
+  // 3. First {...} block
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(start, end + 1));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function normalizeDecision(obj: Record<string, unknown>, providerLabel: string): AssistantBrainDecision | null {
+  const intent = String(obj.intent ?? "");
+  if (
+    intent !== "direct_reply" &&
+    intent !== "append_task" &&
+    intent !== "new_task" &&
+    intent !== "control_task" &&
+    intent !== "disambiguate"
+  ) {
+    return null;
+  }
+  const perm = obj.permLevel === "read_only" || obj.permLevel === "worktree_write" ? obj.permLevel : null;
+  const control =
+    obj.control === "pause" || obj.control === "resume" || obj.control === "cancel" ? obj.control : null;
+  return {
+    intent,
+    reply: typeof obj.reply === "string" ? obj.reply : undefined,
+    targetTaskId: typeof obj.targetTaskId === "string" ? obj.targetTaskId : null,
+    control,
+    suggestedTitle: typeof obj.suggestedTitle === "string" ? obj.suggestedTitle.trim() : null,
+    permLevel: perm,
+    addAsConstraint: Boolean(obj.addAsConstraint),
+    confidence: typeof obj.confidence === "number" ? obj.confidence : undefined,
+    prompt: typeof obj.prompt === "string" ? obj.prompt : undefined,
+    candidateTaskIds: Array.isArray(obj.candidateTaskIds)
+      ? obj.candidateTaskIds.filter((x): x is string => typeof x === "string")
+      : undefined,
+    providerLabel,
+  };
+}
+
+function buildUserContextPayload(ctx: AssistantBrainContext, activeModelDesc: string): string {
+  const payload = {
+    activeBrainModel: activeModelDesc,
+    availableSubagentExecutors: ctx.availableExecutors,
+    activeProject: ctx.activeProject
+      ? { name: ctx.activeProject.name, defaultBranch: ctx.activeProject.defaultBranch }
+      : null,
+    existingTasks: ctx.tasks.slice(0, 10).map((t) => ({
+      id: t.id,
+      title: t.title,
+      status: t.status,
+      permLevel: t.permLevel,
+      goal: t.goal.slice(0, 160),
+      constraints: t.constraints.slice(0, 5),
+    })),
+    recentConversation: ctx.recentTurns.slice(-8),
+    userMessage: ctx.userText,
+  };
+  return `当前工作台上下文：\n${JSON.stringify(payload, null, 2)}\n\n请只返回一个严格符合 Schema 的 JSON 对象。`;
+}
+
+/**
+ * Persistent warm read-only AGY ACP session dedicated to the Super Assistant brain.
+ * - Uses official Google OAuth subscription (zero extra API key required).
+ * - Strictly fail-closed on all tool permissions (pure dialogue & routing, never edits files).
+ * - Reuses a single warm process & session across turns to avoid CLI cold-start latency.
+ */
+class AgyWarmBrainSession {
+  private readonly logsDir: string;
+  private readonly modelId: string;
+  private transport: AcpTransport | null = null;
+  private sessionId: string | null = null;
+  private currentBuffer = "";
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(logsDir: string, modelId = "gemini-4-neon-low") {
+    this.logsDir = logsDir;
+    this.modelId = modelId;
+  }
+
+  get model(): string {
+    return this.modelId;
+  }
+
+  private async ensureSession(): Promise<{ transport: AcpTransport; sessionId: string }> {
+    if (this.transport && !this.transport.exited && this.sessionId) {
+      return { transport: this.transport, sessionId: this.sessionId };
+    }
+
+    await this.close();
+    ensureAgyHarnessProfile();
+    const logFile = join(this.logsDir, `super-assistant-brain-${Date.now()}.log`);
+    const transport = new AcpTransport({
+      command: "agy",
+      args: [
+        "--settings",
+        '{"modelProvider":""}',
+        "acp",
+        "--stdio",
+        "--sandbox",
+        "--cli_dir_name",
+        AGY_HARNESS_CLI_DIR,
+        "--log-file",
+        logFile,
+      ],
+      cwd: process.cwd(),
+      env: buildOfficialAgyEnv(),
+      logFile,
+      onUpdate: (params) => {
+        const u = params.update;
+        if (u?.sessionUpdate === "agent_message_chunk") {
+          this.currentBuffer += String((u.content as any)?.text ?? "");
+        }
+      },
+      // Brain session NEVER executes tools or modifies files
+      onPermissionRequest: async () => ({ outcome: "cancelled", reason: "assistant_brain_read_only" }),
+    });
+
+    transport.start();
+    await transport.initialize();
+    await transport.authenticate("oauth-personal");
+    const sess = await transport.newSession(process.cwd());
+    await transport.setModel(sess.sessionId, this.modelId).catch(() => undefined);
+    await transport.setMode(sess.sessionId, "plan").catch(() => undefined);
+
+    this.transport = transport;
+    this.sessionId = sess.sessionId;
+    return { transport, sessionId: sess.sessionId };
+  }
+
+  askJson(systemPrompt: string, userPrompt: string, timeoutMs = 45_000): Promise<Record<string, unknown> | null> {
+    const task = this.queue.then(async () => {
+      try {
+        const { transport, sessionId } = await this.ensureSession();
+        this.currentBuffer = "";
+        const combined = `${systemPrompt}\n\n---\n${userPrompt}`;
+        await transport.prompt(sessionId, combined, timeoutMs);
+        return extractJsonObject(this.currentBuffer);
+      } catch {
+        await this.close();
+        return null;
+      }
+    });
+    this.queue = task.catch(() => undefined);
+    return task;
+  }
+
+  async close(): Promise<void> {
+    const t = this.transport;
+    this.transport = null;
+    this.sessionId = null;
+    if (t) {
+      await t.confirmStop().catch(() => undefined);
+    }
+  }
+}
+
+export class HybridAssistantBrain implements AssistantBrain {
+  private readonly directLlm?: DirectLlmAdapter;
+  private readonly agyWarm?: AgyWarmBrainSession;
+  private readonly agyEnabled: boolean;
+
+  constructor(opts: { logsDir: string; directLlm?: DirectLlmAdapter; enableAgyWarm?: boolean; agyModel?: string }) {
+    this.directLlm = opts.directLlm;
+    this.agyEnabled = opts.enableAgyWarm !== false;
+    if (this.agyEnabled) {
+      this.agyWarm = new AgyWarmBrainSession(opts.logsDir, opts.agyModel ?? "gemini-4-neon-low");
+    }
+  }
+
+  async decide(ctx: AssistantBrainContext): Promise<AssistantBrainDecision | null> {
+    const pref = ctx.preferredProvider;
+    const canUseDirect = Boolean(this.directLlm?.isConfigured());
+    const useDirectFirst = pref === "direct-llm" || (pref === "auto" && canUseDirect);
+
+    if (useDirectFirst && canUseDirect && this.directLlm) {
+      const desc = `DeepSeek / Direct API (${this.directLlm.defaultModel})`;
+      try {
+        const raw = await this.directLlm.completeJson<Record<string, unknown>>(
+          BRAIN_SYSTEM_PROMPT,
+          buildUserContextPayload(ctx, desc)
+        );
+        if (raw) {
+          const parsed = normalizeDecision(raw, `direct-llm (${this.directLlm.defaultModel})`);
+          if (parsed) return parsed;
+        }
+      } catch {
+        // fall through to AGY if auto
+      }
+      if (pref === "direct-llm") return null;
+    }
+
+    if (this.agyWarm && (pref === "agy" || pref === "auto")) {
+      const desc = `AGY 官方订阅常驻主脑 (${this.agyWarm.model})`;
+      const raw = await this.agyWarm.askJson(BRAIN_SYSTEM_PROMPT, buildUserContextPayload(ctx, desc));
+      if (raw) {
+        const parsed = normalizeDecision(raw, `agy-brain (${this.agyWarm.model})`);
+        if (parsed) return parsed;
+      }
+    }
+
+    return null;
+  }
+
+  async close(): Promise<void> {
+    await this.agyWarm?.close();
+  }
+}

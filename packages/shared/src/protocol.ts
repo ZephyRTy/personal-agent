@@ -81,6 +81,11 @@ export const MergeTaskInputSchema = z.object({
 });
 export type MergeTaskInput = z.infer<typeof MergeTaskInputSchema>;
 
+export const ApplyTaskInputSchema = z.object({
+  snapshotId: z.string().min(1),
+});
+export type ApplyTaskInput = z.infer<typeof ApplyTaskInputSchema>;
+
 export const HandoffTaskInputSchema = z.object({
   executorId: z.string().min(1),
   modelId: z.string().optional(),

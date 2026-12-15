@@ -10,7 +10,22 @@ const port = Number(process.env.HARNESS_PORT ?? "4789");
 
 mkdirSync(dataDir, { recursive: true });
 
-const core = createHarnessCore({ dataDir, port });
+let shuttingDown = false;
+async function handleShutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  await core.brain?.close().catch(() => undefined);
+  await core.runtime.shutdownAll();
+  await core.server.stop();
+  core.store.close();
+  process.exit(0);
+}
+
+const core = createHarnessCore({
+  dataDir,
+  port,
+  onShutdownRequested: handleShutdown,
+});
 const recovered = core.runtime.recoverOnBoot();
 await core.server.start();
 
@@ -23,6 +38,7 @@ writeFileSync(
       baseUrl: core.server.baseUrl,
       wsUrl: core.server.wsUrl,
       authToken: core.server.authToken,
+      fingerprint: core.server.fingerprint,
       startedAt: new Date().toISOString(),
     },
     null,
@@ -31,17 +47,10 @@ writeFileSync(
   { mode: 0o600 }
 );
 
-console.log(`Personal Agent Core Daemon listening on ${core.server.baseUrl}`);
+console.log(`Personal Agent Core Daemon listening on ${core.server.baseUrl} (fp=${core.server.fingerprint})`);
 if (recovered.length > 0) {
   console.log(`Recovered ${recovered.length} interrupted task(s) into paused state.`);
 }
 
-async function handleShutdown() {
-  await core.runtime.shutdownAll();
-  await core.server.stop();
-  core.store.close();
-  process.exit(0);
-}
-
-process.on("SIGINT", handleShutdown);
-process.on("SIGTERM", handleShutdown);
+process.on("SIGINT", () => void handleShutdown());
+process.on("SIGTERM", () => void handleShutdown());

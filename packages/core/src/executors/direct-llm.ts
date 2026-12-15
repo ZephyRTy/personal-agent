@@ -22,8 +22,8 @@ export interface DirectLlmConfig {
 export class DirectLlmAdapter implements ExecutorAdapter {
   public readonly id: string;
   public readonly displayName: string;
-  public readonly defaultModel: string;
-  public readonly baseUrl: string;
+  public defaultModel: string;
+  public baseUrl: string;
   private apiKey?: string;
 
   public readonly capabilities: ExecutorCapabilities = {
@@ -47,6 +47,19 @@ export class DirectLlmAdapter implements ExecutorAdapter {
 
   isConfigured(): boolean {
     return Boolean(this.apiKey && this.apiKey.length > 0);
+  }
+
+  updateConfig(patch: { apiKey?: string; baseUrl?: string; defaultModel?: string }): void {
+    if (patch.apiKey !== undefined) {
+      const cleaned = patch.apiKey.trim();
+      this.apiKey = cleaned || process.env.DEEPSEEK_API_KEY;
+    }
+    if (patch.baseUrl !== undefined && patch.baseUrl.trim()) {
+      this.baseUrl = patch.baseUrl.trim().replace(/\/$/, "");
+    }
+    if (patch.defaultModel !== undefined && patch.defaultModel.trim()) {
+      this.defaultModel = patch.defaultModel.trim();
+    }
   }
 
   async checkHealth(): Promise<ExecutorHealth> {

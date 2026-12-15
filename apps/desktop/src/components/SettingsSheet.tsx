@@ -39,6 +39,41 @@ export function SettingsSheet({
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [projectError, setProjectError] = useState<string | null>(null);
 
+  const directExec = executors.find((e) => e.executorId === "direct-llm");
+  const savedBrainPref =
+    (directExec?.config?.assistantBrainProvider as "auto" | "agy" | "direct-llm" | undefined) ?? "auto";
+  const [brainPref, setBrainPref] = useState<"auto" | "agy" | "direct-llm">(savedBrainPref);
+  const [apiKey, setApiKey] = useState<string>(
+    typeof directExec?.config?.apiKey === "string" ? directExec.config.apiKey : ""
+  );
+  const [baseUrl, setBaseUrl] = useState<string>(
+    typeof directExec?.config?.baseUrl === "string" ? directExec.config.baseUrl : "https://api.deepseek.com/v1"
+  );
+  const [directModel, setDirectModel] = useState<string>(directExec?.defaultModel ?? "deepseek-chat");
+  const [savingBrain, setSavingBrain] = useState(false);
+  const [brainSavedMsg, setBrainSavedMsg] = useState<string | null>(null);
+
+  const handleSaveBrainConfig = async () => {
+    setSavingBrain(true);
+    setBrainSavedMsg(null);
+    try {
+      await client.updateExecutor("direct-llm", {
+        defaultModel: directModel.trim() || "deepseek-chat",
+        config: {
+          assistantBrainProvider: brainPref,
+          apiKey: apiKey.trim(),
+          baseUrl: baseUrl.trim() || "https://api.deepseek.com/v1",
+        },
+      });
+      await onChanged();
+      setBrainSavedMsg("已保存并立即生效");
+    } catch (err: any) {
+      setBrainSavedMsg(`保存失败：${err?.message ?? String(err)}`);
+    } finally {
+      setSavingBrain(false);
+    }
+  };
+
   const checkHealth = async (id: string) => {
     setCheckingId(id);
     try {
@@ -196,6 +231,82 @@ export function SettingsSheet({
               <button type="button" className="btn" onClick={() => void window.harnessDesktop?.openDataDir()}>
                 <FolderOpen size={14} aria-hidden="true" />
                 <span>打开文件夹</span>
+              </button>
+            </div>
+          </section>
+
+          <section className="clean-section">
+            <div>
+              <div style={{ fontWeight: 600, fontSize: "14px" }}>超级助理对话主脑</div>
+              <div style={{ fontSize: "12.5px", color: "var(--ink-muted)", marginBlockStart: 2 }}>
+                用于理解自然语言意图、直接回答轻量问题，并动态判断是追加给已有子代理还是派发新子代理
+              </div>
+            </div>
+
+            <div className="clean-row">
+              <div>
+                <div style={{ fontWeight: 500 }}>主脑模型来源</div>
+                <div style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>
+                  默认开箱即用你的 AGY 官方订阅；配置 DeepSeek API 后自动/可切换以获得更快响应
+                </div>
+              </div>
+              <select
+                aria-label="超级助理主脑来源"
+                className="agent-select"
+                value={brainPref}
+                onChange={(e) => setBrainPref(e.target.value as "auto" | "agy" | "direct-llm")}
+              >
+                <option value="auto">自动（优先 DeepSeek，否则 AGY）</option>
+                <option value="agy">AGY 官方订阅（常驻只读会话）</option>
+                <option value="direct-llm">DeepSeek / OpenAI 兼容 API</option>
+              </select>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "12.5px", color: "var(--ink-secondary)" }}>
+                <span>DeepSeek / OpenAI 兼容 API Key（可选）</span>
+                <input
+                  type="password"
+                  className="field-input mono"
+                  placeholder="sk-..."
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "12.5px", color: "var(--ink-secondary)" }}>
+                <span>模型名称</span>
+                <input
+                  type="text"
+                  className="field-input mono"
+                  placeholder="deepseek-chat"
+                  value={directModel}
+                  onChange={(e) => setDirectModel(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "12.5px", color: "var(--ink-secondary)" }}>
+              <span>API Base URL</span>
+              <input
+                type="text"
+                className="field-input mono"
+                placeholder="https://api.deepseek.com/v1"
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+              />
+            </label>
+
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <span style={{ fontSize: "12.5px", color: brainSavedMsg?.startsWith("保存失败") ? "var(--rose)" : "var(--sage)" }}>
+                {brainSavedMsg ?? ""}
+              </span>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={savingBrain}
+                onClick={() => void handleSaveBrainConfig()}
+              >
+                {savingBrain ? "保存中…" : "保存主脑配置"}
               </button>
             </div>
           </section>

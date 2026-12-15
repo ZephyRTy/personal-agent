@@ -6,6 +6,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
 import {
   AppendTaskInputSchema,
+  ApplyTaskInputSchema,
   CreateProjectInputSchema,
   HandoffTaskInputSchema,
   MergeTaskInputSchema,
@@ -13,8 +14,10 @@ import {
   SubmitCommandInputSchema,
   type WsServerMessage,
 } from "@personal-agent/shared";
+import { DirectLlmAdapter } from "../executors/direct-llm.ts";
 import { CommandRouter } from "../router/command-router.ts";
 import { TaskRuntimeEngine } from "../runtime/engine.ts";
+import { computeCoreFingerprint } from "../utils/fingerprint.ts";
 
 const UpdateExecutorInputSchema = z.object({
   enabled: z.boolean().optional(),
@@ -54,6 +57,8 @@ export interface CoreDaemonServerOptions {
   host?: string;
   port?: number;
   authToken?: string;
+  fingerprint?: string;
+  onShutdownRequested?: () => Promise<void> | void;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -77,10 +82,12 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 
 export class CoreDaemonServer {
   public readonly authToken: string;
+  public readonly fingerprint: string;
   private readonly host: string;
   private readonly requestedPort: number;
   private readonly runtime: TaskRuntimeEngine;
   private readonly router: CommandRouter;
+  private readonly onShutdownRequested?: () => Promise<void> | void;
   private httpServer: Server | null = null;
   private wss: WebSocketServer | null = null;
   private clients = new Set<WebSocket>();
@@ -94,6 +101,8 @@ export class CoreDaemonServer {
     this.host = opts.host ?? "127.0.0.1";
     this.requestedPort = opts.port ?? 0;
     this.authToken = opts.authToken ?? randomBytes(24).toString("hex");
+    this.fingerprint = opts.fingerprint ?? computeCoreFingerprint();
+    this.onShutdownRequested = opts.onShutdownRequested;
   }
 
   get port(): number {
@@ -217,7 +226,12 @@ export class CoreDaemonServer {
     }
 
     if (method === "GET" && path === "/health") {
-      sendJson(res, 200, { ok: true, latestSeq: this.runtime.store.getLatestSeq() });
+      sendJson(res, 200, {
+        ok: true,
+        latestSeq: this.runtime.store.getLatestSeq(),
+        fingerprint: this.fingerprint,
+        activeRunCount: this.runtime.getActiveRunCount(),
+      });
       return;
     }
 
@@ -227,6 +241,23 @@ export class CoreDaemonServer {
     }
 
     try {
+      // System graceful shutdown (used by Electron to replace a stale idle daemon automatically)
+      if (method === "POST" && path === "/api/system/shutdown") {
+        const body = (await readJsonBody(req)) as { force?: boolean };
+        const activeCount = this.runtime.getActiveRunCount();
+        if (activeCount > 0 && !body?.force) {
+          sendJson(res, 409, {
+            error: `Daemon has ${activeCount} active run(s); refusing auto-restart`,
+            activeRunCount: activeCount,
+          });
+          return;
+        }
+        sendJson(res, 200, { shuttingDown: true });
+        if (this.onShutdownRequested) {
+          setTimeout(() => void this.onShutdownRequested?.(), 50);
+        }
+        return;
+      }
       // Projects
       if (method === "GET" && path === "/api/projects") {
         sendJson(res, 200, { projects: this.runtime.store.listProjects() });
@@ -269,15 +300,27 @@ export class CoreDaemonServer {
           return;
         }
         const body = UpdateExecutorInputSchema.parse(await readJsonBody(req));
+        const mergedConfig = body.config ? { ...current.config, ...body.config } : current.config;
         const updated = this.runtime.store.upsertExecutorConfig({
           executorId: current.executorId,
           displayName: current.displayName,
           enabled: body.enabled ?? current.enabled,
           maxConcurrency: body.maxConcurrency ?? current.maxConcurrency,
           defaultModel: body.defaultModel !== undefined ? body.defaultModel : current.defaultModel,
-          config: body.config ? { ...current.config, ...body.config } : current.config,
+          config: mergedConfig,
           capabilities: current.capabilities,
         });
+        // Sync live DirectLlmAdapter settings immediately without requiring restart
+        if (updated.executorId === "direct-llm") {
+          const adapter = this.runtime.registry.get("direct-llm");
+          if (adapter instanceof DirectLlmAdapter) {
+            adapter.updateConfig({
+              apiKey: typeof mergedConfig.apiKey === "string" ? mergedConfig.apiKey : undefined,
+              baseUrl: typeof mergedConfig.baseUrl === "string" ? mergedConfig.baseUrl : undefined,
+              defaultModel: updated.defaultModel ?? undefined,
+            });
+          }
+        }
         sendJson(res, 200, { executor: updated });
         return;
       }
@@ -328,7 +371,7 @@ export class CoreDaemonServer {
       }
 
       const taskAction = path.match(
-        /^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|append|snapshot|merge|discard|open-ide|terminal-exec)$/
+        /^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|append|snapshot|apply|merge|discard|open-ide|terminal-exec)$/
       );
       if (method === "POST" && taskAction) {
         const [, taskId, action] = taskAction;
@@ -402,6 +445,15 @@ export class CoreDaemonServer {
         if (action === "snapshot") {
           const snap = this.runtime.captureTaskSnapshot(taskId);
           sendJson(res, 200, snap);
+          return;
+        }
+        if (action === "apply") {
+          const body = ApplyTaskInputSchema.parse(await readJsonBody(req));
+          const applyResult = this.runtime.applyTaskSnapshot(taskId, body.snapshotId);
+          sendJson(res, applyResult.applied ? 200 : 409, {
+            applyResult,
+            task: this.runtime.store.getTask(taskId),
+          });
           return;
         }
         if (action === "merge") {

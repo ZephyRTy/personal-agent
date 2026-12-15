@@ -186,6 +186,35 @@ export function TaskWorkspace({
     }
   };
 
+  const handleQuickApply = async () => {
+    setMerging(true);
+    setNotice(null);
+    try {
+      let snap = latestSnapshot;
+      if (!snap) {
+        const captured = await client.captureSnapshot(task.id);
+        snap = captured.snapshot;
+      }
+      await client.applySnapshot(task.id, snap.id);
+      setNotice({ tone: "sage", text: "已将改动应用到本地工作区（未自动 commit），你可以在 IDE 中继续微调或提交。" });
+      onToggleRightPanel(false);
+      await onRefresh();
+    } catch (err: any) {
+      const reason = err?.payload?.applyResult?.reason as string | undefined;
+      if (reason === "candidate_changed_since_review") {
+        await client.captureSnapshot(task.id).catch(() => undefined);
+        onToggleRightPanel(true);
+      }
+      setNotice({
+        tone: "amber",
+        text: friendlyMergeAdvice(reason, err?.payload?.applyResult?.detail ?? err?.message),
+      });
+      await onRefresh();
+    } finally {
+      setMerging(false);
+    }
+  };
+
   const handleQuickMerge = async () => {
     setMerging(true);
     setNotice(null);
@@ -330,6 +359,22 @@ export function TaskWorkspace({
                 {task.worktreePath && !isRunning && (
                   <button
                     type="button"
+                    className="menu-item"
+                    role="menuitem"
+                    disabled={merging}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void handleQuickMerge();
+                    }}
+                  >
+                    <Check size={14} aria-hidden="true" />
+                    <span>合并并提交到分支（Git Commit）</span>
+                  </button>
+                )}
+
+                {task.worktreePath && !isRunning && (
+                  <button
+                    type="button"
                     className="menu-item danger"
                     role="menuitem"
                     onClick={async () => {
@@ -406,9 +451,9 @@ export function TaskWorkspace({
                   type="button"
                   className="btn btn-primary"
                   disabled={merging}
-                  onClick={() => void handleQuickMerge()}
+                  onClick={() => void handleQuickApply()}
                 >
-                  {merging ? "合并中…" : "合并改动"}
+                  {merging ? "应用中…" : "应用改动"}
                 </button>
               </div>
             </section>

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -54,13 +54,22 @@ export type MergeFailureReason =
   | "target_branch_changed"
   | "target_repo_dirty"
   | "candidate_changed_since_review"
-  | "merge_conflict";
+  | "merge_conflict"
+  | "apply_conflict"
+  | "empty_diff";
 
 export interface SafeMergeResult {
   merged: boolean;
   reason?: MergeFailureReason;
   detail?: string;
   mergedCommit?: string;
+}
+
+export interface SafeApplyResult {
+  applied: boolean;
+  reason?: MergeFailureReason;
+  detail?: string;
+  changedFiles?: string[];
 }
 
 export class WorktreeManager {
@@ -114,7 +123,7 @@ export class WorktreeManager {
       git(wt.worktreePath, ["add", "-A"], tempEnv);
       const candidateTreeHash = git(wt.worktreePath, ["write-tree"], tempEnv);
 
-      const fullDiff = git(wt.worktreePath, ["diff", wt.baseCommit, candidateTreeHash]);
+      const fullDiff = git(wt.worktreePath, ["diff", "--binary", wt.baseCommit, candidateTreeHash]);
       const nameOnly = git(wt.worktreePath, ["diff", "--name-only", wt.baseCommit, candidateTreeHash]);
       const changedFiles = nameOnly ? nameOnly.split("\n").filter(Boolean) : [];
 
@@ -128,6 +137,68 @@ export class WorktreeManager {
       };
     } finally {
       rmSync(tempIndexPath, { force: true });
+    }
+  }
+
+  /**
+   * Codex-style Apply: verifies snapshot invariants and applies the exact reviewed diff
+   * directly to the local working tree WITHOUT creating a git commit.
+   * Runs `git apply --check` first so conflicting local files are never mutated.
+   */
+  applyReviewedSnapshot(
+    repoDir: string,
+    wt: WorktreeRef,
+    expectedCandidateTreeHash: string
+  ): SafeApplyResult {
+    const currentBranch = this.getCurrentBranch(repoDir);
+    if (currentBranch !== wt.targetBranch) {
+      return {
+        applied: false,
+        reason: "target_branch_changed",
+        detail: `Target repo branch changed from '${wt.targetBranch}' to '${currentBranch}'.`,
+      };
+    }
+
+    const live = this.captureCandidateSnapshot(wt);
+    if (live.candidateTreeHash !== expectedCandidateTreeHash) {
+      return {
+        applied: false,
+        reason: "candidate_changed_since_review",
+        detail: `Worktree candidate changed since preview (reviewed=${expectedCandidateTreeHash}, live=${live.candidateTreeHash}).`,
+      };
+    }
+
+    if (!live.fullDiff.trim()) {
+      return {
+        applied: false,
+        reason: "empty_diff",
+        detail: "No file changes to apply.",
+      };
+    }
+
+    const patchFile = join(
+      tmpdir(),
+      `harness-apply-${wt.taskId}-${Date.now()}-${Math.random().toString(16).slice(2)}.patch`
+    );
+    try {
+      writeFileSync(patchFile, `${live.fullDiff}\n`, "utf8");
+      try {
+        git(repoDir, ["apply", "--check", "--whitespace=nowarn", patchFile]);
+      } catch (err: any) {
+        return {
+          applied: false,
+          reason: "apply_conflict",
+          detail: err?.stderr?.toString() || String(err),
+        };
+      }
+
+      git(repoDir, ["apply", "--whitespace=nowarn", patchFile]);
+      return {
+        applied: true,
+        changedFiles: live.changedFiles,
+      };
+    } finally {
+      rmSync(patchFile, { force: true });
     }
   }
 

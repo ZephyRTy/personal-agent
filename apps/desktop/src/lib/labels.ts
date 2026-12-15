@@ -50,8 +50,12 @@ export function friendlyMergeAdvice(reason?: string, detail?: string): string {
       return "你当前切换到了其他分支，请切回任务原来的分支后再点合并。";
     case "merge_conflict":
       return "与目标分支存在代码冲突，已安全中止合并且双方改动均完整保留。建议点击「在 IDE 打开」解决冲突，或让助理继续处理。";
+    case "apply_conflict":
+      return "目标工作区里的部分文件与这份改动存在冲突，已安全中止且未改动你的本地文件。建议先处理本地修改，或点击「在 IDE 打开」对照处理。";
+    case "empty_diff":
+      return "当前没有可应用的代码文件改动。";
     default:
-      return detail ?? "合并未完成，任务改动已完整保留。";
+      return detail ?? "操作未完成，任务改动已完整保留。";
   }
 }
 
@@ -74,7 +78,11 @@ export function friendlyEventSummary(eventType: string, payload: Record<string, 
     case "snapshot_captured":
       return `已整理本次改动（共 ${Number(payload.changedFileCount ?? 0)} 个文件）`;
     case "merge_attempted":
-      return payload.mergeStatus === "merged" ? "已合并改动到目标分支" : "合并暂未完成，已保留改动";
+      return payload.mergeStatus === "applied"
+        ? "已将改动应用到本地工作区（未自动提交）"
+        : payload.mergeStatus === "merged"
+          ? "已合并改动到目标分支"
+          : "应用/合并暂未完成，已保留改动";
     case "upstream_diagnostic":
       return "检测到外部订阅限流或配额波动";
     default:

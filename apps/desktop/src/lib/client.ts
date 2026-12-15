@@ -136,7 +136,10 @@ export class HarnessApiClient {
   checkExecutorHealth(id: string) {
     return this.request<{ health: any; capabilities: any }>("POST", `/api/executors/${id}/health`);
   }
-  updateExecutor(id: string, patch: { enabled?: boolean; maxConcurrency?: number; defaultModel?: string | null }) {
+  updateExecutor(
+    id: string,
+    patch: { enabled?: boolean; maxConcurrency?: number; defaultModel?: string | null; config?: Record<string, unknown> }
+  ) {
     return this.request<{ executor: ExecutorConfig }>("PATCH", `/api/executors/${id}`, patch);
   }
 
@@ -181,6 +184,11 @@ export class HarnessApiClient {
   }
   captureSnapshot(id: string) {
     return this.request<{ snapshot: ReviewSnapshot; fullDiff: string }>("POST", `/api/tasks/${id}/snapshot`);
+  }
+  applySnapshot(id: string, snapshotId: string) {
+    return this.request<{ applyResult: any; task: Task }>("POST", `/api/tasks/${id}/apply`, {
+      snapshotId,
+    });
   }
   mergeSnapshot(id: string, snapshotId: string, commitMessage?: string) {
     return this.request<{ mergeResult: any; task: Task }>("POST", `/api/tasks/${id}/merge`, {

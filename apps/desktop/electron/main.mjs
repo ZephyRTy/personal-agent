@@ -1,31 +1,106 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(__dirname, "../../..");
 const DATA_DIR =
   process.env.HARNESS_DATA_DIR ??
   join(homedir(), "Library", "Application Support", "personal-agent-harness");
 const DAEMON_INFO_FILE = join(DATA_DIR, "daemon.json");
+
+function collectTsFiles(dir, root, out) {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectTsFiles(full, root, out);
+    } else if (entry.isFile() && entry.name.endsWith(".ts")) {
+      const st = statSync(full);
+      const rel = full.slice(root.length + 1);
+      out.push(`${rel}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+    }
+  }
+}
+
+function computeExpectedCoreFingerprint() {
+  const entries = [];
+  collectTsFiles(join(REPO_ROOT, "packages", "core", "src"), REPO_ROOT, entries);
+  collectTsFiles(join(REPO_ROOT, "packages", "shared", "src"), REPO_ROOT, entries);
+  entries.sort();
+  return createHash("sha256").update(entries.join("\n")).digest("hex").slice(0, 16);
+}
 
 async function readHealthyDaemonInfo() {
   if (!existsSync(DAEMON_INFO_FILE)) return null;
   try {
     const info = JSON.parse(readFileSync(DAEMON_INFO_FILE, "utf8"));
     const res = await fetch(`${info.baseUrl}/health`, { signal: AbortSignal.timeout(1200) });
-    if (res.ok) return info;
+    if (!res.ok) return null;
+    const health = await res.json();
+    return { ...info, health };
   } catch {
     return null;
   }
-  return null;
+}
+
+async function stopStaleDaemon(info) {
+  // 1. Try graceful HTTP shutdown first (works for daemons with /api/system/shutdown)
+  try {
+    await fetch(`${info.baseUrl}/api/system/shutdown`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${info.authToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({}),
+      signal: AbortSignal.timeout(1500),
+    });
+  } catch {
+    // older daemon without /api/system/shutdown -> fall back to SIGTERM on recorded pid
+  }
+
+  // Wait briefly for graceful exit; if still alive and pid is known, send SIGTERM
+  const graceEnd = Date.now() + 1200;
+  while (Date.now() < graceEnd) {
+    const alive = await readHealthyDaemonInfo();
+    if (!alive) return;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+
+  if (typeof info.pid === "number" && info.pid > 0) {
+    try {
+      process.kill(info.pid, "SIGTERM");
+    } catch {
+      // already exited
+    }
+    const killEnd = Date.now() + 2000;
+    while (Date.now() < killEnd) {
+      const alive = await readHealthyDaemonInfo();
+      if (!alive) return;
+      await new Promise((r) => setTimeout(r, 120));
+    }
+  }
 }
 
 async function ensureCoreDaemon() {
+  const expectedFp = computeExpectedCoreFingerprint();
   const existing = await readHealthyDaemonInfo();
-  if (existing) return existing;
+
+  if (existing) {
+    const runningFp = existing.health?.fingerprint ?? existing.fingerprint ?? null;
+    const activeRuns = Number(existing.health?.activeRunCount ?? 0);
+    // Reuse daemon if code matches OR if tasks are actively running (never interrupt active work!)
+    if (runningFp === expectedFp || activeRuns > 0) {
+      return existing;
+    }
+    // Stale idle daemon (e.g. from older commit) -> cleanly restart so new core code takes effect immediately
+    await stopStaleDaemon(existing);
+  }
 
   mkdirSync(DATA_DIR, { recursive: true });
   const coreEntry = resolve(__dirname, "../../../packages/core/src/cli.ts");
@@ -39,9 +114,11 @@ async function ensureCoreDaemon() {
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     const info = await readHealthyDaemonInfo();
-    if (info) return info;
+    if (info && info.health?.fingerprint === expectedFp) return info;
     await new Promise((r) => setTimeout(r, 150));
   }
+  const fallback = await readHealthyDaemonInfo();
+  if (fallback) return fallback;
   throw new Error("Timed out waiting for Local Core Daemon to start");
 }
 

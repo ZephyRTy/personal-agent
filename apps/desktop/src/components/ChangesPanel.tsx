@@ -85,6 +85,29 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
     return parsedFiles.find((f) => f.filename === selectedFile) ?? parsedFiles[0];
   }, [parsedFiles, selectedFile]);
 
+  const handleApply = async () => {
+    setMerging(true);
+    setStatusMsg(null);
+    try {
+      let snapId = latestSnapshot?.id;
+      if (!snapId) {
+        const captured = await client.captureSnapshot(task.id);
+        snapId = captured.snapshot.id;
+      }
+      await client.applySnapshot(task.id, snapId);
+      await onRefresh();
+      onClose();
+    } catch (err: any) {
+      const reason = err?.payload?.applyResult?.reason as string | undefined;
+      if (reason === "candidate_changed_since_review") {
+        await loadSnapshotDiff(true);
+      }
+      setStatusMsg(friendlyMergeAdvice(reason, err?.payload?.applyResult?.detail ?? err?.message));
+    } finally {
+      setMerging(false);
+    }
+  };
+
   const handleMerge = async () => {
     setMerging(true);
     setStatusMsg(null);
@@ -207,19 +230,29 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
           className="btn btn-primary"
           style={{ flex: 1 }}
           disabled={merging || isRunning || parsedFiles.length === 0 || task.status === "archived"}
+          title="将改动直接应用到本地工作区，不自动生成 Git Commit"
+          onClick={() => void handleApply()}
+        >
+          {merging ? "应用中…" : "应用改动"}
+        </button>
+        <button
+          type="button"
+          className="btn"
+          disabled={merging || isRunning || parsedFiles.length === 0 || task.status === "archived"}
+          title="安全合并到目标分支并生成一次本地 Commit"
           onClick={() => void handleMerge()}
         >
-          {merging ? "合并中…" : "合并改动"}
+          合并提交
         </button>
         {task.worktreePath && (
           <button
             type="button"
-            className="btn"
-            style={{ flex: 1 }}
+            className="btn btn-ghost"
+            style={{ paddingInline: 8 }}
+            title="在 IDE 打开"
             onClick={() => void client.openInIde(task.id, defaultIde)}
           >
-            <ExternalLink size={13} aria-hidden="true" />
-            <span>在 IDE 打开</span>
+            <ExternalLink size={14} aria-hidden="true" />
           </button>
         )}
       </div>
