@@ -321,21 +321,22 @@ export function TaskWorkspace({
     }
   };
 
-  const hasChanges = Boolean(task.worktreePath) || (latestSnapshot?.changedFiles.length ?? 0) > 0;
   const changedCount = latestSnapshot?.changedFiles.length ?? 0;
+  const hasFileChanges = changedCount > 0;
+  const hasWorkspacePanel = Boolean(task.worktreePath) || hasFileChanges;
 
   return (
     <>
       <div className="canvas-top-strip">
         <div className="canvas-top-actions">
-          {hasChanges && (
+          {hasWorkspacePanel && (
             <button
               type="button"
               className="btn btn-ghost"
               onClick={() => onToggleRightPanel(!rightPanelOpen)}
             >
               <FileDiff size={14} aria-hidden="true" />
-              <span>{rightPanelOpen ? "收起改动" : changedCount > 0 ? `查看改动 (${changedCount})` : "查看改动"}</span>
+              <span>{rightPanelOpen ? "收起改动" : hasFileChanges ? `查看改动 (${changedCount})` : "查看改动"}</span>
             </button>
           )}
           <div className="menu-wrap">
@@ -529,12 +530,12 @@ export function TaskWorkspace({
             )}
           </header>
 
-          {/* Calm Delivery Summary Bar when ready to review */}
-          {task.status === "ready_for_review" && hasChanges && (
+          {/* Calm Delivery Summary Bar when actual file changes exist */}
+          {task.status === "ready_for_review" && hasFileChanges && (
             <section className="delivery-bar" aria-label="交付验收摘要">
               <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
                 <Check size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
-                <span>{changedCount > 0 ? `改动了 ${changedCount} 个文件` : "已完成修改"}</span>
+                <span>改动了 {changedCount} 个文件</span>
                 <span
                   className={`pill ${
                     latestSnapshot?.verificationStatus === "verified_pass"
@@ -572,12 +573,12 @@ export function TaskWorkspace({
             </section>
           )}
 
-          {/* Read-only / non-worktree task completion bar */}
-          {task.status === "ready_for_review" && !hasChanges && (
-            <section className="delivery-bar neutral" aria-label="分析任务收尾">
+          {/* Zero-file-diff completion bar (read-only tasks OR writable tasks that produced no code edits) */}
+          {task.status === "ready_for_review" && !hasFileChanges && (
+            <section className="delivery-bar neutral" aria-label="无代码改动收尾">
               <div className="delivery-bar-text">
                 <CheckCircle2 size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
-                <span>本次子代理任务已产出结果，确认无误后可归档完成</span>
+                <span>本轮未产生代码文件改动，确认结果无误后可直接归档，或继续补充指令</span>
               </div>
               <div className="delivery-bar-actions">
                 <button

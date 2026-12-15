@@ -843,6 +843,20 @@ export class TaskRuntimeEngine {
     if (this.activeRuns.has(taskId)) {
       throw new Error(`Stop active run before completing task ${taskId}`);
     }
+    // If an unused/clean worktree exists with zero uncommitted changes, remove it cleanly (F03 safe: forceDiscard=false)
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    if (project && task.worktreePath && task.worktreeBranch) {
+      try {
+        this.worktrees.removeWorktree(
+          project.rootPath,
+          { taskId: task.id, worktreePath: task.worktreePath, worktreeBranch: task.worktreeBranch },
+          { forceDiscard: false }
+        );
+        this.store.clearWorktree(taskId, "completed_no_changes");
+      } catch {
+        // Keep worktree intact if it still has uncommitted changes
+      }
+    }
     return this.store.transitionTaskStatus(taskId, "archived", { reason: "user_completed" }).task;
   }
 
