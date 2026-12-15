@@ -340,27 +340,43 @@ export function App() {
       if (!client) return;
       const idempotencyKey = `assistant_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
       const { scopeLabel, ...cmdPayload } = payload;
-      const result = await client.submitCommand({ idempotencyKey, ...cmdPayload });
-      setAssistantFeed((prev) => [...prev, { id: idempotencyKey, inputText: payload.text, scopeLabel, result }]);
 
-      // Auto-attach Super Assistant composer to the dispatched/supplemented subagent so follow-ups don't spawn duplicates
-      const scopeKey = payload.projectId ?? activeProjectIdRef.current ?? "__global__";
-      if (result.action === "task_created") {
-        setAttachedTaskByProject((prev) => ({
-          ...prev,
-          [scopeKey]: { id: result.task.id, title: result.task.title },
-        }));
-      } else if (result.action === "task_appended") {
-        const matched = tasksRef.current.find((t) => t.id === result.taskId);
-        if (matched) {
+      // Optimistically append user message + thinking indicator immediately (0ms perceived latency)
+      setAssistantFeed((prev) => [
+        ...prev,
+        { id: idempotencyKey, inputText: payload.text, scopeLabel, status: "pending" },
+      ]);
+
+      try {
+        const result = await client.submitCommand({ idempotencyKey, ...cmdPayload });
+        setAssistantFeed((prev) =>
+          prev.map((item) => (item.id === idempotencyKey ? { ...item, status: "done", result } : item))
+        );
+
+        // Auto-attach Super Assistant composer to the dispatched/supplemented subagent so follow-ups don't spawn duplicates
+        const scopeKey = payload.projectId ?? activeProjectIdRef.current ?? "__global__";
+        if (result.action === "task_created") {
           setAttachedTaskByProject((prev) => ({
             ...prev,
-            [scopeKey]: { id: matched.id, title: matched.title },
+            [scopeKey]: { id: result.task.id, title: result.task.title },
           }));
+        } else if (result.action === "task_appended") {
+          const matched = tasksRef.current.find((t) => t.id === result.taskId);
+          if (matched) {
+            setAttachedTaskByProject((prev) => ({
+              ...prev,
+              [scopeKey]: { id: matched.id, title: matched.title },
+            }));
+          }
         }
-      }
 
-      await refreshAll(client);
+        await refreshAll(client);
+      } catch (err: any) {
+        const msg = err?.message ?? String(err);
+        setAssistantFeed((prev) =>
+          prev.map((item) => (item.id === idempotencyKey ? { ...item, status: "error", error: msg } : item))
+        );
+      }
     },
     [client, refreshAll]
   );

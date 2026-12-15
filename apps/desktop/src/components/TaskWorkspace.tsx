@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ExecutorConfig, PermissionDecision, Project } from "@personal-agent/shared";
 import {
   ArrowUp,
@@ -71,7 +71,13 @@ export function TaskWorkspace({
   const [appendMode, setAppendMode] = useState<"interrupt" | "queue">("interrupt");
   const [readOnlyFollowUp, setReadOnlyFollowUp] = useState(false);
   const [sending, setSending] = useState(false);
+  const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; badge: string } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [optimisticMsg, runs.length, events.length]);
   const [showProcess, setShowProcess] = useState(false);
   const [showMiniTerminal, setShowMiniTerminal] = useState(false);
   const [termCmd, setTermCmd] = useState("");
@@ -163,10 +169,16 @@ export function TaskWorkspace({
   const handleSendSupplement = async () => {
     const trimmed = inputText.trim();
     if (!trimmed || sending) return;
+    const effectiveMode = isRunning ? appendMode : "interrupt";
+    // Optimistically clear input and append bubble into the thread immediately
+    setInputText("");
+    setOptimisticMsg({
+      text: trimmed,
+      badge: effectiveMode === "queue" ? "排队补充" : "追加补充",
+    });
     setSending(true);
     setNotice(null);
     try {
-      const effectiveMode = isRunning ? appendMode : "interrupt";
       const out = await client.appendTask(task.id, {
         text: trimmed,
         mode: effectiveMode,
@@ -174,14 +186,15 @@ export function TaskWorkspace({
         permLevelOverride: readOnlyFollowUp ? "read_only" : undefined,
         addAsConstraint: readOnlyFollowUp,
       });
-      setInputText("");
       if (out.queued) {
         setNotice({ tone: "sage", text: "已排入下一轮，当前步骤完成后会自动按你的补充继续推进。" });
       }
       await onRefresh();
     } catch (err: any) {
+      setInputText((prev) => prev || trimmed);
       setNotice({ tone: "rose", text: err?.message ?? String(err) });
     } finally {
+      setOptimisticMsg(null);
       setSending(false);
     }
   };
@@ -501,6 +514,24 @@ export function TaskWorkspace({
               )
             )}
 
+            {/* Optimistic bubble right after send while backend hands off / queues */}
+            {optimisticMsg && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div className="msg-user-wrap">
+                  <div className="msg-user-bubble">
+                    <div style={{ fontSize: "11px", color: "var(--ink-muted)", marginBlockEnd: 3 }}>
+                      {optimisticMsg.badge}
+                    </div>
+                    {optimisticMsg.text}
+                  </div>
+                </div>
+                <div className="thinking-row" role="status" aria-live="polite">
+                  <span className="thinking-dot" aria-hidden="true" />
+                  <span>正在传达给子代理…</span>
+                </div>
+              </div>
+            )}
+
             {/* Queued Supplements waiting for current run to finish */}
             {queuedSupplements.length > 0 && (
               <div className="delivery-bar neutral" style={{ flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
@@ -636,6 +667,7 @@ export function TaskWorkspace({
                 </div>
               )}
             </div>
+            <div ref={bottomRef} />
           </section>
         </div>
       </div>

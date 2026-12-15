@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CommandRouteResult, ExecutorConfig, Project } from "@personal-agent/shared";
 import { ArrowUp, ArrowUpRight, CornerDownRight, FolderGit2, FolderPlus, ShieldCheck, X } from "lucide-react";
 import { friendlyExecutorName, friendlyStatusLabel } from "../lib/labels.ts";
@@ -8,7 +8,9 @@ export interface GlobalFeedEntry {
   id: string;
   inputText: string;
   scopeLabel: string;
-  result: CommandRouteResult;
+  status: "pending" | "done" | "error";
+  result?: CommandRouteResult;
+  error?: string;
 }
 
 interface GlobalAssistantViewProps {
@@ -48,6 +50,7 @@ export function GlobalAssistantView({
   const [readOnlyMode, setReadOnlyMode] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!activeProject) {
@@ -57,12 +60,18 @@ export function GlobalAssistantView({
     }
   }, [activeProject?.id]);
 
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [feed]);
+
   const effectiveScope = activeProject && scope === "project" ? "project" : "all";
   const scopeLabel = effectiveScope === "project" && activeProject ? activeProject.name : "全部项目";
 
   const handleSend = async () => {
     const trimmed = text.trim();
     if (!trimmed || sending) return;
+    // Clear input immediately so the message appears in the dialogue stream right away
+    setText("");
     setSending(true);
     setError(null);
     try {
@@ -74,7 +83,6 @@ export function GlobalAssistantView({
         permLevel: readOnlyMode ? "read_only" : undefined,
         scopeLabel,
       });
-      setText("");
     } catch (err: any) {
       setError(err?.message ?? String(err));
     } finally {
@@ -195,7 +203,20 @@ export function GlobalAssistantView({
                   </div>
 
                   <div className="msg-assistant-block">
-                    {r.action === "task_created" && (
+                    {entry.status === "pending" && (
+                      <div className="thinking-row" role="status" aria-live="polite">
+                        <span className="thinking-dot" aria-hidden="true" />
+                        <span>正在理解意图并思考回复…</span>
+                      </div>
+                    )}
+
+                    {entry.status === "error" && (
+                      <div className="delivery-bar rose" role="alert">
+                        <span style={{ fontSize: "13px" }}>发送失败：{entry.error ?? "未知错误"}</span>
+                      </div>
+                    )}
+
+                    {r?.action === "task_created" && (
                       <div className="delivery-bar neutral">
                         <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
                           <span>已派发子代理「{r.task.title}」并开始推进</span>
@@ -208,7 +229,7 @@ export function GlobalAssistantView({
                       </div>
                     )}
 
-                    {r.action === "task_appended" && (
+                    {r?.action === "task_appended" && (
                       <div className="delivery-bar neutral">
                         <div className="delivery-bar-text">
                           <span>{r.message}</span>
@@ -221,7 +242,7 @@ export function GlobalAssistantView({
                       </div>
                     )}
 
-                    {r.action === "control_executed" && (
+                    {r?.action === "control_executed" && (
                       <div className="delivery-bar neutral">
                         <span>
                           已处理：子代理现在处于「{friendlyStatusLabel(r.status as any)}」
@@ -232,7 +253,7 @@ export function GlobalAssistantView({
                       </div>
                     )}
 
-                    {r.action === "disambiguation_required" && (
+                    {r?.action === "disambiguation_required" && (
                       <div className="approval-box">
                         <div className="approval-title">{r.prompt}</div>
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
@@ -270,11 +291,12 @@ export function GlobalAssistantView({
                       </div>
                     )}
 
-                    {r.action === "direct_reply" && <MarkdownContent content={r.reply} />}
+                    {r?.action === "direct_reply" && <MarkdownContent content={r.reply} />}
                   </div>
                 </div>
               );
             })}
+            <div ref={bottomRef} />
           </section>
         </div>
       </div>
