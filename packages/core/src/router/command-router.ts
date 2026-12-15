@@ -104,16 +104,16 @@ export class CommandRouter {
     const anchors = parseAnchors(input.text);
     const explicitTaskId = input.taskId ?? anchors.taskAnchor;
     const explicitExecutorId = input.executorId ?? anchors.executorAnchor;
-    const resolvedProject = input.projectId
-      ? this.runtime.store.getProject(input.projectId)
-      : anchors.projectAnchor
-        ? this.runtime.store.findProjectByName(anchors.projectAnchor)
-        : null;
+    const anchoredProject = anchors.projectAnchor
+      ? this.runtime.store.findProjectByName(anchors.projectAnchor)
+      : null;
+    const resolvedProject =
+      anchoredProject ?? (input.projectId ? this.runtime.store.getProject(input.projectId) : null);
 
-    // 1. Control intent fast-path (pause / resume / cancel)
+    // 1. Control intent fast-path (pause / resume / cancel) — scoped to active project when provided
     const control = detectControlIntent(anchors.cleanText);
     if (control) {
-      const target = this.resolveControlTarget(control, explicitTaskId);
+      const target = this.resolveControlTarget(control, explicitTaskId, resolvedProject?.id);
       if (target.kind === "ambiguous") {
         const res: CommandRouteResult = {
           action: "disambiguation_required",
@@ -246,14 +246,15 @@ export class CommandRouter {
 
   private resolveControlTarget(
     control: "pause" | "resume" | "cancel",
-    explicitTaskId?: string
+    explicitTaskId?: string,
+    projectId?: string
   ): { kind: "single"; task: Task } | { kind: "ambiguous"; candidates: Task[] } | { kind: "none" } {
     if (explicitTaskId) {
       const t = this.runtime.store.getTask(explicitTaskId);
       return t ? { kind: "single", task: t } : { kind: "none" };
     }
 
-    const all = this.runtime.store.listTasks();
+    const all = this.runtime.store.listTasks(projectId ? { projectId } : undefined);
     const candidates =
       control === "resume"
         ? all.filter((t) => t.status === "paused" || t.status === "rate_limited")

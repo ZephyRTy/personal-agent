@@ -1,13 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ExecutorConfig, PermissionDecision, Project, Task } from "@personal-agent/shared";
 import { ChangesPanel } from "./components/ChangesPanel.tsx";
 import { GlobalAssistantView, type GlobalFeedEntry } from "./components/GlobalAssistantView.tsx";
 import { KanbanBoardView } from "./components/KanbanBoardView.tsx";
 import { NewTaskCanvas } from "./components/NewTaskCanvas.tsx";
-import { ProjectsSheet, SettingsSheet, type ThemePreference } from "./components/SettingsSheet.tsx";
+import { SettingsSheet, type ThemePreference } from "./components/SettingsSheet.tsx";
 import { Sidebar, type AppView } from "./components/Sidebar.tsx";
 import { TaskWorkspace } from "./components/TaskWorkspace.tsx";
 import { HarnessApiClient, type DaemonConnection, type TaskDetailPayload } from "./lib/client.ts";
+
+const STORAGE_ACTIVE_PROJECT = "harness.activeProjectId";
+const STORAGE_LAST_TASK_MAP = "harness.lastTaskByProject";
+
+function loadLastTaskMap(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(STORAGE_LAST_TASK_MAP);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 async function resolveConnection(): Promise<DaemonConnection> {
   if (window.harnessDesktop) {
@@ -33,12 +47,17 @@ export function App() {
   const [executors, setExecutors] = useState<ExecutorConfig[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
 
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
+    return localStorage.getItem(STORAGE_ACTIVE_PROJECT) || null;
+  });
+  const [lastTaskByProject, setLastTaskByProject] = useState<Record<string, string>>(loadLastTaskMap);
+
   const [activeView, setActiveView] = useState<AppView>("new_task");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [taskDetail, setTaskDetail] = useState<TaskDetailPayload | null>(null);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
 
-  const [globalFeed, setGlobalFeed] = useState<GlobalFeedEntry[]>([]);
+  const [assistantFeed, setAssistantFeed] = useState<GlobalFeedEntry[]>([]);
   const [streamLogs, setStreamLogs] = useState<Record<string, string[]>>({});
 
   const [theme, setTheme] = useState<ThemePreference>(() => {
@@ -49,7 +68,42 @@ export function App() {
     return (localStorage.getItem("harness.ide") as any) ?? "cursor";
   });
 
-  const initializedDefaultTask = useRef(false);
+  const initializedBoot = useRef(false);
+  const selectedTaskIdRef = useRef<string | null>(selectedTaskId);
+  const activeProjectIdRef = useRef<string | null>(activeProjectId);
+  const lastTaskByProjectRef = useRef<Record<string, string>>(lastTaskByProject);
+  const tasksRef = useRef<Task[]>(tasks);
+  const projectsRef = useRef<Project[]>(projects);
+
+  useEffect(() => {
+    selectedTaskIdRef.current = selectedTaskId;
+  }, [selectedTaskId]);
+
+  useEffect(() => {
+    activeProjectIdRef.current = activeProjectId;
+    if (activeProjectId) {
+      localStorage.setItem(STORAGE_ACTIVE_PROJECT, activeProjectId);
+    } else {
+      localStorage.removeItem(STORAGE_ACTIVE_PROJECT);
+    }
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    lastTaskByProjectRef.current = lastTaskByProject;
+    try {
+      localStorage.setItem(STORAGE_LAST_TASK_MAP, JSON.stringify(lastTaskByProject));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [lastTaskByProject]);
+
+  useEffect(() => {
+    tasksRef.current = tasks;
+  }, [tasks]);
+
+  useEffect(() => {
+    projectsRef.current = projects;
+  }, [projects]);
 
   // Sync light/dark theme preference cleanly onto :root
   useEffect(() => {
@@ -79,43 +133,70 @@ export function App() {
       .catch((err) => setBootError(err?.message ?? String(err)));
   }, []);
 
-  const refreshAll = useCallback(async (c: HarnessApiClient, currentTaskId: string | null) => {
-    const [pRes, eRes, tRes] = await Promise.all([c.listProjects(), c.listExecutors(), c.listTasks()]);
-    setProjects(pRes.projects);
-    setExecutors(eRes.executors);
-    setTasks(tRes.tasks);
-
-    // Default open the most recently worked task on initial launch
-    if (!initializedDefaultTask.current) {
-      initializedDefaultTask.current = true;
-      if (tRes.tasks.length > 0) {
-        const recent = tRes.tasks[0];
-        setSelectedTaskId(recent.id);
-        setActiveView("task");
-        const det = await c.getTaskDetail(recent.id).catch(() => null);
-        setTaskDetail(det);
-        if (det && (det.snapshots[0]?.changedFiles.length ?? 0) > 0) {
-          setRightPanelOpen(true);
-        }
-        return;
-      }
-    }
-
-    if (currentTaskId) {
-      const det = await c.getTaskDetail(currentTaskId).catch(() => null);
-      setTaskDetail(det);
+  const openTaskDetail = useCallback(async (c: HarnessApiClient, taskId: string, autoRightPanel: boolean) => {
+    setSelectedTaskId(taskId);
+    setActiveView("task");
+    const det = await c.getTaskDetail(taskId).catch(() => null);
+    setTaskDetail(det);
+    if (autoRightPanel) {
+      setRightPanelOpen(
+        Boolean(det && det.task.status === "ready_for_review" && (det.snapshots[0]?.changedFiles.length ?? 0) > 0)
+      );
     }
   }, []);
 
+  const refreshAll = useCallback(
+    async (c: HarnessApiClient, overrideTaskId?: string | null) => {
+      const [pRes, eRes, tRes] = await Promise.all([c.listProjects(), c.listExecutors(), c.listTasks()]);
+      setProjects(pRes.projects);
+      setExecutors(eRes.executors);
+      setTasks(tRes.tasks);
+
+      // Keep activeProjectId valid against actual projects list
+      let resolvedProjectId = activeProjectIdRef.current;
+      if (!resolvedProjectId || !pRes.projects.some((p) => p.id === resolvedProjectId)) {
+        resolvedProjectId = pRes.projects[0]?.id ?? null;
+        setActiveProjectId(resolvedProjectId);
+      }
+
+      // First boot: restore the remembered (or most recent) task of the active project
+      if (!initializedBoot.current) {
+        initializedBoot.current = true;
+        if (resolvedProjectId) {
+          const pTasks = tRes.tasks.filter((t) => t.projectId === resolvedProjectId);
+          const rememberedId = lastTaskByProjectRef.current[resolvedProjectId];
+          const target = pTasks.find((t) => t.id === rememberedId) ?? pTasks[0] ?? null;
+          if (target) {
+            await openTaskDetail(c, target.id, true);
+            return;
+          }
+        }
+        setSelectedTaskId(null);
+        setTaskDetail(null);
+        setRightPanelOpen(false);
+        setActiveView("new_task");
+        return;
+      }
+
+      const taskIdToReload = overrideTaskId !== undefined ? overrideTaskId : selectedTaskIdRef.current;
+      if (taskIdToReload) {
+        const det = await c.getTaskDetail(taskIdToReload).catch(() => null);
+        setTaskDetail(det);
+      }
+    },
+    [openTaskDetail]
+  );
+
+  // Connect WS once per client instance (refs keep refreshAll always up to date)
   useEffect(() => {
     if (!client) return;
-    void refreshAll(client, selectedTaskId);
+    void refreshAll(client);
 
     client.connectWs({
       onConnectionChange: setOnline,
       onMessage: (msg) => {
         if (msg.type === "event") {
-          void refreshAll(client, selectedTaskId);
+          void refreshAll(client);
         } else if (msg.type === "stream_delta") {
           const text =
             msg.channel === "text" || msg.channel === "thought" || msg.channel === "terminal"
@@ -130,39 +211,131 @@ export function App() {
       },
     });
     return () => client.disconnectWs();
-  }, [client, selectedTaskId, refreshAll]);
+  }, [client, refreshAll]);
 
   const handleSelectTask = useCallback(
     async (taskId: string) => {
-      setSelectedTaskId(taskId);
-      setActiveView("task");
-      if (!client) return;
-      const det = await client.getTaskDetail(taskId).catch(() => null);
-      setTaskDetail(det);
-      // Automatically open Right Changes Panel when entering a review-ready task with diffs
-      setRightPanelOpen(Boolean(det && det.task.status === "ready_for_review" && (det.snapshots[0]?.changedFiles.length ?? 0) > 0));
+      const task = tasksRef.current.find((t) => t.id === taskId);
+      if (task?.projectId) {
+        if (task.projectId !== activeProjectIdRef.current) {
+          setActiveProjectId(task.projectId);
+        }
+        setLastTaskByProject((prev) => ({ ...prev, [task.projectId!]: taskId }));
+      }
+      if (!client) {
+        setSelectedTaskId(taskId);
+        setActiveView("task");
+        return;
+      }
+      await openTaskDetail(client, taskId, true);
     },
-    [client]
+    [client, openTaskDetail]
   );
 
-  const handleSubmitGlobal = useCallback(
-    async (payload: { text: string; projectId?: string; executorId?: string; taskId?: string }) => {
-      if (!client) return;
-      const idempotencyKey = `global_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
-      const result = await client.submitCommand({ idempotencyKey, ...payload });
-      setGlobalFeed((prev) => [...prev, { id: idempotencyKey, inputText: payload.text, result }]);
-      await refreshAll(client, selectedTaskId);
+  const handleSelectProject = useCallback(
+    async (projectId: string) => {
+      setActiveProjectId(projectId);
+      const pTasks = tasksRef.current.filter((t) => t.projectId === projectId);
+      const rememberedId = lastTaskByProjectRef.current[projectId];
+      const target = pTasks.find((t) => t.id === rememberedId) ?? pTasks[0] ?? null;
+
+      if (target && client) {
+        setLastTaskByProject((prev) => ({ ...prev, [projectId]: target.id }));
+        await openTaskDetail(client, target.id, true);
+      } else {
+        setSelectedTaskId(null);
+        setTaskDetail(null);
+        setRightPanelOpen(false);
+        setActiveView("new_task");
+      }
     },
-    [client, selectedTaskId, refreshAll]
+    [client, openTaskDetail]
+  );
+
+  const handleAddProjectFolder = useCallback(async () => {
+    if (!client) return;
+    const picked = await window.harnessDesktop?.pickDirectory();
+    if (!picked) return;
+
+    const existing = projectsRef.current.find((p) => p.rootPath === picked);
+    if (existing) {
+      await handleSelectProject(existing.id);
+      return;
+    }
+
+    const name = picked.split("/").filter(Boolean).pop() ?? "project";
+    const created = await client.createProject({
+      name,
+      rootPath: picked,
+      scopePartition: "work",
+      defaultExecutorId: "agy-acp",
+      defaultPermLevel: "worktree_write",
+    });
+
+    activeProjectIdRef.current = created.project.id;
+    setActiveProjectId(created.project.id);
+    setSelectedTaskId(null);
+    setTaskDetail(null);
+    setRightPanelOpen(false);
+    setActiveView("new_task");
+    await refreshAll(client, null);
+  }, [client, handleSelectProject, refreshAll]);
+
+  const handleDeleteProject = useCallback(
+    async (projectId: string) => {
+      if (!client) return;
+      await client.deleteProject(projectId);
+      const wasActive = activeProjectIdRef.current === projectId;
+      const remaining = projectsRef.current.filter((p) => p.id !== projectId);
+      if (wasActive) {
+        const nextProject = remaining[0] ?? null;
+        activeProjectIdRef.current = nextProject?.id ?? null;
+        setActiveProjectId(nextProject?.id ?? null);
+        setSelectedTaskId(null);
+        setTaskDetail(null);
+        setRightPanelOpen(false);
+        setActiveView("new_task");
+      }
+      await refreshAll(client, wasActive ? null : undefined);
+    },
+    [client, refreshAll]
+  );
+
+  const handleSubmitAssistant = useCallback(
+    async (payload: {
+      text: string;
+      projectId?: string;
+      executorId?: string;
+      taskId?: string;
+      scopeLabel: string;
+    }) => {
+      if (!client) return;
+      const idempotencyKey = `assistant_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      const { scopeLabel, ...cmdPayload } = payload;
+      const result = await client.submitCommand({ idempotencyKey, ...cmdPayload });
+      setAssistantFeed((prev) => [...prev, { id: idempotencyKey, inputText: payload.text, scopeLabel, result }]);
+      await refreshAll(client);
+    },
+    [client, refreshAll]
   );
 
   const handleResolveApproval = useCallback(
     async (approvalId: string, runId: string, decision: PermissionDecision) => {
       if (!client) return;
       await client.resolveApproval(approvalId, { runId, decision });
-      await refreshAll(client, selectedTaskId);
+      await refreshAll(client);
     },
-    [client, selectedTaskId, refreshAll]
+    [client, refreshAll]
+  );
+
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === activeProjectId) ?? null,
+    [projects, activeProjectId]
+  );
+
+  const projectTasks = useMemo(
+    () => (activeProject ? tasks.filter((t) => t.projectId === activeProject.id) : []),
+    [tasks, activeProject]
   );
 
   if (bootError) {
@@ -185,18 +358,22 @@ export function App() {
   }
 
   const showRightPanel = activeView === "task" && rightPanelOpen && taskDetail !== null;
-  const currentProject = taskDetail?.task.projectId
-    ? projects.find((p) => p.id === taskDetail.task.projectId) ?? null
-    : null;
+  const taskProject = taskDetail?.task.projectId
+    ? projects.find((p) => p.id === taskDetail.task.projectId) ?? activeProject
+    : activeProject;
 
   return (
     <div className={`app-shell ${showRightPanel ? "with-right-panel" : ""}`}>
       <Sidebar
         online={online}
         projects={projects}
-        tasks={tasks}
+        activeProject={activeProject}
+        allTasks={tasks}
+        projectTasks={projectTasks}
         activeView={activeView}
         selectedTaskId={selectedTaskId}
+        onSelectProject={(pid) => void handleSelectProject(pid)}
+        onAddProjectFolder={handleAddProjectFolder}
         onSelectView={(v) => {
           setActiveView(v);
           if (v !== "task") setRightPanelOpen(false);
@@ -208,12 +385,15 @@ export function App() {
         {activeView === "new_task" && (
           <NewTaskCanvas
             client={client}
-            projects={projects}
+            activeProject={activeProject}
             executors={executors}
-            onProjectsChanged={() => refreshAll(client, selectedTaskId)}
+            onAddProjectFolder={handleAddProjectFolder}
             onCreatedTask={async (newId) => {
+              if (activeProject) {
+                setLastTaskByProject((prev) => ({ ...prev, [activeProject.id]: newId }));
+              }
               await refreshAll(client, newId);
-              await handleSelectTask(newId);
+              await openTaskDetail(client, newId, true);
             }}
           />
         )}
@@ -222,7 +402,7 @@ export function App() {
           <TaskWorkspace
             client={client}
             detail={taskDetail}
-            project={currentProject}
+            project={taskProject}
             executors={executors}
             liveStreamLines={streamLogs[taskDetail.task.id] ?? []}
             rightPanelOpen={rightPanelOpen}
@@ -233,42 +413,40 @@ export function App() {
           />
         )}
 
-        {activeView === "global" && (
+        {activeView === "assistant" && (
           <GlobalAssistantView
+            activeProject={activeProject}
             projects={projects}
             executors={executors}
-            feed={globalFeed}
-            onSubmitGlobal={handleSubmitGlobal}
+            feed={assistantFeed}
+            onSubmitAssistant={handleSubmitAssistant}
             onOpenTask={(id) => void handleSelectTask(id)}
           />
         )}
 
         {activeView === "board" && (
           <KanbanBoardView
-            projects={projects}
-            tasks={tasks}
+            activeProject={activeProject}
+            tasks={projectTasks}
             onOpenTask={(id) => void handleSelectTask(id)}
             onNewTask={() => setActiveView("new_task")}
-          />
-        )}
-
-        {activeView === "projects" && (
-          <ProjectsSheet
-            client={client}
-            projects={projects}
-            onChanged={() => refreshAll(client, selectedTaskId)}
           />
         )}
 
         {activeView === "settings" && (
           <SettingsSheet
             client={client}
+            projects={projects}
+            activeProjectId={activeProject?.id ?? null}
             executors={executors}
             theme={theme}
             defaultIde={defaultIde}
             onChangeTheme={setTheme}
             onChangeDefaultIde={setDefaultIde}
-            onChanged={() => refreshAll(client, selectedTaskId)}
+            onAddProjectFolder={handleAddProjectFolder}
+            onSelectProject={(pid) => void handleSelectProject(pid)}
+            onDeleteProject={handleDeleteProject}
+            onChanged={() => refreshAll(client)}
           />
         )}
       </main>

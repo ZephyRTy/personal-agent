@@ -444,6 +444,64 @@ test("M1 Integration Suite: T01, T02, T03, T04, T06, T07 & Disambiguation", asyn
     });
     assert.equal(widenAttempt.status, 422);
     assert.match(String(widenAttempt.json.error), /Permission ceiling violation/);
+
+    // ---------- Project-scoped control routing ----------
+    // Create a second Git repo & register Project B
+    const repoDirB = join(baseDir, "repo-beta");
+    mkdirSync(join(repoDirB, "src"), { recursive: true });
+    writeFileSync(join(repoDirB, "src/index.ts"), 'export const BETA = 1;\n');
+    git(repoDirB, ["init", "-b", "develop"]);
+    git(repoDirB, ["config", "user.email", "test@local"]);
+    git(repoDirB, ["config", "user.name", "Test User"]);
+    git(repoDirB, ["add", "."]);
+    git(repoDirB, ["commit", "-m", "init beta"]);
+
+    const projBRes = await api(server, "POST", "/api/projects", {
+      name: "demo-beta",
+      rootPath: repoDirB,
+      defaultExecutorId: "mock-coder",
+    });
+    assert.equal(projBRes.status, 201);
+    const projectBId = projBRes.json.project.id as string;
+
+    const runA = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-scope-a",
+      projectId,
+      text: "LONG_RUNNING_TASK scopeA",
+      executorId: "mock-coder",
+    });
+    const runB = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-scope-b",
+      projectId: projectBId,
+      text: "LONG_RUNNING_TASK scopeB",
+      executorId: "mock-coder",
+    });
+    await waitForTaskStatus(store, runA.json.task.id, ["running"]);
+    await waitForTaskStatus(store, runB.json.task.id, ["running"]);
+
+    // Scoped pause with projectId=projectA pauses A directly without touching B
+    const scopedPauseA = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-scope-pause-a",
+      projectId,
+      text: "先暂停",
+    });
+    assert.equal(scopedPauseA.json.action, "control_executed");
+    assert.equal(scopedPauseA.json.taskId, runA.json.task.id);
+    assert.equal(store.getTask(runA.json.task.id)?.status, "paused");
+    assert.equal(store.getTask(runB.json.task.id)?.status, "running");
+
+    // Explicit @demo-beta anchor overrides ambient projectId=projectA
+    const anchoredPauseB = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-scope-pause-b",
+      projectId,
+      text: "@demo-beta 先暂停",
+    });
+    assert.equal(anchoredPauseB.json.action, "control_executed");
+    assert.equal(anchoredPauseB.json.taskId, runB.json.task.id);
+    assert.equal(store.getTask(runB.json.task.id)?.status, "paused");
+
+    await api(server, "POST", `/api/tasks/${runA.json.task.id}/discard`);
+    await api(server, "POST", `/api/tasks/${runB.json.task.id}/discard`);
   } finally {
     await runtime.shutdownAll();
     await server.stop();

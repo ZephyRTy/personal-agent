@@ -1,23 +1,27 @@
 import type { Project, Task } from "@personal-agent/shared";
 import { Plus } from "lucide-react";
+import { friendlyStatusLabel } from "../lib/labels.ts";
 
 interface KanbanBoardViewProps {
-  projects: Project[];
+  activeProject: Project | null;
   tasks: Task[];
   onOpenTask: (taskId: string) => void;
   onNewTask: () => void;
 }
 
-const COLUMNS: Array<{ key: string; label: string; dot: "amber" | "blue" | "sage" | "neutral"; statuses: Task["status"][] }> = [
+const COLUMNS: Array<{
+  key: string;
+  label: string;
+  dot: "amber" | "blue" | "sage" | "neutral";
+  statuses: Task["status"][];
+}> = [
   { key: "needs_input", label: "待我处理", dot: "amber", statuses: ["needs_input"] },
   { key: "active", label: "进行中", dot: "blue", statuses: ["running", "queued", "paused", "rate_limited"] },
   { key: "review", label: "待验收", dot: "sage", statuses: ["ready_for_review"] },
   { key: "done", label: "已完成", dot: "neutral", statuses: ["archived", "cancelled", "failed"] },
 ];
 
-export function KanbanBoardView({ projects, tasks, onOpenTask, onNewTask }: KanbanBoardViewProps) {
-  const projectMap = new Map(projects.map((p) => [p.id, p.name]));
-
+export function KanbanBoardView({ activeProject, tasks, onOpenTask, onNewTask }: KanbanBoardViewProps) {
   return (
     <>
       <div className="canvas-top-strip" />
@@ -25,14 +29,20 @@ export function KanbanBoardView({ projects, tasks, onOpenTask, onNewTask }: Kanb
         <div className="wide-column">
           <header className="doc-header">
             <div className="doc-title-row">
-              <h1 className="doc-title">任务看板</h1>
-              <button type="button" className="btn btn-primary" onClick={onNewTask}>
+              <h1 className="doc-title">
+                {activeProject ? `${activeProject.name} · 任务看板` : "任务看板"}
+              </h1>
+              <button type="button" className="btn btn-primary" disabled={!activeProject} onClick={onNewTask}>
                 <Plus size={14} aria-hidden="true" />
                 <span>新任务</span>
               </button>
             </div>
             <div className="doc-meta-line">
-              <span>一眼掌握全部并行任务的当前状态，点击任意卡片回到对应对话空间</span>
+              <span>
+                {activeProject
+                  ? `当前项目「${activeProject.name}」的并行任务进度一览，点击任意卡片回到对应对话空间`
+                  : "请先选择一个本地项目"}
+              </span>
             </div>
           </header>
 
@@ -61,7 +71,7 @@ export function KanbanBoardView({ projects, tasks, onOpenTask, onNewTask }: Kanb
                       >
                         <div style={{ fontSize: "13.5px", fontWeight: 500, lineHeight: 1.45 }}>{t.title}</div>
                         <div style={{ fontSize: "12px", color: "var(--ink-muted)", display: "flex", gap: 8 }}>
-                          <span>{t.projectId ? projectMap.get(t.projectId) : "全局"}</span>
+                          <span>{friendlyStatusLabel(t.status)}</span>
                           {t.targetBranch && <span>· {t.targetBranch}</span>}
                         </div>
                       </button>

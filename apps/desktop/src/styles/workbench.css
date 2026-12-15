@@ -52,6 +52,64 @@
   background: var(--rose);
 }
 
+.sidebar-project-switcher {
+  position: relative;
+  padding: 0 10px 10px;
+}
+
+.project-switcher-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  inline-size: 100%;
+  min-block-size: 38px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  cursor: pointer;
+  text-align: start;
+  transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+}
+
+.project-switcher-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.project-switcher-name {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.project-popover {
+  position: absolute;
+  inset-block-start: calc(100% - 4px);
+  inset-inline: 10px;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 30;
+}
+
+.project-popover-divider {
+  block-size: 1px;
+  background: var(--border);
+  margin: 4px 2px;
+}
+
 .sidebar-primary-actions {
   display: flex;
   flex-direction: column;
@@ -78,8 +136,13 @@
   transition: background-color 140ms var(--ease-out);
 }
 
-.sidebar-action-btn:hover {
+.sidebar-action-btn:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+
+.sidebar-action-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 .sidebar-action-btn.active {
@@ -912,4 +975,50 @@
   line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* ---------- Scope Toggle Pill (Current Project | All Projects) ---------- */
+.scope-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-sidebar);
+  align-self: flex-start;
+}
+
+.scope-segment-btn {
+  border: 0;
+  border-radius: 999px;
+  padding: 4px 12px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.scope-segment-btn:hover {
+  color: var(--ink-primary);
+}
+
+.scope-segment-btn.active {
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.08);
+}
+
+.onboarding-box {
+  padding: 28px 26px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
 }

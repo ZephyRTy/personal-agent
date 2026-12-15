@@ -6,121 +6,38 @@ import { friendlyExecutorName } from "../lib/labels.ts";
 
 export type ThemePreference = "light" | "dark" | "system";
 
-interface ProjectsSheetProps {
-  client: HarnessApiClient;
-  projects: Project[];
-  onChanged: () => Promise<void>;
-}
-
-export function ProjectsSheet({ client, projects, onChanged }: ProjectsSheetProps) {
-  const [error, setError] = useState<string | null>(null);
-
-  const handleAddFolder = async () => {
-    const picked = await window.harnessDesktop?.pickDirectory();
-    if (!picked) return;
-    setError(null);
-    try {
-      const name = picked.split("/").filter(Boolean).pop() ?? "project";
-      await client.createProject({
-        name,
-        rootPath: picked,
-        scopePartition: "work",
-        defaultExecutorId: "agy-acp",
-        defaultPermLevel: "worktree_write",
-      });
-      await onChanged();
-    } catch (err: any) {
-      setError(err?.message ?? String(err));
-    }
-  };
-
-  return (
-    <>
-      <div className="canvas-top-strip" />
-      <div className="canvas-scroll">
-        <div className="reading-column">
-          <header className="doc-header">
-            <div className="doc-title-row">
-              <h1 className="doc-title">本地项目</h1>
-              <button type="button" className="btn btn-primary" onClick={() => void handleAddFolder()}>
-                <FolderPlus size={14} aria-hidden="true" />
-                <span>添加目录</span>
-              </button>
-            </div>
-            <div className="doc-meta-line">
-              <span>添加你的本地代码仓库，多个任务同时修改同一仓库时会自动互相隔离</span>
-            </div>
-          </header>
-
-          {error && (
-            <div className="delivery-bar rose" role="alert">
-              <span style={{ fontSize: "13px" }}>{error}</span>
-            </div>
-          )}
-
-          <section className="clean-section">
-            {projects.length === 0 ? (
-              <div style={{ fontSize: "13.5px", color: "var(--ink-muted)", paddingBlock: 10 }}>
-                还没有添加本地目录。点击右上角「添加目录」选择一个代码仓库即可开始。
-              </div>
-            ) : (
-              projects.map((p) => (
-                <div key={p.id} className="clean-row">
-                  <div style={{ minInlineSize: 0 }}>
-                    <div style={{ fontWeight: 500, fontSize: "14px" }}>
-                      {p.name}{" "}
-                      {p.defaultBranch && (
-                        <span className="pill" style={{ marginInlineStart: 6 }}>
-                          {p.defaultBranch}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mono" style={{ color: "var(--ink-muted)", overflow: "hidden", textOverflow: "ellipsis" }}>
-                      {p.rootPath}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-danger-text"
-                    onClick={async () => {
-                      await client.deleteProject(p.id);
-                      await onChanged();
-                    }}
-                  >
-                    <Trash2 size={14} aria-hidden="true" />
-                    <span>移除</span>
-                  </button>
-                </div>
-              ))
-            )}
-          </section>
-        </div>
-      </div>
-    </>
-  );
-}
-
 interface SettingsSheetProps {
   client: HarnessApiClient;
+  projects: Project[];
+  activeProjectId: string | null;
   executors: ExecutorConfig[];
   theme: ThemePreference;
   defaultIde: "cursor" | "vscode" | "antigravity" | "zed" | "finder";
   onChangeTheme: (t: ThemePreference) => void;
   onChangeDefaultIde: (ide: "cursor" | "vscode" | "antigravity" | "zed" | "finder") => void;
+  onAddProjectFolder: () => Promise<void>;
+  onSelectProject: (projectId: string) => void;
+  onDeleteProject: (projectId: string) => Promise<void>;
   onChanged: () => Promise<void>;
 }
 
 export function SettingsSheet({
   client,
+  projects,
+  activeProjectId,
   executors,
   theme,
   defaultIde,
   onChangeTheme,
   onChangeDefaultIde,
+  onAddProjectFolder,
+  onSelectProject,
+  onDeleteProject,
   onChanged,
 }: SettingsSheetProps) {
   const [healthMap, setHealthMap] = useState<Record<string, any>>({});
   const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [projectError, setProjectError] = useState<string | null>(null);
 
   const checkHealth = async (id: string) => {
     setCheckingId(id);
@@ -142,9 +59,94 @@ export function SettingsSheet({
           <header className="doc-header">
             <h1 className="doc-title">设置</h1>
             <div className="doc-meta-line">
-              <span>管理你的 AI 助理连接、外观与本地编辑器偏好</span>
+              <span>管理本地项目目录、外观偏好与 AI 助理连接</span>
             </div>
           </header>
+
+          {/* Local Projects Management (folded cleanly into Settings) */}
+          <section className="clean-section">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <div>
+                <div style={{ fontWeight: 600, fontSize: "14px" }}>已添加的本地项目</div>
+                <div style={{ fontSize: "12.5px", color: "var(--ink-muted)", marginBlockStart: 2 }}>
+                  每个项目对应一个本地文件夹，并行任务会自动在隔离工作区中推进
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={async () => {
+                  setProjectError(null);
+                  try {
+                    await onAddProjectFolder();
+                  } catch (err: any) {
+                    setProjectError(err?.message ?? String(err));
+                  }
+                }}
+              >
+                <FolderPlus size={14} aria-hidden="true" />
+                <span>添加目录</span>
+              </button>
+            </div>
+
+            {projectError && (
+              <div className="delivery-bar rose" role="alert">
+                <span style={{ fontSize: "13px" }}>{projectError}</span>
+              </div>
+            )}
+
+            {projects.length === 0 ? (
+              <div style={{ fontSize: "13px", color: "var(--ink-muted)", paddingBlock: 6 }}>
+                还没有添加本地目录，点击右上角「添加目录」选择一个代码仓库即可开始。
+              </div>
+            ) : (
+              projects.map((p) => {
+                const isCurrent = p.id === activeProjectId;
+                return (
+                  <div key={p.id} className="clean-row">
+                    <div style={{ minInlineSize: 0, flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ fontWeight: 500, fontSize: "14px" }}>{p.name}</span>
+                        {isCurrent && <span className="pill sage">当前项目</span>}
+                        {p.defaultBranch && <span className="pill">{p.defaultBranch}</span>}
+                        <span style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
+                          默认 {friendlyExecutorName(p.defaultExecutorId)}
+                        </span>
+                      </div>
+                      <div
+                        className="mono"
+                        style={{ color: "var(--ink-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                      >
+                        {p.rootPath}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {!isCurrent && (
+                        <button type="button" className="btn" onClick={() => onSelectProject(p.id)}>
+                          切换
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-danger-text"
+                        onClick={async () => {
+                          setProjectError(null);
+                          try {
+                            await onDeleteProject(p.id);
+                          } catch (err: any) {
+                            setProjectError(err?.message ?? String(err));
+                          }
+                        }}
+                      >
+                        <Trash2 size={14} aria-hidden="true" />
+                        <span>移除</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </section>
 
           <section className="clean-section">
             <div style={{ fontWeight: 600, fontSize: "14px" }}>外观与编辑器</div>
