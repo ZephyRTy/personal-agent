@@ -1308,6 +1308,18 @@ export class HarnessStore {
     });
   }
 
+  markSupplementsConsumed(ids: string[]): number {
+    if (ids.length === 0) return 0;
+    return this.database.transaction(() => {
+      let updated = 0;
+      const stmt = this.db.prepare(`UPDATE queued_supplements SET status = 'consumed' WHERE id = ? AND status = 'pending'`);
+      for (const id of ids) {
+        updated += Number(stmt.run(id).changes);
+      }
+      return updated;
+    });
+  }
+
   supersedePendingSupplements(taskId: string): number {
     return Number(
       this.db

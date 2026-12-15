@@ -359,11 +359,18 @@ export class CoreDaemonServer {
       // Commands (Single Entry Command Center)
       if (method === "POST" && path === "/api/commands") {
         const body = SubmitCommandInputSchema.parse(await readJsonBody(req));
+        const scopePid = body.projectId ?? null;
+        const beforeEpoch = this.router.getScopeEpochForProject(scopePid);
         const result = await this.router.handleCommand(body);
-        if (body.source === "assistant" && !result.deduplicated) {
+        // CR-06: Skip writing back to SQLite if the user cleared this scope while this command was in flight
+        if (
+          body.source === "assistant" &&
+          !result.deduplicated &&
+          this.router.getScopeEpochForProject(scopePid) === beforeEpoch
+        ) {
           this.runtime.store.appendAssistantMessage({
             id: body.idempotencyKey,
-            projectId: body.projectId ?? null,
+            projectId: scopePid,
             scopeLabel: body.scopeLabel ?? (body.projectId ? "当前项目" : "全部项目"),
             inputText: body.text,
             result,

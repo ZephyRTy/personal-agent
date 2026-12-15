@@ -159,6 +159,10 @@ export class CommandRouter {
     return this.scopeEpoch.get(scopeKey) ?? 0;
   }
 
+  getScopeEpochForProject(projectId?: string | null): number {
+    return this.getScopeEpoch(projectId ?? "__global__");
+  }
+
   /** CR-06: Synchronously invalidates in-memory conversation cache and bumps epoch to block stale in-flight writes. */
   clearScopeHistory(projectId?: string | null): void {
     if (projectId === undefined) {

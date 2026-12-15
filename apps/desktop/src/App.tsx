@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ExecutorConfig, PermissionDecision, Project, Task } from "@personal-agent/shared";
+import {
+  createLatestRequestGuard,
+  type ExecutorConfig,
+  type PermissionDecision,
+  type Project,
+  type Task,
+} from "@personal-agent/shared";
 import { ChangesPanel } from "./components/ChangesPanel.tsx";
 import { GlobalAssistantView, type GlobalFeedEntry } from "./components/GlobalAssistantView.tsx";
 import { KanbanBoardView } from "./components/KanbanBoardView.tsx";
@@ -73,7 +79,7 @@ export function App() {
   });
 
   const initializedBoot = useRef(false);
-  const taskDetailRequestSeq = useRef(0);
+  const taskDetailGuard = useRef(createLatestRequestGuard<string>());
   const selectedTaskIdRef = useRef<string | null>(selectedTaskId);
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   const lastTaskByProjectRef = useRef<Record<string, string>>(lastTaskByProject);
@@ -139,14 +145,14 @@ export function App() {
   }, []);
 
   const openTaskDetail = useCallback(async (c: HarnessApiClient, taskId: string, autoRightPanel: boolean) => {
-    const reqSeq = ++taskDetailRequestSeq.current;
+    const token = taskDetailGuard.current.begin(taskId);
     selectedTaskIdRef.current = taskId;
     setSelectedTaskId(taskId);
     setActiveView("task");
     // CR-08: Immediately clear mismatched detail so user never sees or acts on stale task while switching
     setTaskDetail((prev) => (prev?.task.id === taskId ? prev : null));
     const det = await c.getTaskDetail(taskId).catch(() => null);
-    if (reqSeq !== taskDetailRequestSeq.current || selectedTaskIdRef.current !== taskId) {
+    if (!taskDetailGuard.current.isCurrent(token)) {
       return;
     }
     setTaskDetail(det);
@@ -182,6 +188,7 @@ export function App() {
             return;
           }
         }
+        taskDetailGuard.current.setActiveKey(null);
         selectedTaskIdRef.current = null;
         setSelectedTaskId(null);
         setTaskDetail(null);
@@ -192,10 +199,10 @@ export function App() {
 
       const taskIdToReload = overrideTaskId !== undefined ? overrideTaskId : selectedTaskIdRef.current;
       if (taskIdToReload) {
-        const reqSeq = ++taskDetailRequestSeq.current;
+        const token = taskDetailGuard.current.begin(taskIdToReload);
         const det = await c.getTaskDetail(taskIdToReload).catch(() => null);
         // CR-08: Discard stale background refresh if user switched to another task mid-flight
-        if (reqSeq !== taskDetailRequestSeq.current || selectedTaskIdRef.current !== taskIdToReload) {
+        if (!taskDetailGuard.current.isCurrent(token)) {
           return;
         }
         setTaskDetail(det);

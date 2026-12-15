@@ -476,7 +476,7 @@ test("M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07", asyn
     assert.equal(mutateVerify.verificationStatus, "unverified");
     runtime.discardTaskChanges(vTask.id);
 
-    // --- CR-01: Archived/cancelled task MUST NOT append/resume or fall back to main project root ---
+    // --- CR-01: Archived tasks (via complete, apply, AND merge) MUST NOT append/resume into main project root ---
     const archivedTask = (
       await runtime.createAndStartTask({
         projectId: project.id,
@@ -497,6 +497,30 @@ test("M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07", asyn
     await assert.rejects(
       () => runtime.dispatchRun(archivedTask.id, { executorId: "mock-exec", prompt: "direct write" }),
       /no valid isolated worktree/
+    );
+
+    // Also verify apply-archived and merge-archived tasks refuse writable append
+    const appliedArch = (
+      await runtime.createAndStartTask({ projectId: project.id, title: "apply-arch", goal: "g", autoStart: false })
+    ).task;
+    writeFileSync(join(appliedArch.worktreePath!, "applied_cr01.txt"), "ok\n");
+    const applyArchSnap = runtime.captureTaskSnapshot(appliedArch.id).snapshot;
+    assert.equal(runtime.applyTaskSnapshot(appliedArch.id, applyArchSnap.id).applied, true);
+    await assert.rejects(
+      () => runtime.appendInstruction(appliedArch.id, { text: "write more", mode: "interrupt", addAsConstraint: false }),
+      /已归档/
+    );
+    rmSync(join(repoDir, "applied_cr01.txt"), { force: true });
+
+    const mergedArch = (
+      await runtime.createAndStartTask({ projectId: project.id, title: "merge-arch", goal: "g", autoStart: false })
+    ).task;
+    writeFileSync(join(mergedArch.worktreePath!, "merged_cr01.txt"), "ok\n");
+    const mergeArchSnap = runtime.captureTaskSnapshot(mergedArch.id).snapshot;
+    assert.equal(runtime.mergeTaskSnapshot(mergedArch.id, mergeArchSnap.id).merged, true);
+    await assert.rejects(
+      () => runtime.appendInstruction(mergedArch.id, { text: "write more", mode: "interrupt", addAsConstraint: false }),
+      /已归档/
     );
 
     // --- CR-02: Multi-restart unconfirmed stop guard ---
@@ -596,7 +620,7 @@ test("M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07", asyn
     runtime.deleteTask(t2.id);
     runtime.deleteTask(t3.id);
 
-    // --- CR-07: Queued supplements persist in SQLite across Runtime restart without auto-running ---
+    // --- CR-07: Queued supplements persist across restart, survive failed dispatch, and consume exactly once on success ---
     const qTask = (
       await runtime.createAndStartTask({
         projectId: project.id,
@@ -614,7 +638,18 @@ test("M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07", asyn
       pendingAfterRestart.map((x) => x.text),
       ["Step A", "Step B"]
     );
-    // Resuming consumes persisted supplements in order
+    // If dispatch fails (flaky-start throws), pending supplements MUST remain intact for retry!
+    shouldThrowStart = true;
+    await assert.rejects(
+      () => runtime2.handoffOrResumeTask(qTask.id, { executorId: "flaky-start" }),
+      /spawn failed/
+    );
+    assert.deepEqual(
+      runtime2.getQueuedSupplements(qTask.id).map((x) => x.text),
+      ["Step A", "Step B"],
+      "Failed dispatch MUST NOT lose queued supplements"
+    );
+    // Retrying with working executor consumes them in order exactly once
     await runtime2.handoffOrResumeTask(qTask.id, { executorId: "mock-exec" });
     await waitForStatus(store, qTask.id, ["ready_for_review"]);
     assert.equal(runtime2.getQueuedSupplements(qTask.id).length, 0);
@@ -720,9 +755,15 @@ test("CR-04 (Chinese Control Intent), CR-06 (Clear Assistant Cache) & Real Proce
   registry.register(procAdapter);
 
   const recordedBrainTurns: Array<Array<{ role: string; text: string }>> = [];
+  let holdBrainReply: (() => void) | null = null;
   const spyBrain: AssistantBrain = {
     async decide(ctx) {
       recordedBrainTurns.push([...ctx.recentTurns]);
+      if (ctx.userText === "INFLIGHT_BEFORE_CLEAR") {
+        await new Promise<void>((r) => {
+          holdBrainReply = r;
+        });
+      }
       return {
         intent: "direct_reply",
         reply: `echo:${ctx.userText}`,
@@ -775,6 +816,24 @@ test("CR-04 (Chinese Control Intent), CR-06 (Clear Assistant Cache) & Real Proce
     assert.ok(recordedBrainTurns[1].some((t) => t.text.includes("第一轮秘密上下文")));
 
     await callApi("DELETE", `/api/assistant/messages?projectId=${proj.id}`);
+    // Verify in-flight reply started BEFORE clear is NOT written back to SQLite or cache after clear!
+    const inFlightReq = callApi("POST", "/api/commands", {
+      idempotencyKey: "cr06-inflight",
+      projectId: proj.id,
+      source: "assistant",
+      scopeLabel: "proc-repo",
+      text: "INFLIGHT_BEFORE_CLEAR",
+    });
+    while (!holdBrainReply) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await callApi("DELETE", `/api/assistant/messages?projectId=${proj.id}`);
+    holdBrainReply();
+    await inFlightReq;
+
+    const dbAfterInflightClear = await callApi("GET", `/api/assistant/messages?projectId=${proj.id}`);
+    assert.equal(dbAfterInflightClear.json.messages.length, 0, "Pre-clear in-flight reply must NOT be written back to SQLite");
+
     await callApi("POST", "/api/commands", {
       idempotencyKey: "cr06-3",
       projectId: proj.id,
@@ -782,9 +841,9 @@ test("CR-04 (Chinese Control Intent), CR-06 (Clear Assistant Cache) & Real Proce
       scopeLabel: "proc-repo",
       text: "清空后的新对话",
     });
-    assert.equal(recordedBrainTurns[2].length, 0, "Cleared scope MUST NOT leak old turns into brain");
+    assert.equal(recordedBrainTurns[recordedBrainTurns.length - 1].length, 0, "Cleared scope MUST NOT leak old turns into brain");
 
-    // --- CR-04 + Real Process-Group T03: Pause/Cancel via pure Chinese "暂停"/"取消" with taskId NEVER spawns extra runs ---
+    // --- CR-04 + Real Process-Group T03: Chinese "暂停"/"继续"/"取消" + multi-candidate disambiguation ---
     const taskA = (
       await runtime.createAndStartTask({
         projectId: proj.id,
@@ -813,6 +872,37 @@ test("CR-04 (Chinese Control Intent), CR-06 (Clear Assistant Cache) & Real Proce
     const pidA = Number(readFileSync(join(taskA.worktreePath!, "ready.flag"), "utf8"));
     const pidB = Number(readFileSync(join(taskB.worktreePath!, "ready.flag"), "utf8"));
 
+    // Multi-candidate pure Chinese "暂停" MUST trigger disambiguation_required (never create a new task or run)
+    const ambigPause = await callApi("POST", "/api/commands", {
+      idempotencyKey: "cr04-ambig-pause",
+      projectId: proj.id,
+      text: "暂停",
+    });
+    assert.equal(ambigPause.json.action, "disambiguation_required");
+    assert.equal(ambigPause.json.candidates.length, 2);
+
+    // Pure Chinese "暂停" with taskId=taskA pauses A without creating a new Run, then "继续" resumes A!
+    const runsBeforePause = store.listRunsByTask(taskA.id).length;
+    const pauseA = await callApi("POST", "/api/commands", {
+      idempotencyKey: "cr04-pause-a",
+      projectId: proj.id,
+      taskId: taskA.id,
+      text: "暂停",
+    });
+    assert.equal(pauseA.json.action, "control_executed");
+    assert.equal(pauseA.json.control, "pause");
+    assert.equal(store.listRunsByTask(taskA.id).length, runsBeforePause, "Pause must NOT create a new Run");
+    assert.equal(isProcessGroupAlive(pidA), false, "Process group A MUST exit on pause");
+
+    const resumeA = await callApi("POST", "/api/commands", {
+      idempotencyKey: "cr04-resume-a",
+      projectId: proj.id,
+      text: "继续",
+    });
+    assert.equal(resumeA.json.action, "control_executed");
+    assert.equal(resumeA.json.control, "resume");
+    assert.equal(resumeA.json.taskId, taskA.id);
+
     // Send pure Chinese "取消" with explicit taskId=taskA -> must cancel A directly with NO new Run created!
     const runsBeforeCancel = store.listRunsByTask(taskA.id).length;
     const cancelRes = await callApi("POST", "/api/commands", {
@@ -824,7 +914,6 @@ test("CR-04 (Chinese Control Intent), CR-06 (Clear Assistant Cache) & Real Proce
     assert.equal(cancelRes.json.action, "control_executed");
     assert.equal(cancelRes.json.control, "cancel");
     assert.equal(store.listRunsByTask(taskA.id).length, runsBeforeCancel, "Cancel must NOT create a new Run");
-    assert.equal(isProcessGroupAlive(pidA), false, "Process group A MUST be exited");
 
     // Task B completes naturally and writes b_done.txt
     await waitForStatus(store, taskB.id, ["ready_for_review"], 5000);

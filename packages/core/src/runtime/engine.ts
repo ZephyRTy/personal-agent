@@ -479,18 +479,11 @@ export class TaskRuntimeEngine {
             }
           }
 
-          // CR-07: Drain persisted pending supplements automatically once current run finishes cleanly
-          const pending = this.store.consumePendingSupplements(taskId);
+          // CR-07: Auto-drain persisted pending supplements once current run finishes cleanly
+          // (handoffOrResumeTask peeks & only marks consumed AFTER dispatchRun succeeds)
+          const pending = this.store.listPendingSupplements(taskId);
           if (pending.length > 0) {
-            const combinedText = pending.map((p) => p.text).join("\n");
-            const last = pending[pending.length - 1];
-            const anyReadOnly = pending.some((p) => p.permLevelOverride === "read_only");
-            void this.handoffOrResumeTask(taskId, {
-              executorId: last.executorId,
-              modelId: last.modelId,
-              additionalInstruction: combinedText,
-              permLevelOverride: anyReadOnly ? "read_only" : last.permLevelOverride,
-            }).catch((err) => {
+            void this.handoffOrResumeTask(taskId, {}).catch((err) => {
               this.store.appendEvent({
                 taskId,
                 eventType: "upstream_diagnostic",
@@ -748,14 +741,17 @@ export class TaskRuntimeEngine {
       }
     }
 
-    // CR-07: When user explicitly resumes a paused task without new text, consume any persisted pending supplements in order
+    // CR-07: Peek pending supplements BEFORE dispatch; only mark consumed AFTER dispatchRun succeeds
+    // so a failed dispatch (e.g. concurrency limit or startup error) never loses queued items!
     let resolvedInstruction = opts.additionalInstruction;
     let resolvedPermOverride = opts.permLevelOverride;
     let resolvedExecutorOverride = opts.executorId;
     let resolvedModelOverride = opts.modelId;
+    let pendingIdsToConsume: string[] = [];
     if (!resolvedInstruction) {
-      const pending = this.store.consumePendingSupplements(taskId);
+      const pending = this.store.listPendingSupplements(taskId);
       if (pending.length > 0) {
+        pendingIdsToConsume = pending.map((p) => p.id);
         resolvedInstruction = pending.map((p) => p.text).join("\n");
         const last = pending[pending.length - 1];
         if (!resolvedExecutorOverride) resolvedExecutorOverride = last.executorId;
@@ -809,13 +805,17 @@ export class TaskRuntimeEngine {
       });
     }
 
-    return this.dispatchRun(taskId, {
+    const run = await this.dispatchRun(taskId, {
       executorId: targetExecutorId,
       modelId: resolvedModelOverride,
       prompt,
       resumeSessionId: canResumeNative ? prevRun!.externalSessionId : null,
       permLevelOverride: resolvedPermOverride,
     });
+    if (pendingIdsToConsume.length > 0) {
+      this.store.markSupplementsConsumed(pendingIdsToConsume);
+    }
+    return run;
   }
 
   // ---------- Preview Snapshot, T08 Verification, Apply & Merge (F03, M1-01~M1-04) ----------
