@@ -8,12 +8,11 @@ import {
   FolderGit2,
   FolderPlus,
   LayoutGrid,
-  Plus,
   Settings,
   Sparkles,
 } from "lucide-react";
 
-export type AppView = "new_task" | "task" | "assistant" | "board" | "settings";
+export type AppView = "assistant" | "task" | "board" | "settings";
 
 interface SidebarProps {
   online: boolean;
@@ -85,7 +84,7 @@ export function Sidebar({
     ).length;
 
   return (
-    <aside className="sidebar" aria-label="项目与任务导航">
+    <aside className="sidebar" aria-label="项目与子代理导航">
       <div className="sidebar-drag-top">
         {!online && (
           <span className="conn-indicator" title="本地服务重连中">
@@ -158,20 +157,11 @@ export function Sidebar({
         )}
       </div>
 
-      {/* Project-Scoped Primary Actions */}
-      <nav className="sidebar-primary-actions" aria-label="项目内导航">
+      {/* Super Assistant (Single Dispatch Entry) + Project Board */}
+      <nav className="sidebar-primary-actions" aria-label="项目主入口">
         <button
           type="button"
-          className={`sidebar-action-btn new-task ${activeView === "new_task" ? "active" : ""}`}
-          disabled={!activeProject}
-          onClick={() => onSelectView("new_task")}
-        >
-          <Plus size={16} aria-hidden="true" />
-          <span>新任务</span>
-        </button>
-        <button
-          type="button"
-          className={`sidebar-action-btn ${activeView === "assistant" ? "active" : ""}`}
+          className={`sidebar-action-btn new-task ${activeView === "assistant" ? "active" : ""}`}
           onClick={() => onSelectView("assistant")}
         >
           <Sparkles size={15} aria-hidden="true" />
@@ -188,7 +178,7 @@ export function Sidebar({
         </button>
       </nav>
 
-      {/* Current Project's Tasks Only */}
+      {/* Current Project's Dispatched Subagent Tasks */}
       <div className="sidebar-tasks-scroll">
         {!activeProject ? (
           <div style={{ padding: "16px 10px", fontSize: "12.5px", color: "var(--ink-muted)" }}>
@@ -226,8 +216,8 @@ export function Sidebar({
             })}
 
             {projectTasks.length === 0 && (
-              <div style={{ padding: "16px 10px", fontSize: "12.5px", color: "var(--ink-muted)" }}>
-                {activeProject.name} 暂无任务，点击上方「新任务」即可开始。
+              <div style={{ padding: "16px 10px", fontSize: "12.5px", color: "var(--ink-muted)", lineHeight: 1.55 }}>
+                {activeProject.name} 暂无子代理任务，在「超级助理」中对话即可派发。
               </div>
             )}
 

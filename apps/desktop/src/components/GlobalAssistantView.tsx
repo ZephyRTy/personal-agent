@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import type { CommandRouteResult, ExecutorConfig, Project } from "@personal-agent/shared";
-import { ArrowUp, ArrowUpRight } from "lucide-react";
+import { ArrowUp, ArrowUpRight, CornerDownRight, FolderGit2, FolderPlus, ShieldCheck, X } from "lucide-react";
 import { friendlyExecutorName, friendlyStatusLabel } from "../lib/labels.ts";
+import { MarkdownContent } from "./MarkdownContent.tsx";
 
 export interface GlobalFeedEntry {
   id: string;
@@ -15,11 +16,16 @@ interface GlobalAssistantViewProps {
   projects: Project[];
   executors: ExecutorConfig[];
   feed: GlobalFeedEntry[];
+  attachedTask: { id: string; title: string } | null;
+  onDetachTask: () => void;
+  onAddProjectFolder: () => Promise<void>;
   onSubmitAssistant: (payload: {
     text: string;
     projectId?: string;
     executorId?: string;
     taskId?: string;
+    permLevel?: "read_only" | "worktree_write";
+    forceNewTask?: boolean;
     scopeLabel: string;
   }) => Promise<void>;
   onOpenTask: (taskId: string) => void;
@@ -30,20 +36,26 @@ export function GlobalAssistantView({
   projects,
   executors,
   feed,
+  attachedTask,
+  onDetachTask,
+  onAddProjectFolder,
   onSubmitAssistant,
   onOpenTask,
 }: GlobalAssistantViewProps) {
   const [scope, setScope] = useState<"project" | "all">(activeProject ? "project" : "all");
   const [text, setText] = useState("");
   const [executorId, setExecutorId] = useState("");
+  const [readOnlyMode, setReadOnlyMode] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!activeProject) {
       setScope("all");
+    } else {
+      setScope("project");
     }
-  }, [activeProject]);
+  }, [activeProject?.id]);
 
   const effectiveScope = activeProject && scope === "project" ? "project" : "all";
   const scopeLabel = effectiveScope === "project" && activeProject ? activeProject.name : "全部项目";
@@ -57,7 +69,9 @@ export function GlobalAssistantView({
       await onSubmitAssistant({
         text: trimmed,
         projectId: effectiveScope === "project" && activeProject ? activeProject.id : undefined,
+        taskId: attachedTask?.id,
         executorId: executorId || undefined,
+        permLevel: readOnlyMode ? "read_only" : undefined,
         scopeLabel,
       });
       setText("");
@@ -71,8 +85,8 @@ export function GlobalAssistantView({
   const suggestionHints =
     effectiveScope === "project" && activeProject
       ? [
-          "先暂停当前进行中的任务",
           `梳理 ${activeProject.name} 的目录结构并列出风险点`,
+          "先暂停当前进行中的子代理",
           "@deepseek 帮我对比两个实现方案的取舍",
         ]
       : [
@@ -80,6 +94,37 @@ export function GlobalAssistantView({
           "@deepseek 帮我对比两个架构方案的取舍",
           projects[0] ? `@${projects[0].name} 梳理项目结构并列出风险点` : "帮我起草一份接口设计方案",
         ];
+
+  if (!activeProject && projects.length === 0) {
+    return (
+      <>
+        <div className="canvas-top-strip" />
+        <div className="canvas-scroll" style={{ display: "flex", alignItems: "center" }}>
+          <div className="reading-column" style={{ inlineSize: "100%", paddingBlockEnd: 64 }}>
+            <div className="onboarding-box">
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8, color: "var(--ink-secondary)", fontSize: "13px" }}>
+                <FolderGit2 size={16} aria-hidden="true" />
+                <span>开始你的第一个项目工作空间</span>
+              </div>
+              <h1 className="doc-title">选择一个本地项目目录</h1>
+              <p style={{ margin: 0, color: "var(--ink-secondary)", fontSize: "14px", lineHeight: 1.65 }}>
+                添加项目后，你可以直接在超级助理中对话与派发子代理；所有代码改动都会在独立工作区中推进，完成后由你审阅再合并。
+              </p>
+              <button
+                type="button"
+                className="btn btn-primary"
+                style={{ marginBlockStart: 4 }}
+                onClick={() => void onAddProjectFolder()}
+              >
+                <FolderPlus size={15} aria-hidden="true" />
+                <span>选择本地目录…</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
 
   return (
     <>
@@ -91,8 +136,8 @@ export function GlobalAssistantView({
             <div className="doc-meta-line">
               <span>
                 {effectiveScope === "project" && activeProject
-                  ? `默认作用于当前项目「${activeProject.name}」，可随时切换到全部项目做跨项目调度或问答`
-                  : "跨项目统一指挥、插话控制进行中的任务，或直接发起综合问答"}
+                  ? `在「${activeProject.name}」内直接对话与派发子代理；派发后紧接着说话会自动补充给该子代理`
+                  : "跨项目统一指挥、派发或控制子代理，或直接发起综合问答"}
               </span>
             </div>
             {activeProject && (
@@ -152,11 +197,12 @@ export function GlobalAssistantView({
                   <div className="msg-assistant-block">
                     {r.action === "task_created" && (
                       <div className="delivery-bar neutral">
-                        <div className="delivery-bar-text">
-                          <span>已为你建好任务「{r.task.title}」并开始在后台推进</span>
+                        <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
+                          <span>已派发子代理「{r.task.title}」并开始推进</span>
+                          {r.task.permLevel === "read_only" && <span className="pill amber">只读分析</span>}
                         </div>
                         <button type="button" className="btn" onClick={() => onOpenTask(r.task.id)}>
-                          <span>进入任务空间</span>
+                          <span>进入子代理空间</span>
                           <ArrowUpRight size={14} aria-hidden="true" />
                         </button>
                       </div>
@@ -164,9 +210,12 @@ export function GlobalAssistantView({
 
                     {r.action === "task_appended" && (
                       <div className="delivery-bar neutral">
-                        <span>{r.message}</span>
+                        <div className="delivery-bar-text">
+                          <span>{r.message}</span>
+                          {r.queued && <span className="pill">已排队</span>}
+                        </div>
                         <button type="button" className="btn" onClick={() => onOpenTask(r.taskId)}>
-                          <span>查看任务</span>
+                          <span>查看子代理</span>
                           <ArrowUpRight size={14} aria-hidden="true" />
                         </button>
                       </div>
@@ -175,10 +224,10 @@ export function GlobalAssistantView({
                     {r.action === "control_executed" && (
                       <div className="delivery-bar neutral">
                         <span>
-                          已处理：任务现在处于「{friendlyStatusLabel(r.status as any)}」
+                          已处理：子代理现在处于「{friendlyStatusLabel(r.status as any)}」
                         </span>
                         <button type="button" className="btn" onClick={() => onOpenTask(r.taskId)}>
-                          <span>查看任务</span>
+                          <span>查看子代理</span>
                         </button>
                       </div>
                     )}
@@ -203,13 +252,25 @@ export function GlobalAssistantView({
                               {c.title}
                             </button>
                           ))}
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            onClick={() =>
+                              void onSubmitAssistant({
+                                text: entry.inputText,
+                                projectId: effectiveScope === "project" && activeProject ? activeProject.id : undefined,
+                                forceNewTask: true,
+                                scopeLabel: entry.scopeLabel,
+                              })
+                            }
+                          >
+                            作为新子代理派发
+                          </button>
                         </div>
                       </div>
                     )}
 
-                    {r.action === "direct_reply" && (
-                      <div className="msg-assistant-prose">{r.reply}</div>
-                    )}
+                    {r.action === "direct_reply" && <MarkdownContent content={r.reply} />}
                   </div>
                 </div>
               );
@@ -220,9 +281,30 @@ export function GlobalAssistantView({
 
       <footer className="composer-dock">
         <div className="composer-box">
+          {attachedTask && (
+            <div className="composer-context-bar">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minInlineSize: 0 }}>
+                <CornerDownRight size={13} style={{ flexShrink: 0 }} aria-hidden="true" />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  继续补充至子代理「{attachedTask.title}」
+                </span>
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ minBlockSize: 24, padding: "2px 7px", fontSize: "12px" }}
+                onClick={onDetachTask}
+              >
+                <X size={12} aria-hidden="true" />
+                <span>切回新对话</span>
+              </button>
+            </div>
+          )}
+
           {error && (
             <div style={{ fontSize: "12.5px", color: "var(--rose)", paddingBlockEnd: 4 }}>{error}</div>
           )}
+
           <div className="composer-row">
             <label htmlFor="global-composer-input" className="visually-hidden">
               向超级助理发消息
@@ -230,11 +312,13 @@ export function GlobalAssistantView({
             <textarea
               id="global-composer-input"
               className="composer-input"
-              rows={1}
+              rows={2}
               placeholder={
-                effectiveScope === "project" && activeProject
-                  ? `在「${activeProject.name}」内安排新工作、插话控制进度或直接提问…`
-                  : "跨项目安排工作、插话控制任务或直接提问…"
+                attachedTask
+                  ? `补充要求或约束给「${attachedTask.title}」（点上方「切回新对话」可派发新子代理）…`
+                  : effectiveScope === "project" && activeProject
+                    ? `在「${activeProject.name}」内安排工作、分析需求或控制子代理…`
+                    : "跨项目安排工作、控制子代理或直接提问…"
               }
               value={text}
               onChange={(e) => setText(e.target.value)}
@@ -245,6 +329,19 @@ export function GlobalAssistantView({
                 }
               }}
             />
+          </div>
+
+          <div className="composer-subbar">
+            <button
+              type="button"
+              className={`chip-toggle ${readOnlyMode ? "active" : ""}`}
+              aria-pressed={readOnlyMode}
+              onClick={() => setReadOnlyMode((v) => !v)}
+            >
+              <ShieldCheck size={13} aria-hidden="true" />
+              <span>仅分析不改代码</span>
+            </button>
+
             <div className="composer-tools">
               <select
                 aria-label="指定助理"

@@ -58,7 +58,9 @@ export function friendlyMergeAdvice(reason?: string, detail?: string): string {
 export function friendlyEventSummary(eventType: string, payload: Record<string, unknown>): string | null {
   switch (eventType) {
     case "task_created":
-      return "创建了任务";
+      return "派发了子代理任务";
+    case "task_supplemented":
+      return payload.queued ? "已排队追加一条补充说明" : "已立即补充新要求";
     case "run_started":
       return `${friendlyExecutorName(String(payload.executorId ?? ""))} 开始处理`;
     case "approval_requested":

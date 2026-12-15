@@ -134,6 +134,7 @@ export const EventTypeSchema = z.enum([
   "user_input",
   "route_decision",
   "task_created",
+  "task_supplemented",
   "task_state_changed",
   "run_started",
   "run_finished",

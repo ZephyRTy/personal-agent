@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   narrowPermissionLevel,
+  type AppendTaskInput,
   type Approval,
   type CreateProjectInput,
   type PermissionDecision,
@@ -46,6 +47,22 @@ export interface TaskRuntimeOptions {
   worktreesRoot?: string;
 }
 
+export interface QueuedSupplement {
+  id: string;
+  text: string;
+  executorId?: string;
+  modelId?: string;
+  permLevelOverride?: PermissionLevel;
+  createdAt: string;
+}
+
+export function detectReadOnlyConstraint(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  return /(不要改代码|先别改代码|别改代码|不改代码|不要修改|别修改|不修改文件|先出方案|先给方案|只分析|只看代码|只做分析|只读|don't modify|do not modify|no code changes|read[\s-]?only)/.test(
+    t
+  );
+}
+
 export class TaskRuntimeEngine {
   public readonly store: HarnessStore;
   public readonly registry: ExecutorRegistry;
@@ -54,6 +71,7 @@ export class TaskRuntimeEngine {
   public readonly logsDir: string;
 
   private activeRuns = new Map<string, ActiveRunContext>(); // keyed by taskId
+  private queuedSupplements = new Map<string, QueuedSupplement[]>(); // keyed by taskId
   private streamListeners = new Set<StreamDeltaListener>();
 
   constructor(opts: TaskRuntimeOptions) {
@@ -331,6 +349,27 @@ export class TaskRuntimeEngine {
               // snapshot capture can be retried explicitly via API
             }
           }
+
+          // Drain queued user supplements automatically once current run finishes cleanly
+          const pending = this.queuedSupplements.get(taskId);
+          if (pending && pending.length > 0) {
+            this.queuedSupplements.delete(taskId);
+            const combinedText = pending.map((p) => p.text).join("\n");
+            const last = pending[pending.length - 1];
+            const anyReadOnly = pending.some((p) => p.permLevelOverride === "read_only");
+            void this.handoffOrResumeTask(taskId, {
+              executorId: last.executorId,
+              modelId: last.modelId,
+              additionalInstruction: combinedText,
+              permLevelOverride: anyReadOnly ? "read_only" : last.permLevelOverride,
+            }).catch((err) => {
+              this.store.appendEvent({
+                taskId,
+                eventType: "upstream_diagnostic",
+                payload: { kind: "queued_supplement_failed", message: err?.message ?? String(err) },
+              });
+            });
+          }
         }
       })
       .catch(async (err) => {
@@ -404,7 +443,80 @@ export class TaskRuntimeEngine {
   }
 
   async cancelTask(taskId: string, reason = "user_cancelled"): Promise<StopEvidence | null> {
+    this.queuedSupplements.delete(taskId);
     return this.stopActiveRun(taskId, "cancelled", reason);
+  }
+
+  getQueuedSupplements(taskId: string): QueuedSupplement[] {
+    return [...(this.queuedSupplements.get(taskId) ?? [])];
+  }
+
+  /**
+   * Subagent-level Append / Supplement:
+   * - Persists constraints (including auto-detected read-only / no-code-edit constraints) into Task Brief.
+   * - Supports `mode="interrupt"` (stop current run cleanly and apply immediately) and `mode="queue"`
+   *   (queue while running and auto-dispatch right after the current run finishes).
+   */
+  async appendInstruction(
+    taskId: string,
+    opts: AppendTaskInput
+  ): Promise<{ task: Task; run: Run | null; queued: boolean; queuedSupplements: QueuedSupplement[] }> {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+
+    const inferredReadOnly = detectReadOnlyConstraint(opts.text);
+    const effectivePermOverride = opts.permLevelOverride ?? (inferredReadOnly ? "read_only" : undefined);
+    // Validate permission ceiling before mutating state (B03)
+    narrowPermissionLevel(task.permLevel, effectivePermOverride);
+
+    const isRunning = this.activeRuns.has(taskId);
+    const shouldQueue = isRunning && opts.mode === "queue";
+    const addAsConstraint = Boolean(opts.addAsConstraint || inferredReadOnly);
+
+    this.store.recordTaskSupplement(taskId, {
+      text: opts.text,
+      mode: opts.mode,
+      queued: shouldQueue,
+      addAsConstraint,
+      permLevelOverride: effectivePermOverride ?? null,
+      executorId: opts.executorId ?? null,
+    });
+
+    if (shouldQueue) {
+      const list = this.queuedSupplements.get(taskId) ?? [];
+      list.push({
+        id: `q_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+        text: opts.text,
+        executorId: opts.executorId,
+        modelId: opts.modelId,
+        permLevelOverride: effectivePermOverride,
+        createdAt: new Date().toISOString(),
+      });
+      this.queuedSupplements.set(taskId, list);
+      const refreshed = this.store.getTask(taskId)!;
+      const activeRun = refreshed.activeRunId ? this.store.getRun(refreshed.activeRunId) : null;
+      return {
+        task: refreshed,
+        run: activeRun,
+        queued: true,
+        queuedSupplements: this.getQueuedSupplements(taskId),
+      };
+    }
+
+    // Interrupting supersedes any previously queued follow-ups so execution order stays clear
+    this.queuedSupplements.delete(taskId);
+    const run = await this.handoffOrResumeTask(taskId, {
+      executorId: opts.executorId,
+      modelId: opts.modelId,
+      additionalInstruction: opts.text,
+      permLevelOverride: effectivePermOverride,
+    });
+    return {
+      task: this.store.getTask(taskId)!,
+      run,
+      queued: false,
+      queuedSupplements: this.getQueuedSupplements(taskId),
+    };
   }
 
   /**
@@ -583,6 +695,7 @@ export class TaskRuntimeEngine {
   }
 
   discardTaskChanges(taskId: string): void {
+    this.queuedSupplements.delete(taskId);
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     if (this.activeRuns.has(taskId)) {

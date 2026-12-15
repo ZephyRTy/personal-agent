@@ -1,4 +1,5 @@
 import type {
+  AppendTaskInput,
   Approval,
   Artifact,
   CommandRouteResult,
@@ -14,6 +15,15 @@ import type {
   WsServerMessage,
 } from "@personal-agent/shared";
 
+export interface QueuedSupplementItem {
+  id: string;
+  text: string;
+  executorId?: string;
+  modelId?: string;
+  permLevelOverride?: "read_only" | "worktree_write";
+  createdAt: string;
+}
+
 export interface DaemonConnection {
   baseUrl: string;
   wsUrl: string;
@@ -28,6 +38,7 @@ export interface TaskDetailPayload {
   snapshots: ReviewSnapshot[];
   artifacts: Artifact[];
   events: HarnessEvent[];
+  queuedSupplements?: QueuedSupplementItem[];
 }
 
 export class HarnessApiClient {
@@ -159,6 +170,14 @@ export class HarnessApiClient {
     }
   ) {
     return this.request<{ task: Task; run: Run }>("POST", `/api/tasks/${id}/handoff`, body);
+  }
+  appendTask(id: string, body: AppendTaskInput) {
+    return this.request<{
+      task: Task;
+      run: Run | null;
+      queued: boolean;
+      queuedSupplements: QueuedSupplementItem[];
+    }>("POST", `/api/tasks/${id}/append`, body);
   }
   captureSnapshot(id: string) {
     return this.request<{ snapshot: ReviewSnapshot; fullDiff: string }>("POST", `/api/tasks/${id}/snapshot`);

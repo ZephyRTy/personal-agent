@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
 import {
+  AppendTaskInputSchema,
   CreateProjectInputSchema,
   HandoffTaskInputSchema,
   MergeTaskInputSchema,
@@ -321,12 +322,13 @@ export class CoreDaemonServer {
           snapshots: this.runtime.store.listReviewSnapshots(task.id),
           artifacts: this.runtime.store.listArtifacts(task.id),
           events: this.runtime.store.listEventsByTask(task.id),
+          queuedSupplements: this.runtime.getQueuedSupplements(task.id),
         });
         return;
       }
 
       const taskAction = path.match(
-        /^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|snapshot|merge|discard|open-ide|terminal-exec)$/
+        /^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|append|snapshot|merge|discard|open-ide|terminal-exec)$/
       );
       if (method === "POST" && taskAction) {
         const [, taskId, action] = taskAction;
@@ -389,6 +391,12 @@ export class CoreDaemonServer {
           const body = HandoffTaskInputSchema.parse(await readJsonBody(req));
           const run = await this.runtime.handoffOrResumeTask(taskId, body);
           sendJson(res, 200, { task: this.runtime.store.getTask(taskId), run });
+          return;
+        }
+        if (action === "append") {
+          const body = AppendTaskInputSchema.parse(await readJsonBody(req));
+          const out = await this.runtime.appendInstruction(taskId, body);
+          sendJson(res, 200, out);
           return;
         }
         if (action === "snapshot") {

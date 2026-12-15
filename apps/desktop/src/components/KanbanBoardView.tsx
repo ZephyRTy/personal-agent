@@ -1,12 +1,12 @@
 import type { Project, Task } from "@personal-agent/shared";
-import { Plus } from "lucide-react";
+import { Sparkles } from "lucide-react";
 import { friendlyStatusLabel } from "../lib/labels.ts";
 
 interface KanbanBoardViewProps {
   activeProject: Project | null;
   tasks: Task[];
   onOpenTask: (taskId: string) => void;
-  onNewTask: () => void;
+  onOpenAssistant: () => void;
 }
 
 const COLUMNS: Array<{
@@ -21,7 +21,7 @@ const COLUMNS: Array<{
   { key: "done", label: "已完成", dot: "neutral", statuses: ["archived", "cancelled", "failed"] },
 ];
 
-export function KanbanBoardView({ activeProject, tasks, onOpenTask, onNewTask }: KanbanBoardViewProps) {
+export function KanbanBoardView({ activeProject, tasks, onOpenTask, onOpenAssistant }: KanbanBoardViewProps) {
   return (
     <>
       <div className="canvas-top-strip" />
@@ -32,15 +32,15 @@ export function KanbanBoardView({ activeProject, tasks, onOpenTask, onNewTask }:
               <h1 className="doc-title">
                 {activeProject ? `${activeProject.name} · 任务看板` : "任务看板"}
               </h1>
-              <button type="button" className="btn btn-primary" disabled={!activeProject} onClick={onNewTask}>
-                <Plus size={14} aria-hidden="true" />
-                <span>新任务</span>
+              <button type="button" className="btn btn-primary" disabled={!activeProject} onClick={onOpenAssistant}>
+                <Sparkles size={14} aria-hidden="true" />
+                <span>去超级助理派发</span>
               </button>
             </div>
             <div className="doc-meta-line">
               <span>
                 {activeProject
-                  ? `当前项目「${activeProject.name}」的并行任务进度一览，点击任意卡片回到对应对话空间`
+                  ? `当前项目「${activeProject.name}」的并行子代理进度一览，点击任意卡片进入对应空间追加或审阅`
                   : "请先选择一个本地项目"}
               </span>
             </div>
@@ -72,6 +72,7 @@ export function KanbanBoardView({ activeProject, tasks, onOpenTask, onNewTask }:
                         <div style={{ fontSize: "13.5px", fontWeight: 500, lineHeight: 1.45 }}>{t.title}</div>
                         <div style={{ fontSize: "12px", color: "var(--ink-muted)", display: "flex", gap: 8 }}>
                           <span>{friendlyStatusLabel(t.status)}</span>
+                          {t.permLevel === "read_only" && <span>· 只读分析</span>}
                           {t.targetBranch && <span>· {t.targetBranch}</span>}
                         </div>
                       </button>

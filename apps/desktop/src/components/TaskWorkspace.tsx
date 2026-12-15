@@ -5,13 +5,16 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   ExternalLink,
   FileDiff,
   MoreHorizontal,
   Pause,
   Play,
+  ShieldCheck,
   Terminal,
   Trash2,
+  Zap,
 } from "lucide-react";
 import type { HarnessApiClient, TaskDetailPayload } from "../lib/client.ts";
 import {
@@ -22,6 +25,7 @@ import {
   friendlyVerificationLabel,
   statusTone,
 } from "../lib/labels.ts";
+import { MarkdownContent } from "./MarkdownContent.tsx";
 
 interface TaskWorkspaceProps {
   client: HarnessApiClient;
@@ -29,6 +33,7 @@ interface TaskWorkspaceProps {
   project: Project | null;
   executors: ExecutorConfig[];
   liveStreamLines: string[];
+  liveAssistantText: string;
   rightPanelOpen: boolean;
   defaultIde: "cursor" | "vscode" | "antigravity" | "zed" | "finder";
   onToggleRightPanel: (open?: boolean) => void;
@@ -41,6 +46,7 @@ interface ThreadItem {
   role: "user" | "assistant";
   actor?: string;
   text: string;
+  badge?: string;
   error?: string | null;
   createdAt: string;
 }
@@ -51,16 +57,19 @@ export function TaskWorkspace({
   project,
   executors,
   liveStreamLines,
+  liveAssistantText,
   rightPanelOpen,
   defaultIde,
   onToggleRightPanel,
   onRefresh,
   onResolveApproval,
 }: TaskWorkspaceProps) {
-  const { task, runs, approvals, snapshots, events } = detail;
+  const { task, runs, approvals, snapshots, events, queuedSupplements = [] } = detail;
 
   const [inputText, setInputText] = useState("");
   const [selectedExecutor, setSelectedExecutor] = useState<string>("");
+  const [appendMode, setAppendMode] = useState<"interrupt" | "queue">("interrupt");
+  const [readOnlyFollowUp, setReadOnlyFollowUp] = useState(false);
   const [sending, setSending] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [showProcess, setShowProcess] = useState(false);
@@ -81,7 +90,7 @@ export function TaskWorkspace({
 
   const activeExecutorId = selectedExecutor || runs[0]?.executorId || project?.defaultExecutorId || "agy-acp";
 
-  // Build natural chronological dialogue turns from task goal + follow-up events + runs
+  // Build natural chronological dialogue turns from task goal + supplemented instructions + runs
   const threadItems = useMemo<ThreadItem[]>(() => {
     const items: ThreadItem[] = [
       {
@@ -92,14 +101,30 @@ export function TaskWorkspace({
       },
     ];
 
+    const seenSupplementTexts = new Set<string>();
     for (const ev of events) {
-      if (ev.eventType === "route_decision" && ev.payload?.action === "task_appended") {
+      if (ev.eventType === "task_supplemented") {
         const msg = String(ev.payload.text ?? "");
         if (msg) {
+          seenSupplementTexts.add(`${ev.createdAt.slice(0, 18)}_${msg}`);
           items.push({
             id: `ev_${ev.seq}`,
             role: "user",
             text: msg,
+            badge: ev.payload.queued ? "排队补充" : "追加补充",
+            createdAt: ev.createdAt,
+          });
+        }
+      } else if (ev.eventType === "route_decision" && ev.payload?.action === "task_appended") {
+        // Legacy fallback: skip if already recorded by task_supplemented in the same second
+        const msg = String(ev.payload.text ?? "");
+        const dedupeKey = `${ev.createdAt.slice(0, 18)}_${msg}`;
+        if (msg && !seenSupplementTexts.has(dedupeKey)) {
+          items.push({
+            id: `ev_${ev.seq}`,
+            role: "user",
+            text: msg,
+            badge: "追加补充",
             createdAt: ev.createdAt,
           });
         }
@@ -107,7 +132,8 @@ export function TaskWorkspace({
     }
 
     for (const r of runs.slice().reverse()) {
-      const text = r.resultSummary || (r.endedAt ? "" : "正在处理你的请求…");
+      const isActiveRun = !r.endedAt && r.id === task.activeRunId;
+      const text = r.resultSummary || (isActiveRun ? liveAssistantText || "正在处理你的请求…" : "");
       if (text || r.errorMessage) {
         items.push({
           id: r.id,
@@ -122,7 +148,7 @@ export function TaskWorkspace({
 
     items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     return items;
-  }, [task, events, runs]);
+  }, [task, events, runs, liveAssistantText]);
 
   const processSummaries = useMemo(() => {
     return events
@@ -134,20 +160,24 @@ export function TaskWorkspace({
       .filter((x): x is { seq: number; time: string; label: string } => Boolean(x.label));
   }, [events]);
 
-  const handleSendFollowUp = async () => {
+  const handleSendSupplement = async () => {
     const trimmed = inputText.trim();
     if (!trimmed || sending) return;
     setSending(true);
     setNotice(null);
     try {
-      const idempotencyKey = `ui_msg_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
-      await client.submitCommand({
-        idempotencyKey,
-        taskId: task.id,
+      const effectiveMode = isRunning ? appendMode : "interrupt";
+      const out = await client.appendTask(task.id, {
         text: trimmed,
+        mode: effectiveMode,
         executorId: activeExecutorId,
+        permLevelOverride: readOnlyFollowUp ? "read_only" : undefined,
+        addAsConstraint: readOnlyFollowUp,
       });
       setInputText("");
+      if (out.queued) {
+        setNotice({ tone: "sage", text: "已排入下一轮，当前步骤完成后会自动按你的补充继续推进。" });
+      }
       await onRefresh();
     } catch (err: any) {
       setNotice({ tone: "rose", text: err?.message ?? String(err) });
@@ -248,7 +278,7 @@ export function TaskWorkspace({
                     }}
                   >
                     <Pause size={14} aria-hidden="true" />
-                    <span>暂停任务</span>
+                    <span>暂停子代理</span>
                   </button>
                 ) : (
                   task.status !== "archived" && (
@@ -263,7 +293,7 @@ export function TaskWorkspace({
                       }}
                     >
                       <Play size={14} aria-hidden="true" />
-                      <span>继续任务</span>
+                      <span>继续执行</span>
                     </button>
                   )
                 )}
@@ -338,7 +368,18 @@ export function TaskWorkspace({
               <span>协作助理 {collaborators}</span>
               <span className="meta-sep">·</span>
               <span className={`pill ${statusTone(task.status)}`}>{friendlyStatusLabel(task.status)}</span>
+              {task.permLevel === "read_only" && <span className="pill amber">只读分析</span>}
             </div>
+
+            {task.constraints.length > 0 && (
+              <div className="constraints-strip" style={{ marginBlockStart: 4 }}>
+                {task.constraints.map((c, idx) => (
+                  <span key={`${idx}_${c}`} className="pill amber">
+                    约束：{c}
+                  </span>
+                ))}
+              </div>
+            )}
           </header>
 
           {/* Calm Delivery Summary Bar when ready to review */}
@@ -384,12 +425,19 @@ export function TaskWorkspace({
             </div>
           )}
 
-          {/* Natural Conversational Thread */}
-          <section className="dialogue-stream" aria-label="任务对话流">
+          {/* Natural Conversational Thread with Markdown Rendering */}
+          <section className="dialogue-stream" aria-label="子代理对话流">
             {threadItems.map((item) =>
               item.role === "user" ? (
                 <div key={item.id} className="msg-user-wrap">
-                  <div className="msg-user-bubble">{item.text}</div>
+                  <div className="msg-user-bubble">
+                    {item.badge && (
+                      <div style={{ fontSize: "11px", color: "var(--ink-muted)", marginBlockEnd: 3 }}>
+                        {item.badge}
+                      </div>
+                    )}
+                    {item.text}
+                  </div>
                 </div>
               ) : (
                 <div key={item.id} className="msg-assistant-block">
@@ -398,7 +446,7 @@ export function TaskWorkspace({
                       <span className="pill">{item.actor}</span>
                     </div>
                   )}
-                  <div className="msg-assistant-prose">{item.text}</div>
+                  <MarkdownContent content={item.text} />
                   {item.error && (
                     <div className="delivery-bar rose" style={{ padding: "10px 14px", fontSize: "13px" }}>
                       {item.error}
@@ -406,6 +454,21 @@ export function TaskWorkspace({
                   )}
                 </div>
               )
+            )}
+
+            {/* Queued Supplements waiting for current run to finish */}
+            {queuedSupplements.length > 0 && (
+              <div className="delivery-bar neutral" style={{ flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "12.5px", color: "var(--ink-secondary)" }}>
+                  <Clock size={13} aria-hidden="true" />
+                  <span>待执行补充（本轮完成后将自动继续）</span>
+                </div>
+                {queuedSupplements.map((q) => (
+                  <div key={q.id} style={{ fontSize: "13.5px", color: "var(--ink-primary)" }}>
+                    · {q.text}
+                  </div>
+                ))}
+              </div>
             )}
 
             {/* Inline Calm Approval Card when assistant needs user confirmation */}
@@ -532,27 +595,75 @@ export function TaskWorkspace({
         </div>
       </div>
 
-      {/* Direction B Floating Rounded Composer */}
+      {/* Subagent-Level Append / Supplement Composer */}
       <footer className="composer-dock">
         <div className="composer-box">
           <div className="composer-row">
             <label htmlFor="task-composer-input" className="visually-hidden">
-              继续对这个任务提要求
+              向当前子代理追加或补充说明
             </label>
             <textarea
               id="task-composer-input"
               className="composer-input"
               rows={1}
-              placeholder="继续对这个任务提要求…"
+              placeholder={
+                isRunning
+                  ? appendMode === "queue"
+                    ? "排队补充说明（本轮完成后自动执行，不打断当前进度）…"
+                    : "立即插话补充约束或纠偏（会暂停当前步并按新要求继续）…"
+                  : "向当前子代理追加新要求、补充约束或切换助理继续…"
+              }
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
-                  void handleSendFollowUp();
+                  void handleSendSupplement();
                 }
               }}
             />
+          </div>
+
+          <div className="composer-subbar">
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              {isRunning && (
+                <div className="scope-segment" role="tablist" aria-label="补充生效方式">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={appendMode === "interrupt"}
+                    className={`scope-segment-btn ${appendMode === "interrupt" ? "active" : ""}`}
+                    style={{ padding: "2px 9px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: 4 }}
+                    onClick={() => setAppendMode("interrupt")}
+                  >
+                    <Zap size={11} aria-hidden="true" />
+                    <span>立即插话</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={appendMode === "queue"}
+                    className={`scope-segment-btn ${appendMode === "queue" ? "active" : ""}`}
+                    style={{ padding: "2px 9px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: 4 }}
+                    onClick={() => setAppendMode("queue")}
+                  >
+                    <Clock size={11} aria-hidden="true" />
+                    <span>排入下一轮</span>
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                className={`chip-toggle ${readOnlyFollowUp ? "active" : ""}`}
+                aria-pressed={readOnlyFollowUp}
+                onClick={() => setReadOnlyFollowUp((v) => !v)}
+              >
+                <ShieldCheck size={12} aria-hidden="true" />
+                <span>仅分析不改代码</span>
+              </button>
+            </div>
+
             <div className="composer-tools">
               <select
                 aria-label="选择本次响应的助理"
@@ -571,9 +682,9 @@ export function TaskWorkspace({
               <button
                 type="button"
                 className="send-circle-btn"
-                aria-label="发送"
+                aria-label="发送补充"
                 disabled={sending || !inputText.trim()}
-                onClick={() => void handleSendFollowUp()}
+                onClick={() => void handleSendSupplement()}
               >
                 <ArrowUp size={16} aria-hidden="true" />
               </button>

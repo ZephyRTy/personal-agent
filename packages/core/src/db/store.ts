@@ -441,6 +441,47 @@ export class HarnessStore {
     return this.getTask(taskId)!;
   }
 
+  recordTaskSupplement(
+    taskId: string,
+    input: {
+      text: string;
+      mode: "interrupt" | "queue";
+      queued: boolean;
+      addAsConstraint: boolean;
+      permLevelOverride?: PermissionLevel | null;
+      executorId?: string | null;
+    }
+  ): { task: Task; event: HarnessEvent } {
+    const res = this.database.transaction(() => {
+      const current = this.getTask(taskId);
+      if (!current) throw new Error(`Task not found: ${taskId}`);
+      const ts = nowIso();
+      const nextConstraints =
+        input.addAsConstraint && !current.constraints.includes(input.text)
+          ? [...current.constraints, input.text]
+          : current.constraints;
+      this.db
+        .prepare(`UPDATE tasks SET constraints_json = ?, next_step = ?, updated_at = ? WHERE id = ?`)
+        .run(JSON.stringify(nextConstraints), input.text, ts, taskId);
+      const ev = this.appendEvent({
+        taskId,
+        runId: current.activeRunId,
+        eventType: "task_supplemented",
+        payload: {
+          text: input.text,
+          mode: input.mode,
+          queued: input.queued,
+          addAsConstraint: input.addAsConstraint,
+          permLevelOverride: input.permLevelOverride ?? null,
+          executorId: input.executorId ?? null,
+        },
+      });
+      return { task: this.getTask(taskId)!, event: ev };
+    });
+    this.emit(res.event);
+    return res;
+  }
+
   transitionTaskStatus(
     taskId: string,
     status: TaskStatus,

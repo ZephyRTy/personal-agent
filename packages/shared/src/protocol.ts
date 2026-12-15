@@ -10,8 +10,19 @@ export const SubmitCommandInputSchema = z.object({
   modelId: z.string().optional(),
   permLevel: PermissionLevelSchema.optional(),
   constraints: z.array(z.string()).optional(),
+  forceNewTask: z.boolean().optional(),
 });
 export type SubmitCommandInput = z.infer<typeof SubmitCommandInputSchema>;
+
+export const AppendTaskInputSchema = z.object({
+  text: z.string().min(1),
+  mode: z.enum(["interrupt", "queue"]).default("interrupt"),
+  executorId: z.string().optional(),
+  modelId: z.string().optional(),
+  permLevelOverride: PermissionLevelSchema.optional(),
+  addAsConstraint: z.boolean().default(false),
+});
+export type AppendTaskInput = z.infer<typeof AppendTaskInputSchema>;
 
 export const DisambiguationCandidateSchema = z.object({
   taskId: z.string(),
@@ -33,6 +44,7 @@ export const CommandRouteResultSchema = z.discriminatedUnion("action", [
     deduplicated: z.boolean().default(false),
     taskId: z.string(),
     message: z.string(),
+    queued: z.boolean().optional(),
   }),
   z.object({
     action: z.literal("control_executed"),

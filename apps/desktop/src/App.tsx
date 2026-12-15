@@ -3,7 +3,6 @@ import type { ExecutorConfig, PermissionDecision, Project, Task } from "@persona
 import { ChangesPanel } from "./components/ChangesPanel.tsx";
 import { GlobalAssistantView, type GlobalFeedEntry } from "./components/GlobalAssistantView.tsx";
 import { KanbanBoardView } from "./components/KanbanBoardView.tsx";
-import { NewTaskCanvas } from "./components/NewTaskCanvas.tsx";
 import { SettingsSheet, type ThemePreference } from "./components/SettingsSheet.tsx";
 import { Sidebar, type AppView } from "./components/Sidebar.tsx";
 import { TaskWorkspace } from "./components/TaskWorkspace.tsx";
@@ -51,14 +50,18 @@ export function App() {
     return localStorage.getItem(STORAGE_ACTIVE_PROJECT) || null;
   });
   const [lastTaskByProject, setLastTaskByProject] = useState<Record<string, string>>(loadLastTaskMap);
+  const [attachedTaskByProject, setAttachedTaskByProject] = useState<
+    Record<string, { id: string; title: string } | null>
+  >({});
 
-  const [activeView, setActiveView] = useState<AppView>("new_task");
+  const [activeView, setActiveView] = useState<AppView>("assistant");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [taskDetail, setTaskDetail] = useState<TaskDetailPayload | null>(null);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
 
   const [assistantFeed, setAssistantFeed] = useState<GlobalFeedEntry[]>([]);
   const [streamLogs, setStreamLogs] = useState<Record<string, string[]>>({});
+  const [liveAssistantText, setLiveAssistantText] = useState<Record<string, string>>({});
 
   const [theme, setTheme] = useState<ThemePreference>(() => {
     const saved = localStorage.getItem("harness.theme") as ThemePreference | null;
@@ -152,20 +155,19 @@ export function App() {
       setExecutors(eRes.executors);
       setTasks(tRes.tasks);
 
-      // Keep activeProjectId valid against actual projects list
       let resolvedProjectId = activeProjectIdRef.current;
       if (!resolvedProjectId || !pRes.projects.some((p) => p.id === resolvedProjectId)) {
         resolvedProjectId = pRes.projects[0]?.id ?? null;
+        activeProjectIdRef.current = resolvedProjectId;
         setActiveProjectId(resolvedProjectId);
       }
 
-      // First boot: restore the remembered (or most recent) task of the active project
       if (!initializedBoot.current) {
         initializedBoot.current = true;
         if (resolvedProjectId) {
           const pTasks = tRes.tasks.filter((t) => t.projectId === resolvedProjectId);
           const rememberedId = lastTaskByProjectRef.current[resolvedProjectId];
-          const target = pTasks.find((t) => t.id === rememberedId) ?? pTasks[0] ?? null;
+          const target = pTasks.find((t) => t.id === rememberedId) ?? null;
           if (target) {
             await openTaskDetail(c, target.id, true);
             return;
@@ -174,7 +176,7 @@ export function App() {
         setSelectedTaskId(null);
         setTaskDetail(null);
         setRightPanelOpen(false);
-        setActiveView("new_task");
+        setActiveView("assistant");
         return;
       }
 
@@ -187,7 +189,7 @@ export function App() {
     [openTaskDetail]
   );
 
-  // Connect WS once per client instance (refs keep refreshAll always up to date)
+  // Connect WS once per client instance
   useEffect(() => {
     if (!client) return;
     void refreshAll(client);
@@ -196,17 +198,39 @@ export function App() {
       onConnectionChange: setOnline,
       onMessage: (msg) => {
         if (msg.type === "event") {
+          if (
+            (msg.event.eventType === "run_started" || msg.event.eventType === "run_finished") &&
+            msg.event.taskId
+          ) {
+            const tid = msg.event.taskId;
+            setLiveAssistantText((prev) => {
+              if (!(tid in prev)) return prev;
+              const next = { ...prev };
+              delete next[tid];
+              return next;
+            });
+          }
           void refreshAll(client);
         } else if (msg.type === "stream_delta") {
-          const text =
+          const rawText =
             msg.channel === "text" || msg.channel === "thought" || msg.channel === "terminal"
               ? String(msg.data.text ?? "")
               : JSON.stringify(msg.data).slice(0, 180);
-          if (!text.trim()) return;
-          setStreamLogs((prev) => {
-            const cur = prev[msg.taskId] ?? [];
-            return { ...prev, [msg.taskId]: [...cur.slice(-200), text] };
-          });
+          if (!rawText) return;
+
+          if (msg.channel === "text") {
+            setLiveAssistantText((prev) => ({
+              ...prev,
+              [msg.taskId]: `${prev[msg.taskId] ?? ""}${rawText}`,
+            }));
+          }
+
+          if (rawText.trim()) {
+            setStreamLogs((prev) => {
+              const cur = prev[msg.taskId] ?? [];
+              return { ...prev, [msg.taskId]: [...cur.slice(-200), rawText] };
+            });
+          }
         }
       },
     });
@@ -218,6 +242,7 @@ export function App() {
       const task = tasksRef.current.find((t) => t.id === taskId);
       if (task?.projectId) {
         if (task.projectId !== activeProjectIdRef.current) {
+          activeProjectIdRef.current = task.projectId;
           setActiveProjectId(task.projectId);
         }
         setLastTaskByProject((prev) => ({ ...prev, [task.projectId!]: taskId }));
@@ -234,6 +259,7 @@ export function App() {
 
   const handleSelectProject = useCallback(
     async (projectId: string) => {
+      activeProjectIdRef.current = projectId;
       setActiveProjectId(projectId);
       const pTasks = tasksRef.current.filter((t) => t.projectId === projectId);
       const rememberedId = lastTaskByProjectRef.current[projectId];
@@ -246,7 +272,7 @@ export function App() {
         setSelectedTaskId(null);
         setTaskDetail(null);
         setRightPanelOpen(false);
-        setActiveView("new_task");
+        setActiveView("assistant");
       }
     },
     [client, openTaskDetail]
@@ -277,7 +303,7 @@ export function App() {
     setSelectedTaskId(null);
     setTaskDetail(null);
     setRightPanelOpen(false);
-    setActiveView("new_task");
+    setActiveView("assistant");
     await refreshAll(client, null);
   }, [client, handleSelectProject, refreshAll]);
 
@@ -294,7 +320,7 @@ export function App() {
         setSelectedTaskId(null);
         setTaskDetail(null);
         setRightPanelOpen(false);
-        setActiveView("new_task");
+        setActiveView("assistant");
       }
       await refreshAll(client, wasActive ? null : undefined);
     },
@@ -307,6 +333,8 @@ export function App() {
       projectId?: string;
       executorId?: string;
       taskId?: string;
+      permLevel?: "read_only" | "worktree_write";
+      forceNewTask?: boolean;
       scopeLabel: string;
     }) => {
       if (!client) return;
@@ -314,6 +342,24 @@ export function App() {
       const { scopeLabel, ...cmdPayload } = payload;
       const result = await client.submitCommand({ idempotencyKey, ...cmdPayload });
       setAssistantFeed((prev) => [...prev, { id: idempotencyKey, inputText: payload.text, scopeLabel, result }]);
+
+      // Auto-attach Super Assistant composer to the dispatched/supplemented subagent so follow-ups don't spawn duplicates
+      const scopeKey = payload.projectId ?? activeProjectIdRef.current ?? "__global__";
+      if (result.action === "task_created") {
+        setAttachedTaskByProject((prev) => ({
+          ...prev,
+          [scopeKey]: { id: result.task.id, title: result.task.title },
+        }));
+      } else if (result.action === "task_appended") {
+        const matched = tasksRef.current.find((t) => t.id === result.taskId);
+        if (matched) {
+          setAttachedTaskByProject((prev) => ({
+            ...prev,
+            [scopeKey]: { id: matched.id, title: matched.title },
+          }));
+        }
+      }
+
       await refreshAll(client);
     },
     [client, refreshAll]
@@ -337,6 +383,17 @@ export function App() {
     () => (activeProject ? tasks.filter((t) => t.projectId === activeProject.id) : []),
     [tasks, activeProject]
   );
+
+  const scopeKey = activeProject?.id ?? "__global__";
+  const rawAttached = attachedTaskByProject[scopeKey] ?? null;
+  // Clear attached task reference if the task has already been archived or cancelled
+  const attachedTask = useMemo(() => {
+    if (!rawAttached) return null;
+    const latest = tasks.find((t) => t.id === rawAttached.id);
+    if (!latest) return rawAttached;
+    if (latest.status === "archived" || latest.status === "cancelled") return null;
+    return { id: latest.id, title: latest.title };
+  }, [rawAttached, tasks]);
 
   if (bootError) {
     return (
@@ -382,19 +439,22 @@ export function App() {
       />
 
       <main className="main-canvas">
-        {activeView === "new_task" && (
-          <NewTaskCanvas
-            client={client}
+        {activeView === "assistant" && (
+          <GlobalAssistantView
             activeProject={activeProject}
+            projects={projects}
             executors={executors}
+            feed={assistantFeed}
+            attachedTask={attachedTask}
+            onDetachTask={() =>
+              setAttachedTaskByProject((prev) => ({
+                ...prev,
+                [scopeKey]: null,
+              }))
+            }
             onAddProjectFolder={handleAddProjectFolder}
-            onCreatedTask={async (newId) => {
-              if (activeProject) {
-                setLastTaskByProject((prev) => ({ ...prev, [activeProject.id]: newId }));
-              }
-              await refreshAll(client, newId);
-              await openTaskDetail(client, newId, true);
-            }}
+            onSubmitAssistant={handleSubmitAssistant}
+            onOpenTask={(id) => void handleSelectTask(id)}
           />
         )}
 
@@ -405,6 +465,7 @@ export function App() {
             project={taskProject}
             executors={executors}
             liveStreamLines={streamLogs[taskDetail.task.id] ?? []}
+            liveAssistantText={liveAssistantText[taskDetail.task.id] ?? ""}
             rightPanelOpen={rightPanelOpen}
             defaultIde={defaultIde}
             onToggleRightPanel={(open) => setRightPanelOpen((prev) => (open !== undefined ? open : !prev))}
@@ -413,23 +474,15 @@ export function App() {
           />
         )}
 
-        {activeView === "assistant" && (
-          <GlobalAssistantView
-            activeProject={activeProject}
-            projects={projects}
-            executors={executors}
-            feed={assistantFeed}
-            onSubmitAssistant={handleSubmitAssistant}
-            onOpenTask={(id) => void handleSelectTask(id)}
-          />
-        )}
-
         {activeView === "board" && (
           <KanbanBoardView
             activeProject={activeProject}
             tasks={projectTasks}
             onOpenTask={(id) => void handleSelectTask(id)}
-            onNewTask={() => setActiveView("new_task")}
+            onOpenAssistant={() => {
+              setAttachedTaskByProject((prev) => ({ ...prev, [scopeKey]: null }));
+              setActiveView("assistant");
+            }}
           />
         )}
 

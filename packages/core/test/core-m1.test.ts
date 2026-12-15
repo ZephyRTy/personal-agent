@@ -78,6 +78,11 @@ class DeterministicMockAdapter implements ExecutorAdapter {
         return { stopReason: "completed", summary: `perm outcome=${outcome.outcome}` };
       }
 
+      // Read-only narrowed runs never perform writes or long-running loops
+      if (req.permLevel === "read_only") {
+        return { stopReason: "completed", summary: "read-only analysis complete" };
+      }
+
       // Long-running task for T03 cancellation test
       if (req.prompt.includes("LONG_RUNNING_TASK")) {
         await new Promise<void>((resolve) => {
@@ -502,6 +507,67 @@ test("M1 Integration Suite: T01, T02, T03, T04, T06, T07 & Disambiguation", asyn
 
     await api(server, "POST", `/api/tasks/${runA.json.task.id}/discard`);
     await api(server, "POST", `/api/tasks/${runB.json.task.id}/discard`);
+
+    // ---------- Super Assistant follow-up supplement + subagent append (queue & interrupt) ----------
+    // 1. URL analysis request gets a clean readable title & read_only permission (no ugly truncated URL)
+    const wikiCmd = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-wiki-analyze",
+      projectId: projectBId,
+      text: "https://xpdvqovuzj7.jp.larksuite.com/wiki/SaQtwf9p1iyloYkSPMYjdhespng 分析一下这个需求",
+      executorId: "mock-coder",
+    });
+    assert.equal(wikiCmd.json.action, "task_created");
+    const wikiTaskId = wikiCmd.json.task.id as string;
+    assert.equal(wikiCmd.json.task.permLevel, "read_only");
+    assert.equal(wikiCmd.json.task.title.includes("飞书文档"), true);
+    assert.equal(wikiCmd.json.task.title.includes("https://"), false);
+    await waitForTaskStatus(store, wikiTaskId, ["ready_for_review"]);
+
+    // 2. Follow-up constraint right after in Super Assistant appends to the SAME subagent (does NOT create a 2nd one)
+    const beforeCount = store.listTasks({ projectId: projectBId }).length;
+    const followUpCmd = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-wiki-followup",
+      projectId: projectBId,
+      text: "先出方案，不要改代码",
+    });
+    assert.equal(followUpCmd.json.action, "task_appended");
+    assert.equal(followUpCmd.json.taskId, wikiTaskId);
+    assert.equal(store.listTasks({ projectId: projectBId }).length, beforeCount);
+    await waitForTaskStatus(store, wikiTaskId, ["ready_for_review"]);
+    assert.equal(store.getTask(wikiTaskId)?.constraints.includes("先出方案，不要改代码"), true);
+
+    // 3. Direct subagent-level append: queue mode while running, then interrupt mode
+    const activeSub = await api(server, "POST", "/api/commands", {
+      idempotencyKey: "cmd-sub-append",
+      projectId: projectBId,
+      text: "LONG_RUNNING_TASK subAppend",
+      executorId: "mock-coder",
+    });
+    const subId = activeSub.json.task.id as string;
+    await waitForTaskStatus(store, subId, ["running"]);
+
+    const queuedRes = await api(server, "POST", `/api/tasks/${subId}/append`, {
+      text: "补充：等这一轮完成后顺便检查日志",
+      mode: "queue",
+    });
+    assert.equal(queuedRes.status, 200);
+    assert.equal(queuedRes.json.queued, true);
+    assert.equal(queuedRes.json.queuedSupplements.length, 1);
+
+    const detailWithQueue = await api(server, "GET", `/api/tasks/${subId}`);
+    assert.equal(detailWithQueue.json.queuedSupplements.length, 1);
+
+    // Interrupt append with read-only constraint stops current run cleanly and applies immediately
+    const interruptRes = await api(server, "POST", `/api/tasks/${subId}/append`, {
+      text: "先出方案，不要改代码",
+      mode: "interrupt",
+      executorId: "mock-coder",
+    });
+    assert.equal(interruptRes.status, 200);
+    assert.equal(interruptRes.json.queued, false);
+    await waitForTaskStatus(store, subId, ["ready_for_review"]);
+    assert.equal(store.getTask(subId)?.constraints.includes("先出方案，不要改代码"), true);
+    await api(server, "POST", `/api/tasks/${subId}/discard`);
   } finally {
     await runtime.shutdownAll();
     await server.stop();
