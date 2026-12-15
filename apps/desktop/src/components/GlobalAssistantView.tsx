@@ -1,0 +1,205 @@
+import { useState } from "react";
+import type { CommandRouteResult, ExecutorConfig, Project } from "@personal-agent/shared";
+import { ArrowUp, ArrowUpRight } from "lucide-react";
+import { friendlyExecutorName, friendlyStatusLabel } from "../lib/labels.ts";
+
+export interface GlobalFeedEntry {
+  id: string;
+  inputText: string;
+  result: CommandRouteResult;
+}
+
+interface GlobalAssistantViewProps {
+  projects: Project[];
+  executors: ExecutorConfig[];
+  feed: GlobalFeedEntry[];
+  onSubmitGlobal: (payload: { text: string; projectId?: string; executorId?: string; taskId?: string }) => Promise<void>;
+  onOpenTask: (taskId: string) => void;
+}
+
+export function GlobalAssistantView({
+  projects,
+  executors,
+  feed,
+  onSubmitGlobal,
+  onOpenTask,
+}: GlobalAssistantViewProps) {
+  const [text, setText] = useState("");
+  const [executorId, setExecutorId] = useState("");
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSend = async () => {
+    const trimmed = text.trim();
+    if (!trimmed || sending) return;
+    setSending(true);
+    setError(null);
+    try {
+      await onSubmitGlobal({ text: trimmed, executorId: executorId || undefined });
+      setText("");
+    } catch (err: any) {
+      setError(err?.message ?? String(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="canvas-top-strip" />
+      <div className="canvas-scroll">
+        <div className="reading-column">
+          <header className="doc-header">
+            <h1 className="doc-title">全局助理</h1>
+            <div className="doc-meta-line">
+              <span>跨任务统一指挥、随时插话控制进度，也用于综合问答与历史检索</span>
+            </div>
+          </header>
+
+          {feed.length === 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, paddingBlock: 8 }}>
+              {[
+                "先暂停刚才那个任务",
+                "@deepseek 帮我对比两个架构方案的取舍",
+                projects[0] ? `@${projects[0].name} 梳理项目结构并列出风险点` : "帮我起草一份接口设计方案",
+              ].map((hint) => (
+                <button
+                  key={hint}
+                  type="button"
+                  className="btn"
+                  style={{ fontSize: "13px", color: "var(--ink-secondary)" }}
+                  onClick={() => setText(hint)}
+                >
+                  {hint}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <section className="dialogue-stream" aria-label="全局对话">
+            {feed.map((entry) => {
+              const r = entry.result;
+              return (
+                <div key={entry.id} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                  <div className="msg-user-wrap">
+                    <div className="msg-user-bubble">{entry.inputText}</div>
+                  </div>
+
+                  <div className="msg-assistant-block">
+                    {r.action === "task_created" && (
+                      <div className="delivery-bar neutral">
+                        <div className="delivery-bar-text">
+                          <span>已为你建好任务「{r.task.title}」并开始在后台推进</span>
+                        </div>
+                        <button type="button" className="btn" onClick={() => onOpenTask(r.task.id)}>
+                          <span>进入任务空间</span>
+                          <ArrowUpRight size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+
+                    {r.action === "task_appended" && (
+                      <div className="delivery-bar neutral">
+                        <span>{r.message}</span>
+                        <button type="button" className="btn" onClick={() => onOpenTask(r.taskId)}>
+                          <span>查看任务</span>
+                          <ArrowUpRight size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+
+                    {r.action === "control_executed" && (
+                      <div className="delivery-bar neutral">
+                        <span>
+                          已处理：任务现在处于「{friendlyStatusLabel(r.status as any)}」
+                        </span>
+                        <button type="button" className="btn" onClick={() => onOpenTask(r.taskId)}>
+                          <span>查看任务</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {r.action === "disambiguation_required" && (
+                      <div className="approval-box">
+                        <div className="approval-title">{r.prompt}</div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                          {r.candidates.map((c) => (
+                            <button
+                              key={c.taskId}
+                              type="button"
+                              className="btn"
+                              onClick={() => void onSubmitGlobal({ text: entry.inputText, taskId: c.taskId })}
+                            >
+                              {c.title}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {r.action === "direct_reply" && (
+                      <div className="msg-assistant-prose">{r.reply}</div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </section>
+        </div>
+      </div>
+
+      <footer className="composer-dock">
+        <div className="composer-box">
+          {error && (
+            <div style={{ fontSize: "12.5px", color: "var(--rose)", paddingBlockEnd: 4 }}>{error}</div>
+          )}
+          <div className="composer-row">
+            <label htmlFor="global-composer-input" className="visually-hidden">
+              向全局助理发消息
+            </label>
+            <textarea
+              id="global-composer-input"
+              className="composer-input"
+              rows={1}
+              placeholder="安排新工作、插话控制进行中的任务，或直接提问…"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSend();
+                }
+              }}
+            />
+            <div className="composer-tools">
+              <select
+                aria-label="指定助理"
+                className="agent-select"
+                value={executorId}
+                onChange={(e) => setExecutorId(e.target.value)}
+              >
+                <option value="">自动选择</option>
+                {executors
+                  .filter((ex) => ex.enabled)
+                  .map((ex) => (
+                    <option key={ex.executorId} value={ex.executorId}>
+                      {friendlyExecutorName(ex.executorId)}
+                    </option>
+                  ))}
+              </select>
+              <button
+                type="button"
+                className="send-circle-btn"
+                aria-label="发送"
+                disabled={sending || !text.trim()}
+                onClick={() => void handleSend()}
+              >
+                <ArrowUp size={16} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </>
+  );
+}

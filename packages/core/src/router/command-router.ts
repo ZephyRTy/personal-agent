@@ -190,7 +190,7 @@ export class CommandRouter {
         idempotencyKey: input.idempotencyKey,
         taskId: task.id,
         eventType: "route_decision",
-        payload: { action: res.action, cachedRouteResult: res },
+        payload: { action: res.action, text: anchors.cleanText, cachedRouteResult: res },
       });
       return res;
     }

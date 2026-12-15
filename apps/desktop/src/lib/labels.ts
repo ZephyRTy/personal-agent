@@ -1,0 +1,81 @@
+import type { TaskStatus, VerificationStatus } from "@personal-agent/shared";
+
+export function friendlyExecutorName(executorId: string | null | undefined): string {
+  if (!executorId) return "默认助理";
+  const map: Record<string, string> = {
+    "agy-acp": "AGY",
+    "codex-exec": "Codex",
+    "direct-llm": "DeepSeek",
+    "opencode-acp": "OpenCode",
+  };
+  return map[executorId] ?? executorId;
+}
+
+export function friendlyStatusLabel(status: TaskStatus): string {
+  const map: Record<TaskStatus, string> = {
+    needs_input: "待我处理",
+    running: "进行中",
+    queued: "排队中",
+    ready_for_review: "待验收",
+    paused: "已暂停",
+    rate_limited: "限流等待",
+    archived: "已完成",
+    cancelled: "已取消",
+    failed: "遇到问题",
+  };
+  return map[status] ?? status;
+}
+
+export function statusTone(status: TaskStatus): "amber" | "blue" | "sage" | "rose" | "neutral" {
+  if (status === "needs_input") return "amber";
+  if (status === "running" || status === "queued") return "blue";
+  if (status === "ready_for_review" || status === "archived") return "sage";
+  if (status === "failed" || status === "rate_limited") return "rose";
+  return "neutral";
+}
+
+export function friendlyVerificationLabel(status: VerificationStatus): string {
+  if (status === "verified_pass") return "核心测试已通过";
+  if (status === "failed") return "测试未通过，请查看详情";
+  return "尚未自动运行测试";
+}
+
+export function friendlyMergeAdvice(reason?: string, detail?: string): string {
+  switch (reason) {
+    case "candidate_changed_since_review":
+      return "检测到工作区文件刚刚有新改动，已为你自动更新右侧改动预览，确认无误后再点一次「合并改动」。";
+    case "target_repo_dirty":
+      return "你的本地主目录有尚未提交的改动，为避免覆盖你的代码已暂停合并。建议先提交或暂存本地改动，或点击「在 IDE 打开」处理。";
+    case "target_branch_changed":
+      return "你当前切换到了其他分支，请切回任务原来的分支后再点合并。";
+    case "merge_conflict":
+      return "与目标分支存在代码冲突，已安全中止合并且双方改动均完整保留。建议点击「在 IDE 打开」解决冲突，或让助理继续处理。";
+    default:
+      return detail ?? "合并未完成，任务改动已完整保留。";
+  }
+}
+
+export function friendlyEventSummary(eventType: string, payload: Record<string, unknown>): string | null {
+  switch (eventType) {
+    case "task_created":
+      return "创建了任务";
+    case "run_started":
+      return `${friendlyExecutorName(String(payload.executorId ?? ""))} 开始处理`;
+    case "approval_requested":
+      return `等待你的确认：${String(payload.toolSummary ?? payload.toolName ?? "敏感操作")}`;
+    case "approval_resolved":
+      return payload.status === "approved_once" ? "你已允许执行这次操作" : "已拒绝本次操作";
+    case "cancel_requested":
+      return "已请求暂停/停止当前操作";
+    case "handoff_started":
+      return `交接给 ${friendlyExecutorName(String(payload.toExecutor ?? ""))} 继续`;
+    case "snapshot_captured":
+      return `已整理本次改动（共 ${Number(payload.changedFileCount ?? 0)} 个文件）`;
+    case "merge_attempted":
+      return payload.mergeStatus === "merged" ? "已合并改动到目标分支" : "合并暂未完成，已保留改动";
+    case "upstream_diagnostic":
+      return "检测到外部订阅限流或配额波动";
+    default:
+      return null;
+  }
+}
