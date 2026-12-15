@@ -188,7 +188,7 @@ export function SettingsSheet({
             <div className="clean-row">
               <div>
                 <div style={{ fontWeight: 500 }}>界面主题</div>
-                <div style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>默认推荐浅色纸感模式，白天阅读最舒适</div>
+                <div style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>默认清新纯白 + 低饱和度浅蓝主题，长时间阅读更舒缓</div>
               </div>
               <select
                 aria-label="界面主题"

@@ -1,47 +1,50 @@
-/* Direction B: Crisp Document Workbench (Notion / Claude Desktop warm-white aesthetic)
+/* Clean White + Low-Saturation Mist Blue Theme
    Light-first default with optional dark/system override via data-theme on :root */
 :root {
   color-scheme: light;
 
-  /* Light (default — warm crisp paper, light stone sidebar, deep ink charcoal primary) */
-  --bg-canvas: oklch(99.4% 0.002 85);
-  --bg-sidebar: oklch(96.6% 0.005 85);
-  --bg-panel: oklch(98.2% 0.004 85);
-  --bg-hover: oklch(94.2% 0.006 85);
-  --bg-active: oklch(91.8% 0.008 85);
-  --bg-bubble: oklch(95.5% 0.006 85);
-  --bg-elevated: oklch(99.8% 0.001 85);
+  /* Crisp white canvas + low-saturation mist-blue surfaces */
+  --bg-canvas: oklch(99.8% 0.002 240);
+  --bg-sidebar: oklch(96.8% 0.011 238);
+  --bg-panel: oklch(98.4% 0.007 238);
+  --bg-hover: oklch(94.4% 0.016 238);
+  --bg-active: oklch(91.6% 0.026 238);
+  --bg-bubble: oklch(95.2% 0.018 238);
+  --bg-elevated: oklch(100% 0 0);
 
-  --ink-primary: oklch(20% 0.008 75);
-  --ink-secondary: oklch(44% 0.008 75);
-  --ink-muted: oklch(58% 0.007 75);
+  /* Cool slate ink hierarchy */
+  --ink-primary: oklch(24% 0.024 245);
+  --ink-secondary: oklch(46% 0.024 242);
+  --ink-muted: oklch(60% 0.018 240);
 
-  --border: oklch(90.5% 0.006 85);
-  --border-strong: oklch(84% 0.008 85);
+  /* Delicate ice-blue hairline borders */
+  --border: oklch(90.8% 0.015 238);
+  --border-strong: oklch(83.5% 0.026 238);
+  --accent-border: oklch(84.5% 0.045 238);
 
-  /* Primary action: deep ink charcoal (restrained Notion craft) */
-  --btn-primary-bg: oklch(22% 0.008 75);
-  --btn-primary-hover: oklch(29% 0.008 75);
-  --btn-primary-ink: oklch(98.5% 0.002 85);
+  /* Primary action: calm low-saturation slate-sky blue (WCAG AA contrast with white ink) */
+  --btn-primary-bg: oklch(55% 0.088 240);
+  --btn-primary-hover: oklch(49% 0.095 240);
+  --btn-primary-ink: oklch(99.5% 0.002 240);
 
-  /* Semantic soft tints */
-  --sage: oklch(46% 0.115 152);
-  --sage-bg: oklch(96.4% 0.02 152);
-  --sage-border: oklch(88% 0.04 152);
+  /* Semantic soft tints (harmonized with white + mist-blue base) */
+  --blue: oklch(53% 0.095 240);
+  --blue-bg: oklch(95.4% 0.018 238);
 
-  --amber: oklch(56% 0.135 68);
-  --amber-bg: oklch(96.8% 0.026 78);
-  --amber-border: oklch(88% 0.055 75);
+  --sage: oklch(47% 0.095 162);
+  --sage-bg: oklch(96.4% 0.016 162);
+  --sage-border: oklch(88% 0.032 162);
 
-  --blue: oklch(50% 0.12 248);
-  --blue-bg: oklch(96% 0.018 248);
+  --amber: oklch(57% 0.115 68);
+  --amber-bg: oklch(97.2% 0.02 78);
+  --amber-border: oklch(89% 0.045 75);
 
-  --rose: oklch(52% 0.145 20);
-  --rose-bg: oklch(96.5% 0.022 20);
-  --rose-border: oklch(88% 0.045 20);
+  --rose: oklch(54% 0.125 18);
+  --rose-bg: oklch(96.8% 0.018 18);
+  --rose-border: oklch(88.5% 0.038 18);
 
-  --shadow-composer: 0 2px 12px oklch(20% 0.01 75 / 0.06), 0 1px 2px oklch(20% 0.01 75 / 0.04);
-  --shadow-popover: 0 8px 24px oklch(20% 0.01 75 / 0.10), 0 1px 3px oklch(20% 0.01 75 / 0.06);
+  --shadow-composer: 0 2px 12px oklch(35% 0.03 240 / 0.06), 0 1px 2px oklch(35% 0.03 240 / 0.04);
+  --shadow-popover: 0 8px 24px oklch(30% 0.03 240 / 0.10), 0 1px 3px oklch(30% 0.03 240 / 0.05);
 
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, monospace;
@@ -56,39 +59,40 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg-canvas: oklch(18% 0.006 75);
-  --bg-sidebar: oklch(15.2% 0.006 75);
-  --bg-panel: oklch(20.2% 0.007 75);
-  --bg-hover: oklch(23.5% 0.008 75);
-  --bg-active: oklch(26.5% 0.009 75);
-  --bg-bubble: oklch(23% 0.008 75);
-  --bg-elevated: oklch(21.5% 0.007 75);
+  --bg-canvas: oklch(17.5% 0.014 242);
+  --bg-sidebar: oklch(14.8% 0.014 242);
+  --bg-panel: oklch(20% 0.016 242);
+  --bg-hover: oklch(23.5% 0.02 242);
+  --bg-active: oklch(27% 0.032 240);
+  --bg-bubble: oklch(23.5% 0.024 240);
+  --bg-elevated: oklch(21% 0.018 242);
 
-  --ink-primary: oklch(93% 0.005 85);
-  --ink-secondary: oklch(72% 0.006 85);
-  --ink-muted: oklch(56% 0.006 85);
+  --ink-primary: oklch(94% 0.008 240);
+  --ink-secondary: oklch(74% 0.014 240);
+  --ink-muted: oklch(58% 0.014 240);
 
-  --border: oklch(27.5% 0.008 75);
-  --border-strong: oklch(34% 0.009 75);
+  --border: oklch(28% 0.018 242);
+  --border-strong: oklch(35% 0.025 240);
+  --accent-border: oklch(40% 0.05 240);
 
-  --btn-primary-bg: oklch(92% 0.005 85);
-  --btn-primary-hover: oklch(86% 0.006 85);
-  --btn-primary-ink: oklch(17% 0.008 75);
+  --btn-primary-bg: oklch(72% 0.085 238);
+  --btn-primary-hover: oklch(77% 0.09 238);
+  --btn-primary-ink: oklch(16% 0.02 242);
 
-  --sage: oklch(72% 0.115 152);
-  --sage-bg: oklch(23% 0.03 152);
-  --sage-border: oklch(33% 0.05 152);
+  --blue: oklch(74% 0.095 238);
+  --blue-bg: oklch(24% 0.032 240);
 
-  --amber: oklch(78% 0.125 75);
-  --amber-bg: oklch(24% 0.032 72);
-  --amber-border: oklch(36% 0.06 72);
+  --sage: oklch(72% 0.095 162);
+  --sage-bg: oklch(23% 0.025 162);
+  --sage-border: oklch(33% 0.045 162);
 
-  --blue: oklch(72% 0.115 248);
-  --blue-bg: oklch(23% 0.03 248);
+  --amber: oklch(78% 0.115 75);
+  --amber-bg: oklch(24% 0.03 72);
+  --amber-border: oklch(36% 0.055 72);
 
-  --rose: oklch(72% 0.135 20);
-  --rose-bg: oklch(24% 0.035 20);
-  --rose-border: oklch(36% 0.06 20);
+  --rose: oklch(72% 0.125 18);
+  --rose-bg: oklch(24% 0.032 18);
+  --rose-border: oklch(36% 0.055 18);
 
   --shadow-composer: 0 4px 16px oklch(0% 0 0 / 0.28);
   --shadow-popover: 0 10px 28px oklch(0% 0 0 / 0.38);

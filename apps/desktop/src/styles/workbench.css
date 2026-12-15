@@ -562,7 +562,8 @@
 }
 
 .composer-box:focus-within {
-  border-color: var(--border-strong);
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--blue-bg), var(--shadow-composer);
 }
 
 .composer-row {
@@ -1009,7 +1010,7 @@
 .scope-segment-btn.active {
   background: var(--bg-canvas);
   color: var(--ink-primary);
-  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.08);
+  box-shadow: 0 1px 2px oklch(35% 0.03 240 / 0.08);
 }
 
 .onboarding-box {
@@ -1032,8 +1033,8 @@
   padding: 5px 10px;
   margin-block-end: 2px;
   border-radius: var(--radius-sm);
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
+  background: var(--blue-bg);
+  border: 1px solid var(--accent-border);
   font-size: 12.5px;
   color: var(--ink-secondary);
 }
