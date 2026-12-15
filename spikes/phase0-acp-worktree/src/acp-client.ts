@@ -1,12 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { selectPermissionOption, type PermissionOption, type PermissionOutcome } from "./permission.ts";
 
-export interface PermissionOption {
-  optionId: string;
-  name: string;
-  kind: "allow_once" | "allow_always" | "reject_once" | "reject_always" | string;
-}
+export type { PermissionOption, PermissionOutcome };
 
 export interface PermissionRequestParams {
   sessionId: string;
@@ -16,8 +13,9 @@ export interface PermissionRequestParams {
 }
 
 export type PermissionHandler = (
-  params: PermissionRequestParams
-) => Promise<{ outcome: "selected"; optionId: string } | { outcome: "cancelled" }>;
+  params: PermissionRequestParams,
+  requestId: string
+) => Promise<PermissionOutcome>;
 
 export interface SessionUpdateParams {
   sessionId: string;
@@ -33,16 +31,25 @@ export interface UpstreamDiagnostic {
   rawLine: string;
 }
 
+export type RunLifecycleState = "idle" | "running" | "stop_requested" | "stop_confirmed";
+
+export interface StopEvidence {
+  confirmed: boolean;
+  pid: number | undefined;
+  cancelSent: boolean;
+  method: "already_exited" | "sigterm_group" | "sigkill_group" | "unconfirmed_alive";
+  exitCode: number | null;
+  exitSignal: NodeJS.Signals | null;
+  confirmedAt: string;
+}
+
 export interface AcpClientOptions {
   command?: string;
   args?: string[];
   cwd?: string;
   env?: NodeJS.ProcessEnv;
-  /** When true (default for `agy`), strips custom Gemini API env vars and uses an isolated CLI profile (`--cli_dir_name`) so global custom API / always-proceed settings never hijack official OAuth or safety gates. */
   useOfficialSubscription?: boolean;
-  /** Isolated subdirectory under `~/.gemini/antigravity-cli/` for Harness-managed settings.json */
   cliDirName?: string;
-  /** Session-only settings.json override passed via `--settings` (never saved globally). */
   settingsOverride?: Record<string, unknown>;
   logFile?: string;
   defaultTimeoutMs?: number;
@@ -88,6 +95,34 @@ export function parseAgyLogLine(line: string): UpstreamDiagnostic | null {
   return null;
 }
 
+/**
+ * F02 Fix: Checks whether any process in the child's process group (`-pgid`) is still alive.
+ */
+export function isProcessGroupAlive(pgid: number | undefined): boolean {
+  if (!pgid || pgid <= 0) return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err: any) {
+    // EPERM means process exists but owned by another user; ESRCH means no processes in group
+    return err?.code === "EPERM";
+  }
+}
+
+export function signalProcessGroup(pgid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pgid, signal);
+  } catch (err: any) {
+    if (err?.code !== "ESRCH") {
+      try {
+        process.kill(pgid, signal);
+      } catch {
+        // already exited
+      }
+    }
+  }
+}
+
 export class AcpClient {
   private child: ChildProcessWithoutNullStreams | null = null;
   private nextId = 1;
@@ -95,9 +130,13 @@ export class AcpClient {
   private opts: AcpClientOptions;
   private logPollTimer: NodeJS.Timeout | null = null;
   private logReadOffset = 0;
+
+  public state: RunLifecycleState = "idle";
+  public cancelSent = false;
   public exited = false;
   public exitCode: number | null = null;
   public exitSignal: NodeJS.Signals | null = null;
+  public lastStopEvidence: StopEvidence | null = null;
 
   constructor(opts: AcpClientOptions = {}) {
     this.opts = opts;
@@ -129,11 +168,17 @@ export class AcpClient {
 
     const env = this.opts.env ?? (useOfficial ? buildOfficialAgyEnv() : process.env);
 
+    // F02 Fix: Spawn in a dedicated process group (`detached: true` on POSIX) so
+    // confirmStop() can reliably terminate the entire process tree (child + grandchildren).
     this.child = spawn(command, args, {
       cwd: this.opts.cwd,
       env,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
     });
+    this.state = "running";
+    this.cancelSent = false;
+    this.exited = false;
 
     if (this.opts.logFile && this.opts.onUpstreamDiagnostic) {
       this.startLogWatcher(this.opts.logFile);
@@ -193,7 +238,7 @@ export class AcpClient {
           }
         }
       } catch {
-        // ignore transient file read errors
+        // ignore transient read errors
       }
     }, 300);
   }
@@ -221,26 +266,25 @@ export class AcpClient {
 
     if (msg.id !== undefined && typeof msg.method === "string") {
       if (msg.method === "session/request_permission") {
+        const requestId = String(msg.id);
+        let outcome: PermissionOutcome;
         if (this.opts.onPermissionRequest) {
           try {
-            const outcome = await this.opts.onPermissionRequest(msg.params);
-            this.sendRaw({ jsonrpc: "2.0", id: msg.id, result: { outcome } });
-          } catch (err) {
-            this.sendRaw({
-              jsonrpc: "2.0",
-              id: msg.id,
-              error: { code: -32603, message: String(err) },
-            });
+            outcome = await this.opts.onPermissionRequest(msg.params, requestId);
+          } catch {
+            // F01 Fix: fail-closed on handler exception
+            outcome = { outcome: "cancelled", reason: "permission_handler_error" };
           }
         } else {
-          const rejectOpt = (msg.params?.options ?? []).find((o: PermissionOption) =>
-            o.kind.startsWith("reject")
-          );
-          const outcome = rejectOpt
-            ? { outcome: "selected", optionId: rejectOpt.optionId }
-            : { outcome: "cancelled" };
-          this.sendRaw({ jsonrpc: "2.0", id: msg.id, result: { outcome } });
+          // F01 Fix: fail-closed default using shared selector
+          outcome = selectPermissionOption(msg.params?.options, "reject_once");
         }
+
+        const wireOutcome =
+          outcome.outcome === "selected"
+            ? { outcome: "selected", optionId: outcome.optionId }
+            : { outcome: "cancelled" };
+        this.sendRaw({ jsonrpc: "2.0", id: msg.id, result: { outcome: wireOutcome } });
         return;
       }
 
@@ -272,7 +316,18 @@ export class AcpClient {
         effectiveTimeout > 0
           ? setTimeout(() => {
               this.pending.delete(id);
-              reject(new Error(`ACP ${method} timed out after ${effectiveTimeout}ms`));
+              // F02 Fix: Mark stop_requested on timeout so caller knows writer is NOT yet confirmed stopped
+              if (method === "session/prompt") {
+                this.state = "stop_requested";
+                if (typeof params.sessionId === "string" && !this.exited) {
+                  try {
+                    this.cancel(params.sessionId);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+              reject(new Error(`ACP ${method} timed out after ${effectiveTimeout}ms (state=${this.state})`));
             }, effectiveTimeout)
           : undefined;
 
@@ -300,7 +355,7 @@ export class AcpClient {
       },
       clientInfo: {
         name: "personal-agent-phase0-spike",
-        version: "0.1.0",
+        version: "0.2.0",
       },
     });
   }
@@ -349,6 +404,8 @@ export class AcpClient {
   }
 
   cancel(sessionId: string): void {
+    this.state = "stop_requested";
+    this.cancelSent = true;
     this.notify("session/cancel", { sessionId });
   }
 
@@ -356,25 +413,79 @@ export class AcpClient {
     return this.request("session/close", { sessionId });
   }
 
-  async stop(timeoutMs = 3000): Promise<void> {
+  /**
+   * F02 Fix: Two-phase confirmed stop.
+   * Terminates the entire process group (`-pid`), escalates to SIGKILL if needed,
+   * and actively verifies the entire process group is gone before transitioning to `stop_confirmed`.
+   */
+  async confirmStop(gracefulTimeoutMs = 2500, killWaitMs = 2500): Promise<StopEvidence> {
     this.stopLogWatcher();
-    if (!this.child || this.exited) return;
-    const child = this.child;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        if (!this.exited) {
-          child.kill("SIGKILL");
+    const pid = this.child?.pid;
+    if (!this.child || !pid) {
+      this.state = "stop_confirmed";
+      const ev: StopEvidence = {
+        confirmed: true,
+        pid,
+        cancelSent: this.cancelSent,
+        method: "already_exited",
+        exitCode: this.exitCode,
+        exitSignal: this.exitSignal,
+        confirmedAt: new Date().toISOString(),
+      };
+      this.lastStopEvidence = ev;
+      return ev;
+    }
+
+    this.state = "stop_requested";
+    let method: StopEvidence["method"] = "sigterm_group";
+
+    if (!this.exited || isProcessGroupAlive(pid)) {
+      try {
+        this.child.stdin.end();
+      } catch {
+        // ignore
+      }
+      signalProcessGroup(pid, "SIGTERM");
+
+      const deadline = Date.now() + gracefulTimeoutMs;
+      while (Date.now() < deadline && (!this.exited || isProcessGroupAlive(pid))) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      if (!this.exited || isProcessGroupAlive(pid)) {
+        method = "sigkill_group";
+        signalProcessGroup(pid, "SIGKILL");
+        const killDeadline = Date.now() + killWaitMs;
+        while (Date.now() < killDeadline && (!this.exited || isProcessGroupAlive(pid))) {
+          await new Promise((r) => setTimeout(r, 40));
         }
-        resolve();
-      }, timeoutMs);
+      }
+    } else {
+      method = "already_exited";
+    }
 
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
+    const stillAlive = isProcessGroupAlive(pid);
+    const confirmed = this.exited && !stillAlive;
+    if (confirmed) {
+      this.state = "stop_confirmed";
+    } else {
+      method = "unconfirmed_alive";
+    }
 
-      child.stdin.end();
-      child.kill("SIGTERM");
-    });
+    const ev: StopEvidence = {
+      confirmed,
+      pid,
+      cancelSent: this.cancelSent,
+      method,
+      exitCode: this.exitCode,
+      exitSignal: this.exitSignal,
+      confirmedAt: new Date().toISOString(),
+    };
+    this.lastStopEvidence = ev;
+    return ev;
+  }
+
+  async stop(timeoutMs = 3000): Promise<StopEvidence> {
+    return this.confirmStop(timeoutMs, 2000);
   }
 }
