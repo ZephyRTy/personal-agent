@@ -460,7 +460,7 @@ export function GlobalAssistantView({
                                 onClick={() => onOpenTask(liveCreatedTask.id)}>查看改动 · {file}</button>
                             ))}
                             {liveCreatedTask.latestResult.summary.length >= 6000 && <p>完整内容请打开任务查看。</p>}
-                            {liveCreatedTask.status === "answered" && liveCreatedTask.latestResult.summary &&
+                            {liveCreatedTask.latestResult.delivery?.reviewed && liveCreatedTask.latestResult.delivery.status === "complete" && liveCreatedTask.latestResult.summary &&
                               activeProject?.id === liveCreatedTask.projectId && effectiveScope === "project" && (
                               <button className="btn" type="button" onClick={() => void onSubmitAssistant({
                                 projectId: liveCreatedTask.projectId ?? undefined,
