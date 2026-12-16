@@ -571,7 +571,10 @@ test("M2-05: missing-PID subprocess run stays stop_unconfirmed across boot, rech
     const manualUnlock = rt.recheckUnconfirmedStop(subTask.id, undefined, { forceManualConfirm: true });
     assert.equal(manualUnlock.confirmed, true);
     assert.equal(store.getRun(subRun.id)?.stopEvidence?.method, "manual_confirm");
-    assert.equal(rt.getTaskRecoveryInfo(subTask.id).kind, "interrupted_resumable");
+    // TK-01: the earlier cancellation survives an unknown PID and is applied on safe unlock.
+    assert.equal(store.getTask(subTask.id)?.status,"cancelled");
+    assert.equal(rt.getTaskRecoveryInfo(subTask.id).kind, "none");
+    await assert.rejects(rt.handoffOrResumeTask(subTask.id,{}),/已取消/);
 
     // Check B: direct-llm cleanly confirmed via no_subprocess_executor
     assert.equal(rt.getTaskRecoveryInfo(llmTask.id).kind, "interrupted_resumable");

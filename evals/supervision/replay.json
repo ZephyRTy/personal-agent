@@ -1,0 +1,8 @@
+[
+  {"case":"普通进展","events":["读取设置组件","调整项目行","类型检查通过"],"semanticReview":false,"action":"只更新摘要"},
+  {"case":"明确偏离","goal":"同时支持桌面和移动端","events":["计划只做桌面版"],"semanticReview":true,"action":"记录计划冲突"},
+  {"case":"未提及","goal":"同时支持桌面和移动端","events":["先处理桌面版"],"semanticReview":false,"action":"继续观察"},
+  {"case":"重复失败","events":["同一断言失败","同一断言失败","同一断言失败"],"semanticReview":true,"action":"记录重复失败"},
+  {"case":"静默","events":["执行中","180 秒无新活动"],"semanticReview":false,"action":"询问是否等待"},
+  {"case":"审批等待","events":["申请审批","180 秒无新活动"],"semanticReview":false,"action":"仅显示审批入口"}
+]

@@ -1,0 +1,74 @@
+import type { Task } from "@personal-agent/shared";
+import type { HarnessStore } from "../db/store.ts";
+
+const statusLabels: Record<Task["status"], string> = {
+  queued: "等待执行",
+  running: "执行中，具体步骤未知",
+  needs_input: "等待输入",
+  paused: "已暂停",
+  rate_limited: "执行器限流",
+  ready_for_review: "待人工验收",
+  answered: "已答复",
+  archived: "已归档",
+  cancelled: "已取消",
+  failed: "执行失败",
+};
+
+export function supervise(store: HarnessStore, task: Task, verification: string) {
+  const control = store.coordination(task.id);
+  const run = store.listRunsByTask(task.id).find((r) => r.leaseVersion === task.leaseVersion);
+  const event = run ? store.latestActivity(task.id, run.id) : null;
+  const approval = store
+    .listApprovals(task.id)
+    .find((a) => a.runId === task.activeRunId && a.status === "pending");
+  const blocked = approval
+    ? "等待审批 · " + approval.toolName
+    : run?.stopState === "stop_requested"
+      ? "等待确认进程退出"
+      : task.status === "needs_input"
+        ? "等待用户决定是否继续"
+        : task.status === "failed" || task.status === "rate_limited"
+          ? run?.errorMessage?.slice(0, 120) || "原因未知"
+          : "";
+  const step =
+    task.status === "running" && event?.eventType === "run_progress"
+      ? String(event.payload.text || "具体步骤未知").slice(0, 150)
+      : statusLabels[task.status];
+  const receipts = store.receipts(task.id);
+  const needsAction =
+    verification !== "验证中" &&
+    (!!approval || ["needs_input", "ready_for_review", "failed", "paused", "rate_limited"].includes(task.status));
+  const summary = [
+    step,
+    blocked,
+    needsAction ? "待你处理" : "",
+    event ? "最后活动 " + event.createdAt + " #" + event.seq : "最后活动未知",
+    ...receipts
+      .slice(-3)
+      .map(
+        (r) =>
+          "补充「" +
+          String(r.text).slice(0, 40) +
+          "」" +
+          r.state +
+          (r.evidence ? " #" + r.evidence : "（无采用回执）"),
+      ),
+    verification,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return {
+    summary,
+    needsAction,
+    seq: event?.seq,
+    verification,
+    kernel: !!control.kernel,
+    requirements: control.requirements,
+  };
+}
+
+export function progressQuery(text: string) {
+  return /^(?:请|帮我|看看|查一下|现在|当前|这个|该|任务|我的|子任务|项目|的|一下|\s)*(?:进度(?:如何|怎样|怎么样|到哪了)?|进展(?:如何|怎样|怎么样|到哪了)?|做到哪(?:里)?了|卡在哪(?:里)?了?|有什么阻塞|哪个任务需要我处理|哪些任务需要我处理|有什么需要我处理的|(?:[^，。！？,!?]{0,30})(?:采用了吗|采纳了吗|是否已采用|送达了吗|排队了吗))[？?。！!\s]*$/.test(
+    text,
+  );
+}

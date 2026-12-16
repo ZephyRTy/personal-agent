@@ -40,6 +40,7 @@ export const VerifyTaskInputSchema = z.object({
 export type VerifyTaskInput = z.infer<typeof VerifyTaskInputSchema>;
 
 export const AppendTaskInputSchema = z.object({
+  supplementId: z.string().min(1).max(128).optional(),
   attachments: AttachmentsSchema.optional(),
   text: z.string().min(1),
   mode: z.enum(["interrupt", "queue"]).default("interrupt"),
@@ -110,6 +111,7 @@ export const CommandRouteResultSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("direct_reply"),
+    evidence:z.array(z.object({taskId:z.string(),seq:z.number().optional(),title:z.string()})).optional(),
     deduplicated: z.boolean().default(false),
     reply: z.string(),
     executorId: z.string(),

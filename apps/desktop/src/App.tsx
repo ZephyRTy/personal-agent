@@ -179,9 +179,12 @@ export function App() {
     }
   }, []);
 
+  const refreshGeneration=useRef(0);
   const refreshAll = useCallback(
     async (c: HarnessApiClient, overrideTaskId?: string | null) => {
+      const generation=++refreshGeneration.current;
       const [pRes, eRes, tRes] = await Promise.all([c.listProjects(), c.listExecutors(), c.listTasks()]);
+      if(generation!==refreshGeneration.current) return;
       setProjects(pRes.projects);
       setExecutors(eRes.executors);
       setTasks(tRes.tasks);
@@ -246,7 +249,7 @@ export function App() {
     void refreshAll(client);
 
     client.connectWs({
-      onConnectionChange: setOnline,
+      onConnectionChange: online=>{setOnline(online);if(online) void refreshAll(client);},
       onMessage: (msg) => {
         if (msg.type === "event") {
           const { eventType, runId } = msg.event;

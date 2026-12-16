@@ -110,7 +110,7 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
         const captured = await client.captureSnapshot(task.id);
         snapId = captured.snapshot.id;
       }
-      if (latestSnapshot?.verificationStatus === "failed" &&
+      if (!detail.snapshotStale && (latestSnapshot?.verificationStatus === "failed" || task.progress?.verification.includes("失败")) &&
           !window.confirm("最近一次校验失败。仍要应用到本地工作区吗？")) return;
       await client.applySnapshot(task.id, snapId);
       await onRefresh();
@@ -135,7 +135,7 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
         const captured = await client.captureSnapshot(task.id);
         snapId = captured.snapshot.id;
       }
-      if (latestSnapshot?.verificationStatus === "failed" &&
+      if (!detail.snapshotStale && (latestSnapshot?.verificationStatus === "failed" || task.progress?.verification.includes("失败")) &&
           !window.confirm("最近一次校验失败。仍要合并到目标分支吗？")) return;
       await client.mergeSnapshot(task.id, snapId);
       await onRefresh();
@@ -184,7 +184,7 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
               className={`pill ${
                 detail.snapshotStale
                   ? "amber"
-                  : latestSnapshot.verificationStatus === "verified_pass"
+                  : task.progress?.verification.includes("失败")?"rose":latestSnapshot.verificationStatus === "verified_pass"
                     ? "sage"
                     : latestSnapshot.verificationStatus === "failed"
                       ? "rose"
@@ -193,7 +193,8 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
             >
               {detail.snapshotStale
                 ? "历史验证（改动已变化，需复验）"
-                : friendlyVerificationLabel(
+                : task.progress?.verification.includes("失败") ? "存在失败的检查" :
+                    task.progress?.verification==="验证中" ? "验证中" : friendlyVerificationLabel(
                     latestSnapshot.verificationStatus,
                     latestSnapshot.verificationEvidence,
                     latestSnapshot.executorSelfReport

@@ -105,6 +105,7 @@ export function KanbanBoardView({
                             onClick={() => onOpenTask(t.id)}
                           >
                             <div className="kanban-card-title">{t.title}</div>
+                            {t.progress && <div className="task-progress">{t.progress.summary}</div>}
                             <div className="kanban-card-meta">
                               <span
                                 style={{

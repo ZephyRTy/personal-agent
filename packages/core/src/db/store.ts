@@ -46,6 +46,7 @@ function mapProject(r: Row): Project {
     defaultDeliveryMode: r.delivery_mode ?? "isolated",
     defaultPermLevel: "worktree_write",
     defaultApprovalPolicy: (r.default_approval_policy as ApprovalPolicy) ?? "on_request",
+    postVerify:Boolean(r.post_verify),
     autoRouteEnabled: r.auto_route_enabled === undefined ? true : Boolean(r.auto_route_enabled),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -250,6 +251,24 @@ export class HarnessStore {
     payload: Record<string, unknown>;
   }): HarnessEvent {
     const createdAt = nowIso();
+    if (
+      input.taskId &&
+      [
+        "run_started",
+        "run_progress",
+        "task_supplemented",
+        "task_state_changed",
+        "run_finished",
+        "verification",
+      ].includes(input.eventType)
+    ) {
+      const state = this.db
+        .prepare(
+          "SELECT state_version AS stateVersion,control_epoch AS controlEpoch,requirement_version AS requirementVersion,lease_version AS leaseVersion FROM tasks WHERE id=?",
+        )
+        .get(input.taskId);
+      input = { ...input, payload: { ...state, ...input.payload } };
+    }
     const res = this.db
       .prepare(
         `INSERT INTO events (idempotency_key, task_id, run_id, event_type, payload_json, created_at)
@@ -298,6 +317,18 @@ export class HarnessStore {
       )
       .all(taskId, limit) as Row[];
     return rows.map(mapEvent);
+  }
+
+  latestActivity(taskId: string, runId: string) {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM events WHERE task_id=? AND run_id=?
+      AND event_type IN ('run_started','run_progress','approval_requested','approval_resolved',
+        'run_finished','task_state_changed','verification','task_supplemented')
+      ORDER BY seq DESC LIMIT 1`,
+      )
+      .get(taskId, runId) as Row | undefined;
+    return row ? mapEvent(row) : null;
   }
 
   getLatestRecoveryEvent(taskId: string): HarnessEvent | null {
@@ -360,6 +391,7 @@ export class HarnessStore {
         ts,
         ts
       );
+    if (input.postVerify && input.isGitRepo) this.updateProject(id, { postVerify: true });
     if (input.directAuthorized && input.isGitRepo) {
       this.updateProject(id,{directAuthorized:true, defaultDeliveryMode:input.defaultDeliveryMode ?? "direct"});
     }
@@ -372,9 +404,9 @@ export class HarnessStore {
   }
 
   findProjectByName(name: string): Project | null {
-    const row = this.db
-      .prepare(`SELECT * FROM projects WHERE LOWER(name) = LOWER(?)`)
-      .get(name) as Row | undefined;
+    const row = this.db.prepare(`SELECT * FROM projects WHERE LOWER(name) = LOWER(?)`).get(name) as
+      | Row
+      | undefined;
     return row ? mapProject(row) : null;
   }
 
@@ -396,7 +428,8 @@ export class HarnessStore {
       defaultModel?: string | null;
       defaultEffort?: string | null;
       directAuthorized?: boolean;
-      defaultDeliveryMode?: "isolated"|"direct";
+      defaultDeliveryMode?: "isolated" | "direct";
+      postVerify?: boolean;
       defaultPermLevel?: PermissionLevel;
       defaultApprovalPolicy?: ApprovalPolicy;
       autoRouteEnabled?: boolean;
@@ -409,10 +442,11 @@ export class HarnessStore {
     this.db
       .prepare(
         `UPDATE projects
-         SET direct_authorized = ?, delivery_mode = ?, name = ?, default_executor_id = ?, default_model = ?, default_effort = ?, default_perm_level = ?, default_approval_policy = ?, auto_route_enabled = ?, scope_partition = ?, updated_at = ?
-         WHERE id = ?`
+         SET post_verify = ?, direct_authorized = ?, delivery_mode = ?, name = ?, default_executor_id = ?, default_model = ?, default_effort = ?, default_perm_level = ?, default_approval_policy = ?, auto_route_enabled = ?, scope_partition = ?, updated_at = ?
+         WHERE id = ?`,
       )
       .run(
+        Number(patch.postVerify ?? current.postVerify ?? false),
         Number(patch.directAuthorized ?? current.directAuthorized ?? false),
         patch.directAuthorized === false ? "isolated" : patch.defaultDeliveryMode ?? current.defaultDeliveryMode ?? "isolated",
         patch.name ?? current.name,
@@ -620,12 +654,143 @@ export class HarnessStore {
     return this.getTask(taskId)!;
   }
 
+  publish(input: Parameters<HarnessStore["appendEvent"]>[0]) {
+    const event = this.appendEvent(input);
+    this.emit(event);
+    return event;
+  }
+
+  verificationHistory(id: string) {
+    return (
+      this.db
+        .prepare("SELECT * FROM events WHERE task_id=? AND event_type='verification' ORDER BY seq DESC")
+        .all(id) as Row[]
+    ).map(mapEvent);
+  }
+
+  verificationPid(id: string, pid?: number | null) {
+    if (pid !== undefined) this.db.prepare("UPDATE tasks SET verify_pid=? WHERE id=?").run(pid, id);
+    return this.db.prepare("SELECT verify_pid FROM tasks WHERE id=?").get(id)?.verify_pid as number | null;
+  }
+
+  coordination(id: string) {
+    const row = this.db
+      .prepare(
+        `SELECT control_epoch AS epoch,stop_intent AS intent,state_version AS revision,
+      requirement_version AS requirements,kernel FROM tasks WHERE id=?`,
+      )
+      .get(id);
+    if (!row) throw Error("Task not found: " + id);
+    return row as unknown as {
+      epoch: number;
+      intent: "paused" | "cancelled" | null;
+      revision: number;
+      requirements: number;
+      kernel: number;
+    };
+  }
+
+  switchKernel(id: string, enabled: boolean) {
+    const changed = this.db
+      .prepare(
+        `UPDATE tasks SET kernel=?, control_epoch=control_epoch+1
+      WHERE id=? AND active_run_id IS NULL AND status IN ('paused','ready_for_review','failed')
+      AND NOT EXISTS (SELECT 1 FROM queued_supplements WHERE task_id=? AND status='pending' AND claimed_run IS NOT NULL)`,
+      )
+      .run(Number(enabled), id, id);
+    if (!changed.changes) throw Error("请先暂停任务并核对在途操作");
+  }
+
+  invalidateControl(id: string) {
+    this.db.prepare("UPDATE tasks SET control_epoch=control_epoch+1 WHERE id=?").run(id);
+  }
+
+  requestStop(id: string, target: "paused" | "cancelled") {
+    return this.database.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE tasks SET control_epoch=control_epoch+1,
+        stop_intent=CASE WHEN stop_intent='cancelled' THEN stop_intent ELSE ? END WHERE id=?`,
+        )
+        .run(target, id);
+      if (target === "cancelled") this.supersedePendingSupplements(id);
+      return this.coordination(id).intent!;
+    });
+  }
+
+  recordAdoption(runId: string, ids: string[], reference: string) {
+    const event = this.database.transaction(() => {
+      const run = this.getRun(runId);
+      if (
+        !run ||
+        !reference.trim() ||
+        run.stopState !== "running" ||
+        this.getTask(run.taskId)?.activeRunId !== run.id
+      )
+        return;
+      const valid = [...new Set(ids)].filter((id) =>
+        this.db
+          .prepare(
+            "SELECT 1 FROM queued_supplements WHERE id=? AND task_id=? AND claimed_run=? AND adoption_seq IS NULL AND status!='superseded'",
+          )
+          .get(id, run.taskId, run.id),
+      );
+      if (!valid.length) return;
+      const ev = this.appendEvent({
+        taskId: run.taskId,
+        runId,
+        eventType: "upstream_diagnostic",
+        payload: { kind: "adoption", ids: valid, reference: reference.slice(0, 200) },
+      });
+      for (const id of valid)
+        this.db
+          .prepare("UPDATE queued_supplements SET adoption_seq=?,status='consumed' WHERE id=?")
+          .run(ev.seq, id);
+      return ev;
+    });
+    if (event) this.emit(event);
+  }
+
+  reconcile(id: string, item: string, requeue: boolean) {
+    const event = this.database.transaction(() => {
+      const task = this.getTask(id);
+      if (task?.activeRunId || task?.status !== "paused") throw Error("请先确认进程已退出");
+      const changed = this.db
+        .prepare(
+          `UPDATE queued_supplements SET status=?,claimed_run=CASE WHEN ? THEN NULL ELSE claimed_run END
+        WHERE task_id=? AND id=? AND claimed_run IS NOT NULL AND status='pending'`,
+        )
+        .run(requeue ? "pending" : "consumed", Number(requeue), id, item);
+      if (!changed.changes) throw Error("回执已处理");
+      return this.appendEvent({
+        taskId: id,
+        eventType: "upstream_diagnostic",
+        payload: { kind: "reconciled", item, requeue },
+      });
+    });
+    this.emit(event);
+  }
+
+  receipts(id: string) {
+    return this.db
+      .prepare(
+        `SELECT id,text,claimed_run AS runId,adoption_seq AS evidence,
+      CASE WHEN status='superseded' THEN '已替换' WHEN adoption_seq IS NOT NULL THEN '已采用'
+      WHEN status='consumed' THEN '已送达' WHEN claimed_run IS NOT NULL THEN '未知' ELSE '已排队' END AS state
+      FROM queued_supplements WHERE task_id=? ORDER BY rowid`,
+      )
+      .all(id);
+  }
+
   recordTaskSupplement(
     taskId: string,
     input: {
       text: string;
       mode: "interrupt" | "queue";
       queued: boolean;
+      queueItem?: Parameters<HarnessStore["enqueueSupplement"]>[0];
+      key?: string;
+      fingerprint?: string;
       addAsConstraint: boolean;
       permLevelOverride?: PermissionLevel | null;
       executorId?: string | null;
@@ -641,13 +806,19 @@ export class HarnessStore {
           : current.constraints;
       // CR-07: Do NOT write transient supplements into long-lived `next_step` (avoids duplicating consumed text in future handoff briefs)
       this.db
-        .prepare(`UPDATE tasks SET constraints_json = ?, updated_at = ? WHERE id = ?`)
+        .prepare(
+          `UPDATE tasks SET constraints_json = ?, requirement_version=requirement_version+1, updated_at = ? WHERE id = ?`,
+        )
         .run(JSON.stringify(nextConstraints), ts, taskId);
       const ev = this.appendEvent({
         taskId,
         runId: current.activeRunId,
         eventType: "task_supplemented",
+        idempotencyKey: input.key,
         payload: {
+          requirementVersion: this.coordination(taskId).requirements,
+          supplementId: input.queueItem?.id ?? input.key?.slice("supplement:".length),
+          fingerprint: input.fingerprint,
           text: input.text,
           mode: input.mode,
           queued: input.queued,
@@ -656,6 +827,7 @@ export class HarnessStore {
           executorId: input.executorId ?? null,
         },
       });
+      if (input.queueItem) this.enqueueSupplement(input.queueItem);
       return { task: this.getTask(taskId)!, event: ev };
     });
     this.emit(res.event);
@@ -723,6 +895,8 @@ export class HarnessStore {
       logFilePath?: string | null;
       idempotencyKey?: string | null;
       requestFingerprint?: string | null;
+      epoch?: number;
+      claims?: string[];
       cwd?: string | null;
       permLevel?: PermissionLevel | null;
     }
@@ -741,6 +915,14 @@ export class HarnessStore {
         }
       }
 
+      if (this.receipts(taskId).some((r) => r.state === "未知")) throw Error("存在送达状态未知的补充，请先核对");
+      const control = this.coordination(taskId);
+      if (
+        control.intent === "cancelled" ||
+        ["cancelled", "archived"].includes(task.status) ||
+        (input.epoch !== undefined && control.epoch !== input.epoch)
+      )
+        throw Error("任务控制已变化，停止派发");
       const nextLease = task.leaseVersion + 1;
       const runId = createId("run");
       const ts = nowIso();
@@ -771,11 +953,21 @@ export class HarnessStore {
 
       this.db
         .prepare(
-          `UPDATE tasks SET active_run_id = ?, lease_version = ?, status = 'running', updated_at = ? WHERE id = ?`
+          `UPDATE tasks SET stop_intent=NULL, active_run_id = ?, lease_version = ?, status = 'running', updated_at = ? WHERE id = ?`,
         )
         .run(runId, nextLease, ts, taskId);
 
-      if(input.attachments) this.saveFiles(taskId,runId,input.attachments);
+      for (const id of input.claims ?? []) {
+        if (
+          !this.db
+            .prepare(
+              "UPDATE queued_supplements SET claimed_run=? WHERE id=? AND task_id=? AND status='pending' AND claimed_run IS NULL",
+            )
+            .run(runId, id, taskId).changes
+        )
+          throw Error("补充已被领取");
+      }
+      if (input.attachments) this.saveFiles(taskId, runId, input.attachments);
       const ev = this.appendEvent({
         idempotencyKey: input.idempotencyKey ?? undefined,
         taskId,
@@ -786,6 +978,8 @@ export class HarnessStore {
           modelId: input.modelId ?? null,
           reasoningEffort: input.reasoningEffort ?? null,
           leaseVersion: nextLease,
+          requirementVersion: control.requirements,
+          supplementIds: input.claims ?? [],
           ...(input.requestFingerprint ? { requestFingerprint: input.requestFingerprint } : {}),
         },
       });
@@ -894,7 +1088,10 @@ export class HarnessStore {
       let appliedToTask = false;
       if (isCurrentLease) {
         appliedToTask = true;
-        const nextStatus = input.nextTaskStatus ?? task.status;
+        const nextStatus =
+          input.stopEvidence.confirmed && this.coordination(task.id).intent === "cancelled"
+            ? "cancelled"
+            : (input.nextTaskStatus ?? task.status);
         const clearActive = input.stopEvidence.confirmed ? null : task.activeRunId;
         this.db
           .prepare(`UPDATE tasks SET status = ?, active_run_id = ?, updated_at = ? WHERE id = ?`)
@@ -1019,9 +1216,15 @@ export class HarnessStore {
 
         this.db
           .prepare(
-            `UPDATE tasks SET status = 'paused', active_run_id = ?, updated_at = ? WHERE id = ? AND active_run_id = ?`
+            `UPDATE tasks SET status = ?, active_run_id = ?, updated_at = ? WHERE id = ? AND active_run_id = ?`,
           )
-          .run(confirmedStopped ? null : run.id, ts, run.taskId, run.id);
+          .run(
+            confirmedStopped && this.coordination(run.taskId).intent === "cancelled" ? "cancelled" : "paused",
+            confirmedStopped ? null : run.id,
+            ts,
+            run.taskId,
+            run.id,
+          );
 
         const ev = this.appendEvent({
           taskId: run.taskId,
@@ -1029,7 +1232,7 @@ export class HarnessStore {
           eventType: "task_state_changed",
           payload: {
             reason: "daemon_restart_recovery",
-            to: "paused",
+            to: this.getTask(run.taskId)!.status,
             previousProcessAlive,
             stopMethod: method,
           },
@@ -1472,9 +1675,9 @@ export class HarnessStore {
   }
 
   getExecutorConfig(executorId: string): ExecutorConfig | null {
-    const row = this.db
-      .prepare(`SELECT * FROM executor_configs WHERE executor_id = ?`)
-      .get(executorId) as Row | undefined;
+    const row = this.db.prepare(`SELECT * FROM executor_configs WHERE executor_id = ?`).get(executorId) as
+      | Row
+      | undefined;
     return row ? mapExecutorConfig(row) : null;
   }
 
@@ -1559,7 +1762,8 @@ export class HarnessStore {
   // ---------- Persisted Queued Supplements (CR-07) ----------
 
   enqueueSupplement(input: {
-    attachments?:Attachment[];
+    id?: string;
+    attachments?: Attachment[];
     taskId: string;
     text: string;
     executorId?: string;
@@ -1578,38 +1782,38 @@ export class HarnessStore {
     approvalPolicy?: ApprovalPolicy;
     createdAt: string;
   } {
-    return this.database.transaction(()=>{
-    const id = createId("qsp");
-    if(input.attachments) this.saveFiles(input.taskId,id,input.attachments);
-    const createdAt = nowIso();
-    this.db
-      .prepare(
-        `INSERT INTO queued_supplements
+    return this.database.transaction(() => {
+      const id = input.id ?? createId("qsp");
+      if (input.attachments) this.saveFiles(input.taskId, id, input.attachments);
+      const createdAt = nowIso();
+      this.db
+        .prepare(
+          `INSERT INTO queued_supplements
           (id, task_id, text, executor_id, model_id, reasoning_effort, perm_level_override, approval_policy, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
-      )
-      .run(
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        )
+        .run(
+          id,
+          input.taskId,
+          input.text,
+          input.executorId ?? null,
+          input.modelId ?? null,
+          input.reasoningEffort ?? null,
+          input.permLevelOverride ?? null,
+          input.approvalPolicy ?? null,
+          createdAt,
+        );
+      return {
         id,
-        input.taskId,
-        input.text,
-        input.executorId ?? null,
-        input.modelId ?? null,
-        input.reasoningEffort ?? null,
-        input.permLevelOverride ?? null,
-        input.approvalPolicy ?? null,
-        createdAt
-      );
-    return {
-      id,
-      taskId: input.taskId,
-      text: input.text,
-      executorId: input.executorId,
-      modelId: input.modelId,
-      reasoningEffort: input.reasoningEffort,
-      permLevelOverride: input.permLevelOverride,
-      approvalPolicy: input.approvalPolicy,
-      createdAt,
-    };
+        taskId: input.taskId,
+        text: input.text,
+        executorId: input.executorId,
+        modelId: input.modelId,
+        reasoningEffort: input.reasoningEffort,
+        permLevelOverride: input.permLevelOverride,
+        approvalPolicy: input.approvalPolicy,
+        createdAt,
+      };
     });
   }
 
@@ -1625,7 +1829,7 @@ export class HarnessStore {
   }> {
     const rows = this.db
       .prepare(
-        `SELECT * FROM queued_supplements WHERE task_id = ? AND status = 'pending' ORDER BY created_at ASC, rowid ASC`
+        `SELECT * FROM queued_supplements WHERE task_id = ? AND status = 'pending' AND claimed_run IS NULL ORDER BY created_at ASC, rowid ASC`,
       )
       .all(taskId) as Row[];
     return rows.map((r) => ({
@@ -1659,6 +1863,12 @@ export class HarnessStore {
       }
       return items;
     });
+  }
+
+  releaseClaims(runId: string) {
+    this.db
+      .prepare("UPDATE queued_supplements SET claimed_run=NULL WHERE claimed_run=? AND status='pending'")
+      .run(runId);
   }
 
   markSupplementsConsumed(ids: string[]): number {

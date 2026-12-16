@@ -1,3 +1,4 @@
+import {projectLabel} from "../lib/project-label.ts";
 import { useEffect, useRef, useState } from "react";
 import type { Project, Task } from "@personal-agent/shared";
 import {
@@ -132,8 +133,8 @@ export function Sidebar({
           onClick={() => setSwitcherOpen((o) => !o)}
         >
           <FolderGit2 size={15} style={{ color: "var(--ink-secondary)", flexShrink: 0 }} aria-hidden="true" />
-          <span className="project-switcher-name">
-            {activeProject ? activeProject.name : "选择本地项目"}
+          <span className="project-switcher-name" title={activeProject?.rootPath}>
+            {activeProject ? projectLabel(activeProject,projects) : "选择本地项目"}
           </span>
           <ChevronsUpDown size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} aria-hidden="true" />
         </button>
@@ -152,7 +153,7 @@ export function Sidebar({
                   <button
                     key={p.id}
                     type="button"
-                    role="option"
+                    role="option" title={p.rootPath}
                     aria-selected={active}
                     className="menu-item"
                     onClick={() => {
@@ -161,7 +162,7 @@ export function Sidebar({
                     }}
                   >
                     <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {p.name}
+                      {projectLabel(p,projects)}
                     </span>
                     {badgeCount > 0 && <span className="pill">{badgeCount}</span>}
                     {active && <Check size={14} aria-hidden="true" />}

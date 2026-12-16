@@ -43,6 +43,9 @@ export interface ExecutorRunRequest {
   directProposal?: boolean;
   /** For interactive ACP tasks this is the inactivity reminder interval. */
   timeoutMs?: number;
+  supplementIds?:string[];
+  // Only a structured upstream acknowledgement may call this. Text is not evidence.
+  onAdopted?:(ids:string[],reference:string)=>void;
   onIdleChange?: (resume?: () => void) => void;
   onStream: (event: StreamEvent) => void;
   onPermissionRequest: (payload: PermissionCallbackPayload) => Promise<PermissionOutcome>;

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef,useState } from "react";
 import { DEFAULT_DEEPSEEK_MODEL, resolveModelEffort } from "@personal-agent/shared";
 import type { ApprovalPolicy, ExecutorConfig, ExecutorModelCatalog, Project } from "@personal-agent/shared";
 import { FolderOpen, FolderPlus, RefreshCw, Trash2 } from "lucide-react";
@@ -162,178 +162,8 @@ export function SettingsSheet({
                 还没有添加本地目录，点击右上角「添加目录」选择一个代码仓库即可开始。
               </div>
             ) : (
-              projects.map((p) => {
-                const isCurrent = p.id === activeProjectId;
-                return (
-                  <div
-                    key={p.id}
-                    className="clean-row"
-                    style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "flex-start",
-                        justifyContent: "space-between",
-                        gap: "10px 14px",
-                        flexWrap: "wrap",
-                        inlineSize: "100%",
-                      }}
-                    >
-                      <div style={{ flex: "1 1 280px", minInlineSize: 0, display: "flex", flexDirection: "column", gap: 4 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <span style={{ fontWeight: 600, fontSize: "14px", overflowWrap: "anywhere" }}>{p.name}</span>
-                          {isCurrent && (
-                            <span className="pill sage" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
-                              当前项目
-                            </span>
-                          )}
-                          {p.isGitRepo ? (
-                            <span
-                              className="pill"
-                              title={p.defaultBranch ?? "Git"}
-                              style={{
-                                display: "inline-block",
-                                whiteSpace: "nowrap",
-                                flexShrink: 0,
-                                maxInlineSize: "100%",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                              }}
-                            >
-                              {p.defaultBranch ?? "Git"}
-                            </span>
-                          ) : (
-                            <span className="pill amber" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
-                              普通目录（非 Git）
-                            </span>
-                          )}
-                          <span style={{ fontSize: "12px", color: "var(--ink-muted)", whiteSpace: "nowrap" }}>
-                            默认 {friendlyExecutorName(p.defaultExecutorId)}
-                          </span>
-                        </div>
-                        <div
-                          className="mono"
-                          title={p.rootPath}
-                          style={{
-                            color: "var(--ink-muted)",
-                            lineHeight: 1.45,
-                            overflowWrap: "anywhere",
-                            wordBreak: "break-word",
-                          }}
-                        >
-                          {p.rootPath}
-                        </div>
-                        {!p.isGitRepo && p.defaultPermLevel === "worktree_write" && (
-                          <div style={{ fontSize: "12px", color: "var(--amber)", marginBlockStart: 2 }}>
-                            已开启直接写入原目录（无 Git 分支隔离，同一目录同时仅允许一个可写任务）
-                          </div>
-                        )}
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, marginInlineStart: "auto" }}>
-                        {!isCurrent && (
-                          <button
-                            type="button"
-                            className="btn"
-                            style={{ whiteSpace: "nowrap", flexShrink: 0 }}
-                            onClick={() => onSelectProject(p.id)}
-                          >
-                            切换
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-danger-text"
-                          style={{ whiteSpace: "nowrap", flexShrink: 0 }}
-                          onClick={async () => {
-                            setProjectError(null);
-                            try {
-                              await onDeleteProject(p.id);
-                            } catch (err: any) {
-                              setProjectError(err?.message ?? String(err));
-                            }
-                          }}
-                        >
-                          <Trash2 size={14} aria-hidden="true" />
-                          <span>移除</span>
-                        </button>
-                      </div>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", inlineSize: "100%" }}>
-                      {p.isGitRepo && (
-                        <select
-                          className="agent-select"
-                          style={{ maxInlineSize: "100%" }}
-                          aria-label={`${p.name} 开发模式`}
-                          value={p.directAuthorized ? p.defaultDeliveryMode : "disabled"}
-                          onChange={async (e) => {
-                            const value = e.target.value;
-                            setProjectError(null);
-                            try {
-                              await client.updateProject(p.id, {
-                                directAuthorized: value !== "disabled",
-                                defaultDeliveryMode: value === "direct" ? "direct" : "isolated",
-                              });
-                              await onChanged();
-                            } catch (err: any) {
-                              setProjectError(err?.message ?? String(err));
-                            }
-                          }}
-                        >
-                          <option value="disabled">仅允许隔离开发</option>
-                          <option value="direct">授权写入原目录 · 默认直接开发</option>
-                          <option value="isolated">授权写入原目录 · 默认隔离开发</option>
-                        </select>
-                      )}
-                      <select
-                        aria-label={`${p.name} 默认审批方式`}
-                        className="agent-select"
-                        style={{ maxInlineSize: "100%" }}
-                        value={p.defaultApprovalPolicy}
-                        onChange={async (e) => {
-                          setProjectError(null);
-                          try {
-                            await client.updateProject(p.id, {
-                              defaultApprovalPolicy: e.target.value as ApprovalPolicy,
-                            });
-                            await onChanged();
-                          } catch (err: any) {
-                            setProjectError(err?.message ?? String(err));
-                          }
-                        }}
-                      >
-                        {APPROVAL_POLICY_OPTIONS.map((opt) => {
-                          const disabled = opt.requiresGitIsolation && !p.isGitRepo;
-                          return (
-                            <option key={opt.value} value={opt.value} disabled={disabled}>
-                              审批：{opt.shortLabel}{opt.value === "full_auto" ? "（直接开发使用工作区自动审批）" : ""}
-                              {disabled ? "（仅 Git）" : ""}
-                            </option>
-                          );
-                        })}
-                      </select>
-                      <button
-                        type="button"
-                        className={`chip-toggle ${p.autoRouteEnabled ? "active" : ""}`}
-                        style={{ whiteSpace: "nowrap", flexShrink: 0 }}
-                        aria-pressed={p.autoRouteEnabled}
-                        title="开启后按任务类型在 Codex / AGY / DeepSeek 间自动分流"
-                        onClick={async () => {
-                          setProjectError(null);
-                          try {
-                            await client.updateProject(p.id, { autoRouteEnabled: !p.autoRouteEnabled });
-                            await onChanged();
-                          } catch (err: any) {
-                            setProjectError(err?.message ?? String(err));
-                          }
-                        }}
-                      >
-                        {p.autoRouteEnabled ? "自动分流：开" : "自动分流：关"}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
+              projects.map(p=><ProjectRow key={p.id} p={p} isCurrent={p.id===activeProjectId} client={client}
+                {...{onChanged,onSelectProject,onDeleteProject,setProjectError}} />)
             )}
           </section>
 
@@ -667,5 +497,228 @@ export function SettingsSheet({
         </div>
       </div>
     </>
+  );
+}
+
+function ProjectRow({
+  p,
+  isCurrent,
+  client,
+  onChanged,
+  onSelectProject,
+  onDeleteProject,
+  setProjectError,
+}: Pick<SettingsSheetProps, "client" | "onChanged" | "onSelectProject" | "onDeleteProject"> & {
+  p: Project;
+  isCurrent: boolean;
+  setProjectError: (message: string | null) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [removing, setRemoving] = useState(false);
+  return (
+    <div key={p.id} className="clean-row project-row">
+      <div
+        style={{
+          display: "flex",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: "10px 14px",
+          flexWrap: "wrap",
+          inlineSize: "100%",
+        }}
+      >
+        <div style={{ flex: "1 1 280px", minInlineSize: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span style={{ fontWeight: 600, fontSize: "14px", overflowWrap: "anywhere" }}>{p.name}</span>
+            {isCurrent && (
+              <span className="pill sage" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
+                当前项目
+              </span>
+            )}
+            {p.isGitRepo ? (
+              <span
+                className="pill"
+                title={p.defaultBranch ?? "Git"}
+                style={{
+                  display: "inline-block",
+                  whiteSpace: "nowrap",
+                  flexShrink: 0,
+                  maxInlineSize: "100%",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {p.defaultBranch ?? "Git"}
+              </span>
+            ) : (
+              <span className="pill amber" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
+                普通目录（非 Git）
+              </span>
+            )}
+            <span style={{ fontSize: "12px", color: "var(--ink-muted)", whiteSpace: "nowrap" }}>
+              默认 {friendlyExecutorName(p.defaultExecutorId)}
+            </span>
+          </div>
+          <div
+            className="mono project-path"
+            title={p.rootPath}
+            style={{
+              color: "var(--ink-muted)",
+              lineHeight: 1.45,
+              overflowWrap: "anywhere",
+              wordBreak: "break-word",
+            }}
+          >
+            {p.rootPath}
+          </div>
+          {!p.isGitRepo && p.defaultPermLevel === "worktree_write" && (
+            <div style={{ fontSize: "12px", color: "var(--amber)", marginBlockStart: 2 }}>
+              已开启直接写入原目录（无 Git 分支隔离，同一目录同时仅允许一个可写任务）
+            </div>
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, marginInlineStart: "auto" }}>
+          {!isCurrent && (
+            <button
+              type="button"
+              className="btn"
+              style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+              onClick={() => onSelectProject(p.id)}
+            >
+              切换
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-danger-text"
+            style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+            onClick={() => dialog.current?.showModal()}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+            <span>移除</span>
+          </button>
+          <dialog ref={dialog} className="project-dialog" aria-label="确认移除项目">
+            <h3>移除「{p.name}」？</h3>
+            <p className="mono">{p.rootPath}</p>
+            <p>将解除项目绑定，保留本地目录和文件。</p>
+            <button className="btn" onClick={() => dialog.current?.close()}>
+              取消
+            </button>
+            <button
+              className="btn btn-danger-text"
+              disabled={removing}
+              onClick={async () => {
+                if (removing) return;
+                setRemoving(true);
+                setProjectError(null);
+                try {
+                  await onDeleteProject(p.id);
+                } catch (err) {
+                  setProjectError(String(err));
+                } finally {
+                  dialog.current?.close();
+                  setRemoving(false);
+                }
+              }}
+            >
+              确认移除
+            </button>
+          </dialog>
+        </div>
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", inlineSize: "100%" }}>
+        {p.isGitRepo && (
+          <select
+            className="agent-select"
+            style={{ maxInlineSize: "100%" }}
+            aria-label={`${p.name} 开发模式`}
+            value={p.directAuthorized ? p.defaultDeliveryMode : "disabled"}
+            onChange={async (e) => {
+              const value = e.target.value;
+              setProjectError(null);
+              try {
+                await client.updateProject(p.id, {
+                  directAuthorized: value !== "disabled",
+                  defaultDeliveryMode: value === "direct" ? "direct" : "isolated",
+                });
+                await onChanged();
+              } catch (err: any) {
+                setProjectError(err?.message ?? String(err));
+              }
+            }}
+          >
+            <option value="disabled">仅允许隔离开发</option>
+            <option value="direct">授权写入原目录 · 默认直接开发</option>
+            <option value="isolated">授权写入原目录 · 默认隔离开发</option>
+          </select>
+        )}
+        <select
+          aria-label={`${p.name} 默认审批方式`}
+          className="agent-select"
+          style={{ maxInlineSize: "100%" }}
+          value={p.defaultApprovalPolicy}
+          onChange={async (e) => {
+            setProjectError(null);
+            try {
+              await client.updateProject(p.id, {
+                defaultApprovalPolicy: e.target.value as ApprovalPolicy,
+              });
+              await onChanged();
+            } catch (err: any) {
+              setProjectError(err?.message ?? String(err));
+            }
+          }}
+        >
+          {APPROVAL_POLICY_OPTIONS.map((opt) => {
+            const disabled = opt.requiresGitIsolation && !p.isGitRepo;
+            return (
+              <option key={opt.value} value={opt.value} disabled={disabled}>
+                审批：{opt.shortLabel}
+                {opt.value === "full_auto" ? "（直接开发使用工作区自动审批）" : ""}
+                {disabled ? "（仅 Git）" : ""}
+              </option>
+            );
+          })}
+        </select>
+        <button
+          type="button"
+          className={`chip-toggle ${p.autoRouteEnabled ? "active" : ""}`}
+          style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+          aria-pressed={p.autoRouteEnabled}
+          title="开启后按任务类型在 Codex / AGY / DeepSeek 间自动分流"
+          onClick={async () => {
+            setProjectError(null);
+            try {
+              await client.updateProject(p.id, { autoRouteEnabled: !p.autoRouteEnabled });
+              await onChanged();
+            } catch (err: any) {
+              setProjectError(err?.message ?? String(err));
+            }
+          }}
+        >
+          {p.autoRouteEnabled ? "自动分流：开" : "自动分流：关"}
+        </button>
+        {p.isGitRepo && (
+          <label
+            className="post-check"
+            title="授权执行项目中的类型检查、构建、测试和 test:ui 脚本。脚本拥有本机用户权限，仅对可信项目开启。"
+          >
+            <input
+              type="checkbox"
+              checked={!!p.postVerify}
+              onChange={async (e) => {
+                try {
+                  await client.updateProject(p.id, { postVerify: e.target.checked });
+                  await onChanged();
+                } catch (err) {
+                  setProjectError(String(err));
+                }
+              }}
+            />
+            授权落盘后运行项目检查脚本
+          </label>
+        )}
+      </div>
+    </div>
   );
 }

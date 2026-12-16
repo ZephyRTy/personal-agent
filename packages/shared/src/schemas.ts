@@ -63,6 +63,7 @@ export const ProjectSchema = z.object({
   defaultModel: z.string().nullable().optional(),
   defaultEffort: z.string().nullable().optional(),
   directAuthorized: z.boolean().optional(),
+  postVerify: z.boolean().optional(),
   defaultDeliveryMode: z.enum(["isolated","direct"]).optional(),
   defaultPermLevel: PermissionLevelSchema,
   defaultApprovalPolicy: ApprovalPolicySchema.default("on_request"),
@@ -80,6 +81,7 @@ export const CreateProjectInputSchema = z.object({
   defaultModel: z.string().nullable().optional(),
   defaultEffort: z.string().nullable().optional(),
   directAuthorized: z.boolean().optional(),
+  postVerify: z.boolean().optional(),
   defaultDeliveryMode: z.enum(["isolated","direct"]).optional(),
   defaultPermLevel: PermissionLevelSchema.optional(),
   defaultApprovalPolicy: ApprovalPolicySchema.optional(),
@@ -93,6 +95,7 @@ export const UpdateProjectInputSchema = z.object({
   defaultModel: z.string().nullable().optional(),
   defaultEffort: z.string().nullable().optional(),
   directAuthorized: z.boolean().optional(),
+  postVerify: z.boolean().optional(),
   defaultDeliveryMode: z.enum(["isolated","direct"]).optional(),
   defaultPermLevel: PermissionLevelSchema.optional(),
   defaultApprovalPolicy: ApprovalPolicySchema.optional(),
@@ -112,6 +115,8 @@ export type Delivery = z.infer<typeof DeliverySchema>;
 
 export const TaskSchema = z.object({
   directRoot: z.string().optional(),
+  progress:z.object({summary:z.string(),needsAction:z.boolean(),seq:z.number().optional(),
+    verification:z.string(),kernel:z.boolean(),requirements:z.number()}).optional(),
   latestResult: z.object({ delivery: DeliverySchema.optional(), runId: z.string(), summary: z.string(), error: z.string().nullable(), files: z.array(z.string()) }).optional(),
   dispatchContext: z.object({
     version: z.literal(1),
@@ -212,6 +217,7 @@ export const EventTypeSchema = z.enum([
   "worktree_cleaned",
   "upstream_diagnostic",
   "run_progress",
+  "verification",
 ]);
 export type EventType = z.infer<typeof EventTypeSchema>;
 

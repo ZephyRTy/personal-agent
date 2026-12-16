@@ -1,3 +1,4 @@
+import {fileURLToPath} from 'node:url';
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -299,3 +300,124 @@ for (const mode of ["direct", "isolated"] as const) {
     assert.equal(store.getTask(task.id)?.status,"failed");
   });
 }
+
+for (const mode of ["direct", "isolated"] as const)
+  test("V-01 " + mode + " binds tests to disk after delivery, detects drift and leaves index alone", async (t) => {
+    const { root, temp, git } = fixture(t);
+    const compiler = fileURLToPath(import.meta.resolve("typescript/bin/tsc"));
+    const script = `node "${compiler}" --skipLibCheck --outDir generated sample.ts`;
+    writeFileSync(join(root, "sample.ts"), "const x:number=1");
+    writeFileSync(join(root, "package.json"), JSON.stringify({ scripts: { typecheck: script } }));
+    git("add", "package.json", "sample.ts");
+    git(
+      "-c",
+      "user.email=t@example.com",
+      "-c",
+      "user.name=T",
+      "commit",
+      "-qm",
+      "setup",
+      "--",
+      "package.json",
+      "sample.ts",
+    );
+    const index = git("ls-files", "--stage");
+    const mock = new AgyAcpAdapter();
+    const registry = new ExecutorRegistry();
+    const store = new HarnessStore(join(temp, "sqlite"));
+    t.after(() => store.close());
+    let content = 'const x:number="broken"';
+    mock.startRun = async (req) => {
+      if (mode === "isolated") writeFileSync(join(req.cwd, "sample.ts"), content);
+      return {
+        done: Promise.resolve({
+          stopReason: "completed" as const,
+          summary: mode === "direct" ? change(content, "sample.ts") : "SELF_SCORE_PASS",
+        }),
+        requestCancel() {},
+        confirmStop: async () => ({
+          confirmed: true,
+          cancelSent: false,
+          method: "already_exited" as const,
+          confirmedAt: new Date().toISOString(),
+        }),
+      };
+    };
+    registry.register(mock);
+    const rt = new TaskRuntimeEngine({ dataDir: temp, store, registry });
+    const p = rt.registerProject({
+      name: "v",
+      rootPath: root,
+      scopePartition: "personal",
+      defaultExecutorId: mock.id,
+    });
+    rt.updateProject(p.id, { directAuthorized: true, postVerify: true });
+    execFileSync("npm", ["run", "typecheck", "--", "--noEmit"], { cwd: root });
+    const { task } = await rt.createAndStartTask({
+      projectId: p.id,
+      title: "edit",
+      goal: "edit",
+      deliveryMode: mode,
+    });
+    const cwd = task.directRoot ?? task.worktreePath!;
+    const finish = async (n: number) => {
+      for (let i = 0; i < 150; i++) {
+        const checks = store.verificationHistory(task.id).filter((e) => e.payload.exitCode !== undefined);
+        if (checks.length === n) return checks[0].payload;
+        await wait(50);
+      }
+      assert.fail("missing post-write verification");
+    };
+    assert.equal((await finish(1)).status, "failed");
+    content = "const x:number=2";
+    await rt.handoffOrResumeTask(task.id, { additionalInstruction: "fix" });
+    assert.equal((await finish(2)).status, "verified_pass");
+    assert.equal(store.getTask(task.id)?.status, "ready_for_review");
+    assert.equal(git("ls-files", "--stage"), index);
+    assert.equal(existsSync(join(cwd, "generated")), false);
+    const { shadowReview } = await import("../src/router/acceptance.ts");
+    let turns = 0;
+    await shadowReview(rt, task.id, async (_, data) => {
+      assert.ok(!data.includes("SELF_SCORE_PASS"));
+      return ++turns === 1
+        ? { items: [{ source: "goal", assertion: "截图", manual: true }] }
+        : { findings: [{ item: 1, result: "缺证据", reason: "没有截图" }], suggestions: [] };
+    });
+    assert.equal(turns, 2);
+    writeFileSync(join(cwd, "drift.txt"), "same HEAD");
+    assert.equal(rt.checkSummary(store.getTask(task.id)!), "已失效");
+    assert.equal(store.getTask(task.id)?.status, "ready_for_review");
+  });
+
+for (const action of ["cancel", "pause", "revoke"])
+  test("V-01 stop verification: " + action, async (t) => {
+    const { root, temp } = fixture(t);
+    const store = new HarnessStore(join(temp, "db"));
+    t.after(() => store.close());
+    const registry = new ExecutorRegistry();
+    const adapter = new AgyAcpAdapter();
+    registry.register(adapter);
+    const rt = new TaskRuntimeEngine({ dataDir: temp, store, registry });
+    const p = rt.registerProject({
+      name: "v",
+      rootPath: root,
+      scopePartition: "personal",
+      defaultExecutorId: adapter.id,
+    });
+    const { task } = await rt.createAndStartTask({
+      projectId: p.id,
+      title: "edit",
+      goal: "edit",
+      autoStart: false,
+    });
+    const verifying = rt.verifyTaskSnapshot(task.id, { command: "sleep 60" });
+    assert.ok(store.verificationPid(task.id));
+    if (action === "revoke") rt.updateProject(p.id, { postVerify: false });
+    else if (action === "pause") await rt.pauseTask(task.id);
+    else await rt.cancelTask(task.id);
+    assert.equal((await verifying).verificationStatus, "unverified");
+    assert.equal(store.verificationPid(task.id), null);
+    assert.equal(store.verificationHistory(task.id)[0].payload.stop.confirmed, true);
+    if (action !== "revoke")
+      assert.equal(store.getTask(task.id)?.status, action === "pause" ? "paused" : "cancelled");
+  });

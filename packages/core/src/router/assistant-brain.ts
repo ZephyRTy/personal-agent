@@ -42,6 +42,7 @@ export interface AssistantBrainContext {
 }
 
 export interface AssistantBrain {
+  consult?(instruction:string,data:string,provider:BrainProviderPref,signal:AbortSignal):Promise<unknown>;
   review?(goal: string, answer: string, provider: BrainProviderPref, signal: AbortSignal):
     Promise<{complete:boolean; answer:string} | null>;
   decide(ctx: AssistantBrainContext): Promise<AssistantBrainDecision | null>;
@@ -298,6 +299,14 @@ export class HybridAssistantBrain implements AssistantBrain {
     if (this.agyEnabled) {
       this.agyWarm = new AgyWarmBrainSession(opts.logsDir, opts.agyModel ?? "gemini-4-neon-low");
     }
+  }
+
+  async consult(instruction:string,data:string,provider:BrainProviderPref,signal:AbortSignal) {
+    if(provider!=="agy" && this.directLlm?.isConfigured())
+      return this.directLlm.completeJson(instruction,data,undefined,signal);
+    if(provider!=="direct-llm" && this.agyWarm)
+      return this.agyWarm.askJson(instruction,data,crypto.randomUUID(),signal,45000,true);
+    throw Error("只读复核模型不可用");
   }
 
   async review(goal: string, answer: string, provider: BrainProviderPref, signal: AbortSignal) {

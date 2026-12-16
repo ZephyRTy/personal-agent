@@ -20,6 +20,7 @@
     "dev:candidate": "node scripts/launch-candidate.mjs",
     "build:desktop": "npm --workspace @personal-agent/desktop run build",
     "acceptance": "npm run build:desktop && node scripts/acceptance/run.mjs",
+    "test:ui": "npm run acceptance -- --settings",
     "acceptance:live": "npm run acceptance -- --live",
     "acceptance:all": "node docs/audit/m2-batch.mjs --acceptance"
   },

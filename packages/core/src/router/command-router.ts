@@ -1,3 +1,5 @@
+import {shadowReview} from "./acceptance.ts";
+import {progressQuery} from "../runtime/supervision.ts";
 import {
   CONTEXT_LIMIT,
   DEFAULT_DEEPSEEK_MODEL,
@@ -211,6 +213,13 @@ export class CommandRouter {
         payload:{action:"context_preview",stage:"cancelled",count:shown.payload.count,reason:shown.payload.reason}});
     }
     return true;
+  }
+
+  reviewDelivery(id:string) {
+    const brain=this.brain;
+    if(!brain?.consult) throw Error("未配置只读复核模型");
+    return shadowReview(this.runtime,id,(instruction,data,signal)=>
+      brain.consult!(instruction,data,this.getBrainPreference(),signal));
   }
 
   cancelAssistant(key: string) {
@@ -528,6 +537,45 @@ export class CommandRouter {
         return this.dispatchNewSubagent(input,text,resolvedProject?.id??null,chosen,deriveReadableTitle(text),scopeKey,reqEpoch);
       }
     }
+    if (
+      !input.forceNewTask &&
+      !input.controlAction &&
+      !input.contextSelection &&
+      !input.referenceRunId &&
+      !input.attachments?.length &&
+      !explicitDispatch &&
+      progressQuery(text)
+    ) {
+      let tasks = this.runtime.store
+        .listTasks(resolvedProject ? { projectId: resolvedProject.id } : undefined)
+        .filter((t) => (explicitTaskId ? t.id === explicitTaskId : !["archived", "cancelled"].includes(t.status)));
+      const all = /需要我处理/.test(text);
+      if (!all && !explicitTaskId && tasks.length > 1) {
+        const term = text
+          .replace(/(?:要求|补充|需求)?(?:采用了吗|采纳了吗|是否已采用|送达了吗|排队了吗)[？?。！!\s]*$/, "")
+          .trim();
+        const matches = tasks.filter(
+          (t) => term && this.runtime.store.receipts(t.id).some((r) => String(r.text).includes(term)),
+        );
+        if (matches.length) tasks = matches;
+      }
+      const ambiguous = !all && tasks.length > 1;
+      const rows = tasks.map((t) => ({ t, p: this.runtime.progress(t) })).filter(({ p }) => !all || p.needsAction);
+      const reply = ambiguous
+        ? "请指定要查询的任务。"
+        : rows.map(({ t, p }) => t.title + " · " + p.summary).join("\n\n") ||
+          (all ? "当前范围内没有待处理任务。" : "当前范围内没有匹配的任务。");
+      const res: CommandRouteResult = {
+        action: "direct_reply",
+        executorId: "router",
+        deduplicated: false,
+        reply,
+        evidence: rows.map(({ t, p }) => ({ taskId: t.id, title: t.title, seq: p.seq })),
+      };
+      this.recordRouteDecisionEvent(input, res);
+      this.recordTurn(scopeKey, reqEpoch, text, reply);
+      return res;
+    }
     const manualPreview = /(?:先|让我|我要|请)(?:看|确认|预览)(?:一下)?派发内容/.test(text);
     const references = referencesHistory(text) || (!independentRequest(text) && requestsResult.test(text));
     const explanation = /怎么|为什么|如何|是什么|什么意思|区别|建议|[?？]$/.test(text) &&
@@ -658,6 +706,7 @@ export class CommandRouter {
         return res;
       }
       const out = await this.runtime.appendInstruction(explicitTaskId, {
+        supplementId:input.idempotencyKey,
         attachments:input.attachments,
         text: anchors.cleanText,
         mode: "queue",
@@ -909,6 +958,7 @@ export class CommandRouter {
               return res;
             }
             const out = await this.runtime.appendInstruction(target.id, {
+        supplementId:input.idempotencyKey,
               text: anchors.cleanText,
               mode: "queue",
               executorId: explicitExecutorId,
@@ -1065,6 +1115,7 @@ export class CommandRouter {
       const target = this.resolveRecentSupplementTarget(resolvedProject?.id);
       if (target.kind === "single") {
         const out = await this.runtime.appendInstruction(target.task.id, {
+        supplementId:input.idempotencyKey,
           text: anchors.cleanText,
           mode: "queue",
           executorId: explicitExecutorId,

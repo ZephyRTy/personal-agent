@@ -492,7 +492,33 @@ export class CoreDaemonServer {
 
       // Tasks
       if (method === "GET" && path === "/api/tasks") {
-        sendJson(res, 200, { tasks: this.runtime.store.listTasksWithResults() });
+        sendJson(res, 200, {
+          tasks: this.runtime.store
+            .listTasksWithResults()
+            .map((t) => ({ ...t, progress: this.runtime.progress(t) })),
+        });
+        return;
+      }
+      const receipt = path.match(/^\/api\/tasks\/([^/]+)\/receipt$/);
+      if (method === "POST" && receipt) {
+        const body = (await readJsonBody(req)) as { item: string; requeue: boolean };
+        if (typeof body.item !== "string" || typeof body.requeue !== "boolean")
+          throw Error("缺少补充 ID 或对账结论");
+        this.runtime.store.reconcile(receipt[1], body.item, body.requeue);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      const review = path.match(/^\/api\/tasks\/([^/]+)\/shadow-review$/);
+      if (method === "POST" && review) {
+        sendJson(res, 200, await this.router.reviewDelivery(review[1]));
+        return;
+      }
+      const kernel = path.match(/^\/api\/tasks\/([^/]+)\/kernel$/);
+      if (method === "PATCH" && kernel) {
+        const body = (await readJsonBody(req)) as { enabled?: boolean };
+        if (typeof body.enabled !== "boolean") throw Error("缺少开关");
+        this.runtime.switchKernel(kernel[1], body.enabled);
+        sendJson(res, 200, { enabled: body.enabled });
         return;
       }
       const taskPolicy = path.match(/^\/api\/tasks\/([^/]+)\/policy$/);
@@ -534,13 +560,14 @@ export class CoreDaemonServer {
           return;
         }
         sendJson(res, 200, {
-          task,
+          task:{...task,progress:this.runtime.progress(task)},
           runs: this.runtime.store.listRunsByTask(task.id),
           idlePrompt: this.runtime.getIdlePrompt(task.id),
           approvals: this.runtime.store.listApprovals(task.id),
           snapshots: this.runtime.store.listReviewSnapshots(task.id),
           artifacts: this.runtime.store.listArtifacts(task.id),
           events: this.runtime.store.listEventsByTask(task.id),
+          unknownReceipts:this.runtime.store.receipts(task.id).filter(r=>r.state==="未知"),
           queuedSupplements: this.runtime.getQueuedSupplements(task.id),
           undelivered: this.runtime.inspectTaskUndelivered(task.id),
           recoveryInfo: this.runtime.getTaskRecoveryInfo(task.id),

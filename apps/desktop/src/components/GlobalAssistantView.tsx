@@ -1,3 +1,4 @@
+import {projectLabel} from "../lib/project-label.ts";
 import {FileStrip,useFiles} from "./Attachments.tsx";
 import { useEffect, useRef, useState } from "react";
 import { ContextPreview } from "./ContextPreview.tsx";
@@ -148,7 +149,7 @@ export function GlobalAssistantView({
   useEffect(() => {
     if (!pendingKey) return;
     const escape = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) void stop();
+      if (e.key === "Escape" && !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) void stop();
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
@@ -160,7 +161,7 @@ export function GlobalAssistantView({
   }, [feed]);
 
   const effectiveScope = activeProject && scope === "project" ? "project" : "all";
-  const scopeLabel = effectiveScope === "project" && activeProject ? activeProject.name : "全部项目";
+  const scopeLabel = effectiveScope === "project" && activeProject ? projectLabel(activeProject,projects) : "全部项目";
   const scopedTasks =
     effectiveScope === "project" && activeProject
       ? tasks.filter((t) => t.projectId === activeProject.id)
@@ -308,7 +309,7 @@ export function GlobalAssistantView({
                   className={`scope-segment-btn ${effectiveScope === "project" ? "active" : ""}`}
                   onClick={() => onChangeScope("project")}
                 >
-                  当前项目 · {activeProject.name}
+                  当前项目 · <span title={activeProject.rootPath}>{projectLabel(activeProject,projects)}</span>
                 </button>
                 <button
                   type="button"
@@ -450,6 +451,7 @@ export function GlobalAssistantView({
                             </button>
                           </div>
                         </div>
+                        {liveCreatedTask?.progress && <div className="task-progress">{liveCreatedTask.progress.summary}</div>}
                         {liveCreatedTask?.latestResult && (
                           <section aria-label="子代理最新结果">
                             {liveCreatedTask.latestResult.error && <p role="alert">{liveCreatedTask.latestResult.error}</p>}
@@ -612,7 +614,9 @@ export function GlobalAssistantView({
                       </div>
                     )}
 
-                    {r?.action === "direct_reply" && <MarkdownContent content={r.reply} />}
+                    {r?.action === "direct_reply" && <><MarkdownContent content={r.reply} />
+                      {r.evidence?.map(e=><button type="button" key={e.taskId} className="btn" onClick={()=>onOpenTask(e.taskId)}>
+                        {e.title} · 查看依据 {e.seq?"#"+e.seq:""}</button>)}</>}
                   </div>
                 </div>
               );
@@ -654,6 +658,7 @@ export function GlobalAssistantView({
               向超级助理发消息
             </label>
             <textarea
+              title={effectiveScope==="project"?activeProject?.rootPath:undefined}
               id="global-composer-input"
               className="composer-input"
               rows={2}
@@ -661,7 +666,7 @@ export function GlobalAssistantView({
                 attachedTask
                   ? `补充要求或约束给「${attachedTask.title}」（点上方「取消补充」可发起新任务）…`
                   : effectiveScope === "project" && activeProject
-                    ? `在「${activeProject.name}」内安排新工作、分析需求或控制子代理…`
+                    ? `在「${projectLabel(activeProject,projects)}」内安排新工作、分析需求或控制子代理…`
                     : "跨项目提问、查询进度或通过 @项目名 派发子代理…"
               }
               value={draft}
@@ -677,6 +682,7 @@ export function GlobalAssistantView({
             />
           </div>
 
+          {/(只分析|不改代码|只读|不要修改)/.test(draft) && <div className="composer-context-bar">项目任务仍有写权限。“只分析”由执行器按指令遵守。</div>}
           {projectSupportsIsolation && activeProject && !attachedTask && (
             <div className="composer-context-bar">
               <select className="agent-select" aria-label="本次开发模式" value={deliveryMode}

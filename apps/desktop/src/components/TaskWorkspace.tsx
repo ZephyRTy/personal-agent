@@ -109,6 +109,7 @@ export function TaskWorkspace({
   const [selectedExecutor, setSelectedExecutor] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [selectedEffort, setSelectedEffort] = useState<string>(task.reasoningEffort ?? "");
+  const [reviewing,setReviewing]=useState(false);
   const [appendMode, setAppendMode] = useState<"interrupt" | "queue">("queue");
   const [sending, setSending] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
@@ -161,7 +162,7 @@ export function TaskWorkspace({
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
   const isStopUnconfirmed = recoveryInfo?.kind === "stop_unconfirmed";
   const isWaitingApproval = (task.status === "needs_input" && !detail.idlePrompt) || pendingApprovals.length > 0;
-  const isRunning = task.status === "running" || task.status === "needs_input";
+  const isRunning = task.progress?.verification==="验证中" || task.status === "running" || task.status === "needs_input";
   const isActivelyRunning = task.status === "running" && pendingApprovals.length === 0;
   const isClosed = task.status === "archived" || task.status === "cancelled";
   const dispatchBlocked = isClosed || isStopUnconfirmed;
@@ -329,10 +330,11 @@ export function TaskWorkspace({
   }, [events]);
 
   const uploads=useFiles(task.id,sending);
+  const retry=useRef<{body:string;id:string}|null>(null);
   const handleSendSupplement = async () => {
     const trimmed = draft.trim() || (uploads.files.length ? "请分析所附文件并描述主要内容。" : "");
     if (!trimmed || uploads.loading || sending || dispatchBlocked) return;
-    const effectiveMode = isRunning ? appendMode : "interrupt";
+    const effectiveMode = task.status==="paused"?"queue":isRunning ? appendMode : "interrupt";
     // Optimistically clear draft and append bubble into the thread immediately
     onChangeDraft("");
     setOptimisticMsg({
@@ -342,7 +344,7 @@ export function TaskWorkspace({
     setSending(true);
     setNotice(null);
     try {
-      const out = await client.appendTask(task.id, {
+      const body = {
         addAsConstraint: false,
         attachments:uploads.files.length?uploads.files:undefined,
         text: trimmed,
@@ -350,10 +352,14 @@ export function TaskWorkspace({
         executorId: selectedExecutor || undefined,
         modelId: selectedModel || undefined,
         reasoningEffort: selectedEffort || undefined,
-      });
+      };
+      const fingerprint=JSON.stringify([task.id,body]);
+      if(retry.current?.body!==fingerprint) retry.current={body:fingerprint,id:crypto.randomUUID()};
+      const out=await client.appendTask(task.id,{...body,supplementId:retry.current.id});
+      retry.current=null;
       uploads.reset();
       if (out.queued) {
-        setNotice({ tone: "sage", text: "已排入下一轮，当前步骤完成后会自动按你的补充继续推进。" });
+        setNotice({ tone: "sage", text: out.task.status==="paused"?"已排队，恢复任务后执行。":"已排入下一轮，当前步骤完成后会自动按你的补充继续推进。" });
       } else if ((out.supersededQueuedCount ?? 0) > 0) {
         setNotice({
           tone: "amber",
@@ -385,7 +391,8 @@ export function TaskWorkspace({
       } else {
         setNotice({
           tone: res.verificationStatus === "verified_pass" ? "sage" : "rose",
-          text: friendlyVerificationLabel(res.verificationStatus, res.snapshot?.verificationEvidence),
+          text: task.progress?.verification.includes("失败") ? "存在失败的检查" :
+                    task.progress?.verification==="验证中" ? "验证中" : friendlyVerificationLabel(res.verificationStatus, res.snapshot?.verificationEvidence),
         });
       }
       await onRefresh();
@@ -628,17 +635,28 @@ export function TaskWorkspace({
     <>
       <div className="canvas-top-strip">
         {latestRun?.delivery?.artifactId && (
-          <button className="btn btn-ghost" onClick={async () => {
-            const id = latestRun.delivery!.artifactId!;
-            try { setReport({id, text: (await client.getArtifactContent(id)).content}); }
-            catch { setReport({id, text:"报告不可用，请查看任务回答。"}); }
-          }}>查看原始报告</button>
+          <button
+            className="btn btn-ghost"
+            onClick={async () => {
+              const id = latestRun.delivery!.artifactId!;
+              try {
+                setReport({ id, text: (await client.getArtifactContent(id)).content });
+              } catch {
+                setReport({ id, text: "报告不可用，请查看任务回答。" });
+              }
+            }}
+          >
+            查看原始报告
+          </button>
         )}
-        {report && report.id === latestRun?.delivery?.artifactId &&
-          <dialog open style={{zIndex:10, maxWidth:"80%", maxHeight:"70vh", overflow:"auto"}}>
-            <button className="btn" onClick={() => setReport(null)}>关闭报告</button>
-            <pre style={{whiteSpace:"pre-wrap"}}>{report.text}</pre>
-          </dialog>}
+        {report && report.id === latestRun?.delivery?.artifactId && (
+          <dialog open style={{ zIndex: 10, maxWidth: "80%", maxHeight: "70vh", overflow: "auto" }}>
+            <button className="btn" onClick={() => setReport(null)}>
+              关闭报告
+            </button>
+            <pre style={{ whiteSpace: "pre-wrap" }}>{report.text}</pre>
+          </dialog>
+        )}
         <div className="canvas-top-actions">
           {(isRunning || ["paused", "queued", "rate_limited"].includes(task.status)) && (
             <button type="button" className="btn" disabled={stopping || isStopUnconfirmed}
@@ -692,7 +710,7 @@ export function TaskWorkspace({
                     }}
                   >
                     <Pause size={14} aria-hidden="true" />
-                    <span>暂停子代理</span>
+                    <span>{task.progress?.verification === "验证中" ? "暂停校验" : "暂停子代理"}</span>
                   </button>
                 ) : (
                   !dispatchBlocked && (
@@ -831,6 +849,118 @@ export function TaskWorkspace({
             <FileStrip files={detail.attachments}/>
             <div className="doc-title-row">
               <h1 className="doc-title">{task.title}</h1>
+              {task.progress && (
+                <div className="task-progress">
+                  {task.status === "paused" &&
+                    !task.activeRunId &&
+                    detail.unknownReceipts?.map((item) => (
+                      <div key={item.id}>
+                        请核对「{item.text}」是否已送达
+                        {[false, true].map((requeue) => (
+                          <button
+                            className="btn"
+                            key={String(requeue)}
+                            onClick={async () => {
+                              try {
+                                await client.reconcile(task.id, item.id, requeue);
+                                await onRefresh();
+                              } catch (err) {
+                                setNotice({ tone: "rose", text: String(err) });
+                              }
+                            }}
+                          >
+                            {requeue ? "未送达，重新排队" : "已送达，不重发"}
+                          </button>
+                        ))}
+                      </div>
+                    ))}
+                  <div>
+                    需求 v{task.progress.requirements} · {task.progress.summary}
+                  </div>
+                  {["paused", "ready_for_review", "failed"].includes(task.status) && !task.activeRunId && (
+                    <button
+                      className="btn btn-ghost"
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await client.switchKernel(task.id, !task.progress?.kernel);
+                          await onRefresh();
+                        } catch (err) {
+                          setNotice({ tone: "rose", text: String(err) });
+                        }
+                      }}
+                    >
+                      {task.progress.kernel ? "切回默认调度" : "试用 TaskKernel 调度"}
+                    </button>
+                  )}
+                  {task.status === "ready_for_review" && (task.directRoot || task.worktreePath) && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      disabled={reviewing}
+                      title="将需求、文本附件、AGENTS.md、变更清单和检查摘要交给已配置的主脑。仅供参考，不改变验收结果。"
+                      onClick={async () => {
+                        setReviewing(true);
+                        try {
+                          const { checklist, review } = await client.reviewDelivery(task.id);
+                          const lines = review.findings.map((f) => {
+                            const i = checklist.items[f.item - 1];
+                            return (
+                              i.source +
+                              " · " +
+                              i.assertion +
+                              " · " +
+                              (i.manual ? "人工判断" : f.result) +
+                              " · " +
+                              f.reason
+                            );
+                          });
+                          setNotice({
+                            tone: "amber",
+                            text: [
+                              "旁路复核意见（仅供参考）",
+                              ...lines,
+                              ...review.suggestions.map((s) => "建议 · " + s),
+                            ].join("\n"),
+                          });
+                        } catch (err) {
+                          setNotice({ tone: "rose", text: String(err) });
+                        } finally {
+                          setReviewing(false);
+                        }
+                      }}
+                    >
+                      {reviewing ? "复核中…" : "请主脑独立复核"}
+                    </button>
+                  )}
+                  <details>
+                    <summary>查看进度与校验依据</summary>
+                    {events
+                      .filter((e) =>
+                        [
+                          "verification",
+                          "run_progress",
+                          "approval_requested",
+                          "run_started",
+                          "run_finished",
+                          "task_supplemented",
+                        ].includes(e.eventType),
+                      )
+                      .slice(-30)
+                      .reverse()
+                      .map((e) => (
+                        <div key={e.seq}>
+                          #{e.seq} · {e.createdAt} ·{" "}
+                          {e.eventType === "verification"
+                            ? [e.payload.command, e.payload.status, e.payload.reason, e.payload.artifactId]
+                                .filter(Boolean)
+                                .join(" · ")
+                            : friendlyEventSummary(e.eventType, e.payload)}
+                        </div>
+                      ))}
+                  </details>
+                </div>
+              )}
             </div>
             <div className="doc-meta-line">
               <span>项目 {project?.name ?? "全局"}</span>
@@ -1145,20 +1275,26 @@ export function TaskWorkspace({
                   className={`pill ${
                     snapshotStale
                       ? "amber"
-                      : latestSnapshot?.verificationStatus === "verified_pass"
-                        ? "sage"
-                        : latestSnapshot?.verificationStatus === "failed"
-                          ? "rose"
-                          : ""
+                      : task.progress?.verification.includes("失败")
+                        ? "rose"
+                        : latestSnapshot?.verificationStatus === "verified_pass"
+                          ? "sage"
+                          : latestSnapshot?.verificationStatus === "failed"
+                            ? "rose"
+                            : ""
                   }`}
                 >
                   {snapshotStale
                     ? "历史验证（改动已变化，需复验）"
-                    : friendlyVerificationLabel(
-                        latestSnapshot?.verificationStatus ?? "unverified",
-                        latestSnapshot?.verificationEvidence,
-                        latestSnapshot?.executorSelfReport
-                      )}
+                    : task.progress?.verification.includes("失败")
+                      ? "存在失败的检查"
+                      : task.progress?.verification === "验证中"
+                        ? "验证中"
+                        : friendlyVerificationLabel(
+                            latestSnapshot?.verificationStatus ?? "unverified",
+                            latestSnapshot?.verificationEvidence,
+                            latestSnapshot?.executorSelfReport,
+                          )}
                 </span>
               </div>
               <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
@@ -1187,47 +1323,96 @@ export function TaskWorkspace({
             </section>
           )}
 
-          {task.directRoot && <section aria-label="直接开发交付" style={{padding:12,maxHeight:"35vh",overflow:"auto"}}>
-            <div>直接开发 · {task.directRoot} · {task.targetBranch}</div>
-            {detail.directChanges?.interrupted && <strong>写入中断，请人工核对文件和恢复记录</strong>}
-            {detail.directChanges?.edits.map(e=><details key={e.path}>
-              <summary>{e.path} · 查看本次差异</summary>
-              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12}}>
-                <pre style={{overflow:"auto"}}>修改前{"\n"}{e.before??"（新文件）"}</pre>
-                <pre style={{overflow:"auto"}}>修改后{"\n"}{e.after}</pre>
+          {task.directRoot && (
+            <section aria-label="直接开发交付" style={{ padding: 12, maxHeight: "35vh", overflow: "auto" }}>
+              <div>
+                直接开发 · {task.directRoot} · {task.targetBranch}
               </div>
-            </details>)}
-            <div className="delivery-bar-actions">
-              <span>{detail.directChanges?.verification==="verified_pass"?"校验通过":detail.directChanges?.verification==="failed"?"校验失败":"未校验"}</span>
-              {!isRunning && !isStopUnconfirmed && task.status!=="archived" && <>
-                <button className="btn" disabled={verifying} onClick={()=>void handleVerify()}>运行校验</button>
-                <button className="btn" disabled={verifying || !detail.directChanges?.edits.length} onClick={async()=>{
-                  if (!window.confirm("撤销本任务的全部改动？如有外部修改将停止。")) return;
-                  try {await client.undoDirect(task.id); await onRefresh();} catch(err){setNotice({tone:"amber",text:String(err)});}
-                }}>撤销本次改动</button>
-                {task.status==="ready_for_review" && <button className="btn btn-primary" disabled={verifying} onClick={()=>void handleComplete()}>完成任务并保留文件</button>}
-              </>}
-            </div>
-          </section>}
-          {/* Zero-file-diff completion bar (read-only tasks OR writable tasks that produced no code edits) */}
-          {(task.status === "ready_for_review" || task.status === "answered") && !task.directRoot && !hasFileChanges && (
-            <section className="delivery-bar neutral" aria-label="无代码改动收尾">
-              <div className="delivery-bar-text">
-                <CheckCircle2 size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
-                <span>{task.status === "answered" ? "分析完成，可继续补充修改要求。" : "本轮未产生代码文件改动，确认结果无误后可直接归档，或继续补充指令"}</span>
-              </div>
+              {detail.directChanges?.interrupted && <strong>写入中断，请人工核对文件和恢复记录</strong>}
+              {detail.directChanges?.edits.map((e) => (
+                <details key={e.path}>
+                  <summary>{e.path} · 查看本次差异</summary>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                    <pre style={{ overflow: "auto" }}>
+                      修改前{"\n"}
+                      {e.before ?? "（新文件）"}
+                    </pre>
+                    <pre style={{ overflow: "auto" }}>
+                      修改后{"\n"}
+                      {e.after}
+                    </pre>
+                  </div>
+                </details>
+              ))}
               <div className="delivery-bar-actions">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={merging}
-                  onClick={() => void handleComplete()}
-                >
-                  标为已完成
-                </button>
+                <span>
+                  {detail.directChanges?.verification === "stale"
+                    ? "校验已失效"
+                    : detail.directChanges?.verification === "verified_pass"
+                      ? "校验通过"
+                      : detail.directChanges?.verification === "failed"
+                        ? "校验失败"
+                        : "未校验"}
+                </span>
+                {!isRunning && !isStopUnconfirmed && task.status !== "archived" && (
+                  <>
+                    <button className="btn" disabled={verifying} onClick={() => void handleVerify()}>
+                      运行校验
+                    </button>
+                    <button
+                      className="btn"
+                      disabled={verifying || !detail.directChanges?.edits.length}
+                      onClick={async () => {
+                        if (!window.confirm("撤销本任务的全部改动？如有外部修改将停止。")) return;
+                        try {
+                          await client.undoDirect(task.id);
+                          await onRefresh();
+                        } catch (err) {
+                          setNotice({ tone: "amber", text: String(err) });
+                        }
+                      }}
+                    >
+                      撤销本次改动
+                    </button>
+                    {task.status === "ready_for_review" && (
+                      <button
+                        className="btn btn-primary"
+                        disabled={verifying}
+                        onClick={() => void handleComplete()}
+                      >
+                        完成任务并保留文件
+                      </button>
+                    )}
+                  </>
+                )}
               </div>
             </section>
           )}
+          {/* Zero-file-diff completion bar (read-only tasks OR writable tasks that produced no code edits) */}
+          {(task.status === "ready_for_review" || task.status === "answered") &&
+            !task.directRoot &&
+            !hasFileChanges && (
+              <section className="delivery-bar neutral" aria-label="无代码改动收尾">
+                <div className="delivery-bar-text">
+                  <CheckCircle2 size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
+                  <span>
+                    {task.status === "answered"
+                      ? "分析完成，可继续补充修改要求。"
+                      : "本轮未产生代码文件改动，确认结果无误后可直接归档，或继续补充指令"}
+                  </span>
+                </div>
+                <div className="delivery-bar-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={merging}
+                    onClick={() => void handleComplete()}
+                  >
+                    标为已完成
+                  </button>
+                </div>
+              </section>
+            )}
 
           {verifyLog && (
             <details open={latestSnapshot?.verificationStatus === "failed"} className="process-drawer-box">
@@ -1240,7 +1425,7 @@ export function TaskWorkspace({
 
           {notice && (
             <div className={`delivery-bar ${notice.tone === "sage" ? "" : notice.tone}`} role="status">
-              <span style={{ fontSize: "13.5px" }}>{notice.text}</span>
+              <span style={{ fontSize: "13.5px", whiteSpace: "pre-wrap" }}>{notice.text}</span>
               {notice.tone !== "sage" && task.worktreePath && (
                 <button type="button" className="btn" onClick={() => void handleOpenIde()}>
                   在 IDE 打开
@@ -1505,10 +1690,14 @@ export function TaskWorkspace({
       <footer className="composer-dock">
         <div className="composer-box" {...uploads.handlers}>
           {uploads.strip}
+          {/(只分析|不改代码|只读|不要修改)/.test(draft) && (
+            <div className="composer-context-bar">执行器仍有写权限，请核对文件改动。</div>
+          )}
           {isRunning && appendMode === "interrupt" && queuedSupplements.length > 0 && (
             <div className="composer-context-bar" style={{ background: "var(--amber-bg)", borderColor: "var(--amber-border)", color: "var(--amber)" }}>
               <span>
-                注意：当前有 {queuedSupplements.length} 条已排队补充，使用「立即插话」将暂停当前步骤并替换旧排队项；改选「排入下一轮」可保留队列。
+                注意：当前有 {queuedSupplements.length}{" "}
+                条已排队补充，使用「立即插话」将暂停当前步骤并替换旧排队项；改选「排入下一轮」可保留队列。
               </span>
             </div>
           )}
@@ -1526,11 +1715,13 @@ export function TaskWorkspace({
                   ? "正在确认上轮进程是否已停止，请先在上方点击「重新检查」释放写锁后再继续…"
                   : isClosed
                     ? "该任务已归档或已取消；如需基于最新代码继续演进，请在「超级助理」中发起新任务"
-                    : isRunning
-                      ? appendMode === "queue"
-                        ? "排入下一轮补充说明（本轮完成后自动执行，不打断当前进度）…"
-                        : "立即插话补充约束或纠偏（会暂停当前步并替换旧排队项）…"
-                      : "向当前子代理追加新要求、补充约束或切换助理继续…"
+                    : task.status === "paused"
+                      ? "已暂停，补充将排队，恢复后执行…"
+                      : isRunning
+                        ? appendMode === "queue"
+                          ? "排入下一轮补充说明（本轮完成后自动执行，不打断当前进度）…"
+                          : "立即插话补充约束或纠偏（会暂停当前步并替换旧排队项）…"
+                        : "向当前子代理追加新要求、补充约束或切换助理继续…"
               }
               value={draft}
               onChange={(e) => onChangeDraft(e.target.value)}
@@ -1573,7 +1764,6 @@ export function TaskWorkspace({
                   </button>
                 </div>
               )}
-
             </div>
 
             <div className="composer-tools">
@@ -1692,7 +1882,8 @@ export function TaskWorkspace({
             </div>
             <div className="modal-body" style={{ fontSize: "13.5px", color: "var(--ink-secondary)", lineHeight: 1.65 }}>
               <p style={{ margin: 0 }}>
-                开启后，后续运行将直接透传 CLI 在 <strong>Git 独立分支沙箱</strong> 内跳过工具审批，不再逐条弹窗确认。
+                开启后，后续运行将直接透传 CLI 在 <strong>Git 独立分支沙箱</strong>{" "}
+                内跳过工具审批，不再逐条弹窗确认。
               </p>
               <p style={{ margin: 0 }}>
                 仅影响后续新发起的运行与审批，待处理审批仍需手动处理。日常开发建议优先使用「工作区自动审批」。

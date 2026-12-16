@@ -23,9 +23,10 @@ import {
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const live = process.argv.includes("--live");
-if (process.argv.slice(2).some((x) => x !== "--live"))
-  throw Error("Usage: npm run acceptance [-- --live]");
-const mode = live ? "live" : "fixture";
+const settingsOnly=process.argv.includes("--settings");
+if ((live && settingsOnly) || process.argv.slice(2).some(x=>!["--live","--settings"].includes(x)))
+  throw Error("Usage: npm run acceptance [-- --live|--settings]");
+const mode = settingsOnly?"settings":live ? "live" : "fixture";
 const id =
   mode +
   "-" +
@@ -51,8 +52,8 @@ const report = {
   status: "RUNNING",
   started: new Date().toISOString(),
   node: process.version,
-  commit: git(root, "rev-parse", "HEAD"),
-  dirty: !!git(root, "status", "--porcelain"),
+  commit: existsSync(join(root,".git"))?git(root, "rev-parse", "HEAD"):"copy",
+  dirty: existsSync(join(root,".git")) && !!git(root, "status", "--porcelain"),
   steps: [],
   runs: [],
 };
@@ -460,7 +461,19 @@ async function checkContext(project) {
     const report = await api("/api/artifacts/" + r.delivery.artifactId + "/content");
     check(report.content === answer.trim(), "archived answer mismatch");
     await send("等待中止，不要派发任务");
-    await page.getByRole("button", {name:"停止生成"}).click();
+    const stopButton = page.getByRole("button", { name: "停止生成" });
+    await stopButton.waitFor();
+    await page.locator(".model-picker-trigger").click();
+    const picker = page.getByRole("dialog", { name: "选择模型与思考强度" });
+    await picker.waitFor();
+    await page.evaluate(() =>
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true })),
+    );
+    check(await picker.isVisible(), "input method closed picker");
+    await page.keyboard.press("Escape");
+    await picker.waitFor({ state: "hidden" });
+    check(await stopButton.isVisible(), "first Esc stopped reply");
+    await page.keyboard.press("Escape");
     await page.getByText("已中止本轮生成，未派发任务。").waitFor({timeout:10000});
     await send("刚才说的是什么？");
     await page.getByText("已在主对话回答", {exact:true}).last().waitFor({timeout:10000});
@@ -570,6 +583,7 @@ async function run() {
   check(p?.rootPath === repo && p.isGitRepo, "project registration");
   await shot("01-project");
   record("registered temporary Git project via UI");
+  if(settingsOnly) return checkSettings(p);
   await checkContext(p);
   step = "dispatch";
   const autoLabel = await page.locator('[aria-label="权限审批方式"] option[value="auto_workspace"]').textContent();
@@ -867,6 +881,157 @@ async function run() {
     await shot("06-attachments");
     record("paste, drop, preview, remove, picker, task supplement and reload");
   }
+}
+async function checkSettings(p) {
+  step = "settings";
+  const settings = () => page.getByRole("button", { name: "设置", exact: true }).click();
+  await settings();
+  const section = page.locator(".clean-section").filter({ hasText: "已添加的本地项目" });
+  const row = section.locator(".clean-row").filter({ hasText: "Acceptance" });
+  const other = join(temp, "候选版验收样例");
+  mkdirSync(other);
+  git(other, "init", "-b", "feature/" + "branch".repeat(15));
+  git(other, "-c", "user.email=test@local", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "test");
+  await app.evaluate(({ dialog }, dir) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] });
+  }, other);
+  await section.getByText("添加目录", { exact: true }).click();
+  await until("add", async () => (await api("/api/projects")).projects.length === 2);
+  await settings();
+  await section.getByText("候选版验收样例", { exact: true }).waitFor();
+  const delivery = page.getByLabel("Acceptance 开发模式", { exact: true });
+  const policy = page.getByLabel("Acceptance 默认审批方式", { exact: true });
+  const project = async () => (await api("/api/projects")).projects.find((x) => x.id === p.id);
+  await delivery.selectOption("direct");
+  await until("mode", async () => (await project()).defaultDeliveryMode === "direct");
+  await policy.selectOption("auto_workspace");
+  await until("approval", async () => (await project()).defaultApprovalPolicy === "auto_workspace");
+  const toggle = row.locator(".chip-toggle");
+  const old = (await project()).autoRouteEnabled;
+  await toggle.click();
+  await until("toggle", async () => (await project()).autoRouteEnabled !== old);
+  await page.reload();
+  await page.locator(".project-switcher-name", { hasText: "候选版验收样例" }).waitFor();
+  await settings();
+  check(
+    (await delivery.inputValue()) === "direct" &&
+      (await policy.inputValue()) === "auto_workspace" &&
+      (await project()).autoRouteEnabled !== old,
+    "settings lost after reload",
+  );
+  record("add, mode, policy, routing, persistence");
+  async function snap(width, height, zoom, label) {
+    await app.evaluate(
+      ({ BrowserWindow }, [w, h, z]) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        win.setSize(w, h);
+        win.webContents.setZoomFactor(z);
+      },
+      [width, height, zoom],
+    );
+    await sleep(350);
+    await section.evaluate((el) => el.scrollIntoView({ block: "start" }));
+    await sleep(250);
+    const measure = () =>
+      section.evaluate((s) => {
+        const controls = [...s.querySelectorAll("select,button")].filter((e) => e.offsetWidth);
+        const bad = controls
+          .filter((e) => {
+            const r = e.getBoundingClientRect();
+            return (
+              r.left < 0 ||
+              r.right > innerWidth + 1 ||
+              (r.y >= 0 &&
+                r.bottom < innerHeight &&
+                !e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)) &&
+                e.closest(".project-row")?.getBoundingClientRect().top >= 0)
+            );
+          })
+          .map((e) => e.innerText);
+        const vertical = [...s.querySelectorAll(".project-path")].some((e) => e.clientWidth < 120);
+        const add = controls.find((e) => e.innerText.includes("添加目录"));
+        return {
+          width: s.clientWidth,
+          overflow: s.scrollWidth - s.clientWidth,
+          vertical,
+          bad,
+          addHeight: add?.offsetHeight,
+          controls: controls.map((e) => [e.offsetWidth, e.offsetHeight]),
+        };
+      });
+    const bytes = await app.evaluate(async ({ BrowserWindow }) =>
+      (await BrowserWindow.getAllWindows()[0].webContents.capturePage()).toPNG().toString("base64"),
+    );
+    writeFileSync(join(out, label + ".png"), Buffer.from(bytes, "base64"));
+    const m = await measure();
+    record(label, { width, height, zoom, ...m, sha256: digest(Buffer.from(bytes, "base64")) });
+    check(m.overflow <= 1 && !m.vertical && !m.bad.length && m.addHeight <= 45, label + " " + JSON.stringify(m));
+    if (label === "minimum") {
+      const style = await page.addStyleTag({ content: ".project-path{width:12px!important}" });
+      check((await measure()).vertical, "negative layout fixture passed");
+      await style.evaluate((e) => e.remove());
+    }
+  }
+  await snap(1320, 870, 1, "normal");
+  await snap(1020, 660, 1, "minimum");
+  await snap(1020, 660, 1.25, "zoom");
+  await snap(1020, 660, 1.5, "large");
+  await snap(1020, 660, 1, "restored");
+  await section.getByText("切换", { exact: true }).click();
+  await settings();
+  await row.locator(".pill.sage").waitFor();
+  record("switch");
+  const long = join(temp, "超长项目名称用于布局回归测试-" + "project".repeat(13));
+  mkdirSync(long);
+  await app.evaluate(({ dialog }, dir) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] });
+  }, long);
+  await section.getByText("添加目录", { exact: true }).click();
+  await until("long path", async () => (await api("/api/projects")).projects.length === 3);
+  await settings();
+  await snap(1020, 660, 1, "long");
+  await snap(1320, 900, 1, "longWide");
+  await row.getByRole("button", { name: "移除", exact: true }).click();
+  await page.keyboard.press("Escape");
+  check(!!(await project()), "Esc removed project");
+  await row.getByRole("button", { name: "移除", exact: true }).click();
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  check(!!(await project()), "cancel removed project");
+  await row.getByRole("button", { name: "移除", exact: true }).click();
+  await page.getByRole("button", { name: "确认移除", exact: true }).click();
+  await until("remove sample", async () => !(await project()), 3000);
+  check(existsSync(join(repo, "guard.txt")), "fixture lost");
+  record("Esc, cancel, confirmed removal, local files retained");
+  for (const dir of ["north", "south"]) {
+    const path = join(temp, dir, "same");
+    mkdirSync(path, { recursive: true });
+    git(path, "init", "-b", "main");
+    git(path, "-c", "user.email=test@local", "-c", "user.name=Test", "commit", "--allow-empty", "-m", "test");
+    await app.evaluate(({ dialog }, dir) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] });
+    }, path);
+    await section.getByText("添加目录", { exact: true }).click();
+    await page.locator(".project-switcher-name", { hasText: "same" }).waitFor();
+    await page.locator("#global-composer-input").fill("draft-" + dir);
+    if (dir === "north") await settings();
+  }
+  for (const dir of ["north", "south"]) {
+    const path = join(temp, dir, "same");
+    await page.locator(".project-switcher-name").click();
+    await page.getByRole("option", { name: "same · " + dir }).click();
+    await until(
+      "draft " + dir,
+      async () => (await page.locator("#global-composer-input").inputValue()) === "draft-" + dir,
+    );
+    const current = (await api("/api/projects")).projects.find((p) => p.rootPath === path);
+    const request = page.waitForRequest((r) => r.method() === "POST" && r.postData()?.includes("进度如何"));
+    await page.locator("#global-composer-input").fill("进度如何");
+    await page.locator('[aria-label="发送"]').click();
+    check((await request).postDataJSON().projectId === current.id, "wrong same-name project");
+    await page.getByText("当前范围内没有匹配的任务。", { exact: true }).first().waitFor();
+  }
+  check(!(await api("/api/tasks")).tasks.length, "query dispatched a task");
+  record("same-name path, draft, request ID and read-only query");
 }
 async function cleanup() {
   try {

@@ -221,6 +221,19 @@ export class HarnessDatabase {
     ensureColumn("runs", "delivery_json", "TEXT");
     ensureColumn("runs", "perm_level", "TEXT");
     ensureColumn("queued_supplements", "reasoning_effort", "TEXT");
+    ensureColumn("projects", "post_verify", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("tasks", "verify_pid", "INTEGER");
+    ensureColumn("tasks", "control_epoch", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("tasks", "stop_intent", "TEXT");
+    ensureColumn("tasks", "state_version", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("tasks", "requirement_version", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn("tasks", "kernel", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("queued_supplements", "claimed_run", "TEXT");
+    ensureColumn("queued_supplements", "adoption_seq", "INTEGER");
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS task_revision AFTER UPDATE ON tasks
+      WHEN NEW.state_version=OLD.state_version BEGIN
+        UPDATE tasks SET state_version=OLD.state_version+1 WHERE id=NEW.id;
+      END;`);
     ensureColumn("queued_supplements", "approval_policy", "TEXT");
   }
 

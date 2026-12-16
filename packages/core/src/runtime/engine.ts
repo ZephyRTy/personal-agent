@@ -1,7 +1,10 @@
+import {createHash,randomUUID} from "node:crypto";
+import {supervise} from "./supervision.ts";
+import {decide,type DecisionInput} from "./kernel.ts";
 import {checkFiles,combine,withFiles} from "./attachments.ts";
 import type { Attachment } from "@personal-agent/shared";
 import * as direct from "./direct.ts";
-import { execFile } from "node:child_process";
+import {manifest,checkout,executeCheck,redact,collectScreenshots} from "./verification.ts";
 import { lstatSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import {
@@ -159,11 +162,40 @@ export function isAnalysisRequest(text: string): boolean {
 
 
 export class TaskRuntimeEngine {
-  private directFile(id:string) { return join(this.artifactsDir,id,"changes.json"); }
-  directChanges(id:string) {
+  progress(task: Task) {
+    return supervise(this.store, task, this.checkSummary(task));
+  }
+
+  switchKernel(id: string, enabled: boolean) {
+    this.assertNoUnconfirmedRun(id, "switch");
+    if (this.inflightTaskResumes.has(id)) throw Error("任务正在恢复");
+    this.store.switchKernel(id, enabled);
+    this.store.publish({
+      taskId: id,
+      eventType: "upstream_diagnostic",
+      payload: { kind: "kernel_switch", enabled },
+    });
+  }
+
+  private directFile(id: string) {
+    return join(this.artifactsDir, id, "changes.json");
+  }
+  directChanges(id: string) {
     if (!this.store.getTask(id)?.directRoot || !existsSync(this.directFile(id))) return;
-    const {edits, pending, verification}=direct.loadJournal(this.directFile(id));
-    return {edits:pending ? [...edits,...pending] : edits, interrupted:!!pending, verification};
+    const { edits, pending, verification } = direct.loadJournal(this.directFile(id));
+    const status = this.checkSummary(this.store.getTask(id)!);
+    return {
+      edits: pending ? [...edits, ...pending] : edits,
+      interrupted: !!pending,
+      verification:
+        status === "已失效"
+          ? "stale"
+          : status.includes("失败")
+            ? "failed"
+            : status.includes("通过")
+              ? verification
+              : "unverified",
+    };
   }
   undoDirect(id:string) {
     const task=this.store.getTask(id);
@@ -200,6 +232,8 @@ export class TaskRuntimeEngine {
   public readonly scratchReadOnlyDir: string;
 
   private activeRuns = new Map<string, ActiveRunContext>(); // keyed by taskId (covers both starting & running)
+  private checkControllers = new Map<string, AbortController>();
+  private checkCompletion = new Map<string, Promise<void>>();
   private verifyingTasks = new Set<string>(); // WP-05 (D2): mutually exclude dispatch/apply/merge/clean while independent verification runs
   private inflightHandoffs = new Map<
     string,
@@ -453,6 +487,8 @@ export class TaskRuntimeEngine {
   revokeTaskAllowPatterns(taskId: string, patternKey?: string): string[] {
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
+    this.store.invalidateControl(taskId);
+    this.checkControllers.get(taskId)?.abort();
     const existing = this.taskAllowPatterns.get(taskId);
     if (existing) {
       if (patternKey) {
@@ -485,6 +521,7 @@ export class TaskRuntimeEngine {
     const snapshots = this.store.listReviewSnapshots(taskId);
     const latest = snapshots[0];
     if (!latest || latest.verificationStatus === "unverified") return false;
+    if (this.checkSummary(task) === "已失效") return true;
     try {
       const live = this.worktrees.captureCandidateSnapshot(this.getWorktreeRef(task));
       return live.candidateTreeHash !== latest.candidateTreeHash ||
@@ -617,6 +654,11 @@ export class TaskRuntimeEngine {
    * Refuses any workspace mutation, cleanup, apply, merge, or re-dispatch while stop is unconfirmed.
    */
   private assertNoUnconfirmedRun(taskId: string, operation: string): void {
+    const pid = this.store.verificationPid(taskId);
+    if (pid && !this.verifyingTasks.has(taskId)) {
+      if (isProcessGroupAlive(pid)) throw Error("校验进程尚未退出");
+      this.store.verificationPid(taskId, null);
+    }
     if (this.verifyingTasks.has(taskId)) {
       throw new Error(`Cannot ${operation} task ${taskId} while independent verification is running`);
     }
@@ -744,6 +786,12 @@ export class TaskRuntimeEngine {
         );
       }
     }
+    if (patch.postVerify === false || patch.directAuthorized === false || patch.defaultApprovalPolicy) {
+      for (const task of this.store.listTasks({ projectId })) {
+        if (task.activeRunId || this.checkControllers.has(task.id)) this.store.invalidateControl(task.id);
+        this.checkControllers.get(task.id)?.abort();
+      }
+    }
     return this.store.updateProject(projectId, { ...patch, defaultPermLevel: "worktree_write" });
   }
 
@@ -766,6 +814,10 @@ export class TaskRuntimeEngine {
       err.currentPolicy = activeCtx.approvalPolicy;
       err.targetPolicy = policy;
       throw err;
+    }
+    if (task.approvalPolicy !== policy && this.checkControllers.has(taskId)) {
+      this.store.invalidateControl(taskId);
+      this.checkControllers.get(taskId)?.abort();
     }
     const updated = this.store.updateTaskBrief(taskId, { approvalPolicy: policy });
     if (activeCtx) {
@@ -1039,8 +1091,9 @@ export class TaskRuntimeEngine {
       executorId: string;
       modelId?: string | null;
       reasoningEffort?: string | null;
-      attachments?:Attachment[];
-      fileQueueIds?:string[];
+      attachments?: Attachment[];
+      fileQueueIds?: string[];
+      epoch?: number;
       turnInstruction?: string;
       prompt: string;
       resumeSessionId?: string | null;
@@ -1178,7 +1231,9 @@ export class TaskRuntimeEngine {
     if(images.length && model?.acceptsImages===false) throw Error("所选模型不支持图片，请切换支持视觉输入的模型");
     const prompt=withFiles(opts.prompt,files);
     const started = this.store.startRun(taskId, {
-      attachments:opts.attachments,
+      claims: opts.fileQueueIds,
+      epoch: opts.epoch,
+      attachments: opts.attachments,
       executorId: adapter.id,
       modelId: resolvedWire.wireModelId,
       reasoningEffort: resolvedWire.wireEffort ?? (adapter.id === "agy-acp" ? requestedEffort : null),
@@ -1189,6 +1244,7 @@ export class TaskRuntimeEngine {
       permLevel: effectivePermLevel,
     });
     const run = started.run;
+    const dispatchEpoch = this.store.coordination(taskId).epoch;
 
     const pendingApprovalResolvers = new Map<string, (outcome: PermissionOutcome) => void>();
     let resolveStartFinished!: () => void;
@@ -1229,14 +1285,35 @@ export class TaskRuntimeEngine {
         approvalPolicy: effectiveApprovalPolicy,
         resumeSessionId: isDirect ? undefined : opts.resumeSessionId,
         logFilePath,
+        supplementIds: opts.fileQueueIds,
+        onAdopted: (ids, reference) => this.store.recordAdoption(run.id, ids, reference),
         onRuntimeInfo: (info) => {
           if (typeof info.pid === "number") ctx.observedPid = info.pid;
           this.store.updateRunRuntimeInfo(run.id, info);
         },
         onStream: (ev) => {
+          if (ctx.stopRequested || this.activeRuns.get(taskId) !== ctx) return;
+          if (ev.channel === "tool_call" || ev.channel === "tool_update") {
+            this.store.publish({
+              taskId,
+              runId: run.id,
+              eventType: "run_progress",
+              payload: {
+                text: redact(
+                  String(ev.data.title ?? ev.data.toolName ?? ev.data.name ?? "工具执行") +
+                    " " +
+                    String(ev.data.status ?? ""),
+                ).slice(0, 150),
+                channel: ev.channel,
+                lease: run.leaseVersion,
+              },
+            });
+          }
           if (ev.channel === "progress") {
-            this.store.appendEvent({
-              taskId, runId: run.id, eventType: "run_progress",
+            this.store.publish({
+              taskId,
+              runId: run.id,
+              eventType: "run_progress",
               payload: { text: String(ev.data.text ?? "").slice(0, 2000) },
             });
             return;
@@ -1250,6 +1327,7 @@ export class TaskRuntimeEngine {
           });
         },
         onDiagnostic: (diag) => {
+          if (ctx.stopRequested || this.activeRuns.get(taskId) !== ctx) return;
           if (diag.kind === "write_denied") deniedWrite = true;
           this.store.appendEvent({
             taskId,
@@ -1373,6 +1451,7 @@ export class TaskRuntimeEngine {
       if (pidAlive) {
         this.store.markRunStopRequested(run.id, `startup_error_pid_alive: ${err?.message ?? String(err)}`);
       } else {
+        if (!ctx.observedPid) this.store.releaseClaims(run.id);
         const stopEv: StopEvidence = {
           confirmed: true,
           pid: ctx.observedPid,
@@ -1384,7 +1463,11 @@ export class TaskRuntimeEngine {
         };
         this.store.confirmRunStopped(run.id, {
           stopEvidence: stopEv,
-          nextTaskStatus: ctx.stopRequested ? (ctx.stopNextStatus ?? "cancelled") : "failed",
+          nextTaskStatus: ctx.stopRequested
+            ? (ctx.stopNextStatus ?? "cancelled")
+            : ctx.observedPid && opts.fileQueueIds?.length
+              ? "paused"
+              : "failed",
           errorMessage: err?.message ?? String(err),
         });
       }
@@ -1401,11 +1484,11 @@ export class TaskRuntimeEngine {
 
     // CR-03: If cancel/pause arrived while adapter.startRun() was still awaiting, immediately cancel!
     if (ctx.stopRequested) {
-      handle.requestCancel();
       ctx.resolveStartFinished();
       // stopActiveRun is awaiting startFinished and will call confirmStop + confirmRunStopped
       return this.store.getRun(run.id)!;
     }
+    this.store.markSupplementsConsumed(opts.fileQueueIds ?? []);
     ctx.resolveStartFinished();
 
     // Monitor completion asynchronously and enforce confirmed process-group exit
@@ -1536,7 +1619,7 @@ export class TaskRuntimeEngine {
         });
 
         // Automatically capture initial review snapshot when task finishes cleanly with a worktree
-        if (nextStatus === "ready_for_review") {
+        if (nextStatus === "ready_for_review" && this.store.getTask(taskId)?.leaseVersion === run.leaseVersion) {
           // CR-07: Clear any consumed transient nextStep once a run finishes cleanly
           if (currentTask?.nextStep) {
             this.store.updateTaskBrief(taskId, { nextStep: null });
@@ -1553,10 +1636,29 @@ export class TaskRuntimeEngine {
             }
           }
 
+          if (
+            !analysis &&
+            freshTask?.status === "ready_for_review" &&
+            (freshTask.directRoot || freshTask.worktreePath)
+          ) {
+            await this.postDelivery(freshTask, run.id).catch((error) => {
+              this.store.publish({
+                taskId,
+                runId: run.id,
+                eventType: "verification",
+                payload: { status: "unverified", reason: redact(String(error)) },
+              });
+            });
+          }
+          if (this.store.getTask(taskId)?.leaseVersion !== run.leaseVersion) return;
           // CR-07: Auto-drain persisted pending supplements once current run finishes cleanly
           // (handoffOrResumeTask peeks & only marks consumed AFTER dispatchRun succeeds)
           const pending = this.store.listPendingSupplements(taskId);
-          if (pending.length > 0) {
+          if (
+            pending.length &&
+            !this.store.verificationPid(taskId) &&
+            this.arbitrate(this.store.getTask(taskId)!, "continue", dispatchEpoch, pending.length) === "dispatch"
+          ) {
             void this.handoffOrResumeTask(taskId, {}).catch((err) => {
               this.store.appendEvent({
                 taskId,
@@ -1622,11 +1724,66 @@ export class TaskRuntimeEngine {
 
   // ---------- Two-Phase Stop: Pause / Cancel / Handoff (F02, F04, CR-03) ----------
 
-  async stopActiveRun(taskId: string, nextStatus: "paused" | "cancelled", reason: string): Promise<StopEvidence | null> {
+  private arbitrate(task: Task, request: DecisionInput["request"], expected: number, pending = 0) {
+    const c = this.store.coordination(task.id);
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    const authorized = !!project && (!task.directRoot || !!project.directAuthorized);
+    const input: DecisionInput = {
+      request,
+      status: task.status,
+      intent: c.intent,
+      epoch: c.epoch,
+      expected,
+      active: !!task.activeRunId,
+      authorized,
+      pending,
+    };
+    const kernel = decide(input);
+    const baseline =
+      c.intent === "cancelled"
+        ? "cancelled"
+        : request === "paused" || request === "cancelled"
+          ? request
+          : c.epoch !== expected
+            ? "paused"
+            : task.activeRunId ||
+                !authorized ||
+                ["cancelled", "archived"].includes(task.status) ||
+                (request === "continue" && (!pending || task.status !== "ready_for_review" || c.intent))
+              ? "hold"
+              : "dispatch";
+    this.store.appendEvent({
+      taskId: task.id,
+      runId: task.activeRunId,
+      eventType: "upstream_diagnostic",
+      payload: {
+        kind: "task_decision",
+        input,
+        baseline,
+        kernel,
+        owner: c.kernel ? "kernel" : "baseline",
+        diverged: baseline !== kernel,
+      },
+    });
+    return c.kernel ? kernel : baseline;
+  }
+
+  async stopActiveRun(
+    taskId: string,
+    nextStatus: "paused" | "cancelled",
+    reason: string,
+    internal = false,
+  ): Promise<StopEvidence | null> {
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     const ctx = this.activeRuns.get(taskId);
 
+    if (!internal && task.status !== "archived" && task.status !== "cancelled") {
+      this.checkControllers.get(taskId)?.abort();
+      const decision = this.arbitrate(task, nextStatus, this.store.coordination(taskId).epoch);
+      nextStatus = this.store.requestStop(taskId, decision === "cancelled" ? "cancelled" : "paused");
+      if (ctx) ctx.stopNextStatus = nextStatus;
+    }
     if (!ctx) {
       // WP-03 (B2/B7): Terminal states (cancelled / archived) cannot be reopened via pause or re-cancelled into paused
       if (task.status === "archived") {
@@ -1669,6 +1826,12 @@ export class TaskRuntimeEngine {
           });
           return ev;
         }
+      }
+      const completion = this.checkCompletion.get(taskId);
+      if (completion) {
+        await completion;
+        if (this.store.verificationPid(taskId)) throw Error("校验进程尚未确认退出");
+        nextStatus = this.store.coordination(taskId).intent ?? nextStatus;
       }
       this.store.transitionTaskStatus(taskId, nextStatus, { reason });
       return null;
@@ -1726,7 +1889,7 @@ export class TaskRuntimeEngine {
 
       this.store.confirmRunStopped(ctx.runId, {
         stopEvidence,
-        nextTaskStatus: stopEvidence.confirmed ? nextStatus : "paused",
+        nextTaskStatus: stopEvidence.confirmed ? ctx.stopNextStatus! : "paused",
       });
       return stopEvidence;
     })();
@@ -1754,7 +1917,6 @@ export class TaskRuntimeEngine {
 
   async cancelTask(taskId: string, reason = "user_cancelled"): Promise<StopEvidence | null> {
     this.taskAllowPatterns.delete(taskId);
-    this.store.supersedePendingSupplements(taskId);
     return this.stopActiveRun(taskId, "cancelled", reason);
   }
 
@@ -1791,62 +1953,51 @@ export class TaskRuntimeEngine {
     const effectivePermOverride: PermissionLevel = "worktree_write";
 
     const isRunning = this.activeRuns.has(taskId);
-    const existingPending = this.store.listPendingSupplements(taskId);
-    // WP-03 (B5): In `queue` mode, preserve existing queued instructions & constraints when running OR paused with pending queue
     const shouldQueue =
-      opts.mode === "queue" && (isRunning || (task.status === "paused" && existingPending.length > 0));
-    const addAsConstraint = Boolean(opts.addAsConstraint || detectReadOnlyConstraint(opts.text));
-
-    this.store.recordTaskSupplement(taskId, {
-      text: opts.text,
-      mode: opts.mode,
-      queued: shouldQueue,
-      addAsConstraint,
-      permLevelOverride: effectivePermOverride,
-      executorId: executorId ?? null,
-    });
-
-    if (opts.approvalPolicy && !shouldQueue && !isRunning) {
-      this.updateTaskApprovalPolicy(taskId, opts.approvalPolicy);
-    }
-    if (opts.reasoningEffort !== undefined) {
-      this.store.updateTaskBrief(taskId, { reasoningEffort: opts.reasoningEffort });
-    }
-
-    if (shouldQueue) {
-      this.store.enqueueSupplement({
-        attachments:opts.attachments,
-        taskId,
+      opts.mode === "queue" &&
+      (this.verifyingTasks.has(taskId) || isRunning || task.status === "paused" || !!task.activeRunId);
+    const enqueue = opts.mode === "queue";
+    const id =
+      "qsp_" +
+      createHash("sha256")
+        .update(JSON.stringify([taskId, opts.supplementId ?? randomUUID()]))
+        .digest("hex");
+    const key = "supplement:" + id;
+    const fingerprint = createHash("sha256")
+      .update(JSON.stringify(Object.entries(opts).sort()))
+      .digest("hex");
+    const previous = this.store.getEventByIdempotencyKey(key);
+    if (previous && previous.payload.fingerprint !== fingerprint) throw Error("同一补充 ID 的内容不一致");
+    if (this.store.coordination(taskId).intent === "cancelled") throw Error("任务正在取消");
+    if (!previous && this.verifyingTasks.has(taskId) && opts.mode !== "queue")
+      throw Error("校验中，请先暂停再追加");
+    if (!previous)
+      this.store.recordTaskSupplement(taskId, {
         text: opts.text,
-        executorId,
-        modelId: opts.modelId,
-        reasoningEffort: opts.reasoningEffort,
+        mode: opts.mode,
+        queued: shouldQueue,
+        key,
+        fingerprint,
+        addAsConstraint: Boolean(opts.addAsConstraint || detectReadOnlyConstraint(opts.text)),
         permLevelOverride: effectivePermOverride,
-        approvalPolicy: opts.approvalPolicy,
+        executorId: executorId ?? null,
+        queueItem: enqueue
+          ? { ...opts, taskId, id, executorId, permLevelOverride: effectivePermOverride }
+          : undefined,
       });
+    if (shouldQueue || (previous && enqueue)) {
       const refreshed = this.store.getTask(taskId)!;
-      const activeRun = refreshed.activeRunId ? this.store.getRun(refreshed.activeRunId) : null;
       return {
         task: refreshed,
-        run: activeRun,
-        queued: true,
+        run: refreshed.activeRunId ? this.store.getRun(refreshed.activeRunId) : null,
+        queued: this.getQueuedSupplements(taskId).some((q) => q.id === id),
         supersededQueuedCount: 0,
         queuedSupplements: this.getQueuedSupplements(taskId),
       };
     }
-
-    // WP-03 (B5): If `queue` mode on a non-paused idle task still has pending items, drain them together without superseding!
-    if (opts.mode === "queue" && existingPending.length > 0) {
-      this.store.enqueueSupplement({
-        attachments:opts.attachments,
-        taskId,
-        text: opts.text,
-        executorId,
-        modelId: opts.modelId,
-        reasoningEffort: opts.reasoningEffort,
-        permLevelOverride: effectivePermOverride,
-        approvalPolicy: opts.approvalPolicy,
-      });
+    if (opts.reasoningEffort !== undefined)
+      this.store.updateTaskBrief(taskId, { reasoningEffort: opts.reasoningEffort });
+    if (enqueue) {
       const run = await this.handoffOrResumeTask(taskId, {});
       return {
         task: this.store.getTask(taskId)!,
@@ -1861,6 +2012,7 @@ export class TaskRuntimeEngine {
     // If dispatch fails (e.g. startup error or invalid/disabled executor), A & B stay intact in `pending`.
     const pendingIdsToSupersede = this.store.listPendingSupplements(taskId).map((p) => p.id);
     const run = await this.handoffOrResumeTask(taskId, {
+      idempotencyKey: "interrupt:" + id,
       executorId,
       modelId: opts.modelId,
       reasoningEffort: opts.reasoningEffort,
@@ -1973,7 +2125,6 @@ export class TaskRuntimeEngine {
         throw new Error(`Cannot handoff/resume task ${taskId} while independent verification is running`);
       }
 
-
       // WP-04 (B3): Preflight target executor existence, enabled status, cooldown, capability, and concurrency
       // BEFORE pausing the active run so an invalid/unavailable target leaves the original run untouched!
       const prePending = !opts.additionalInstruction ? this.store.listPendingSupplements(taskId) : [];
@@ -2021,13 +2172,20 @@ export class TaskRuntimeEngine {
         throw new Error(`Executor '${preAdapter.id}' reached max concurrency (${preExecCfg.maxConcurrency})`);
       }
 
+      if (this.store.receipts(taskId).some((r) => r.state === "未知"))
+        throw Error("存在送达状态未知的补充，请先核对");
+      const epoch = this.store.coordination(taskId).epoch;
       if (this.activeRuns.has(taskId)) {
-        const stopEv = await this.pauseTask(taskId, "handoff_requested");
+        if (this.activeRuns.get(taskId)?.stopRequested) throw Error("任务正在停止");
+        const stopEv = await this.stopActiveRun(taskId, "paused", "handoff_requested", true);
         if (stopEv && !stopEv.confirmed) {
           throw new Error(`Cannot hand off task ${taskId}: previous executor process group could not be confirmed stopped.`);
         }
       }
 
+      this.assertNoUnconfirmedRun(taskId, "handoff");
+      if (this.arbitrate(this.store.getTask(taskId)!, "handoff", epoch) !== "dispatch")
+        throw Error("任务控制或授权已变化，交接已停止");
       // CR-07 + R1 + S1 + S2 + S3: Peek pending supplements BEFORE dispatch; only mark consumed AFTER dispatchRun succeeds
       // and compute effective permission & approval policy through the single source of truth `resolveNextRunAuthorization`.
       let resolvedInstruction = opts.additionalInstruction;
@@ -2067,9 +2225,29 @@ export class TaskRuntimeEngine {
       // B03 + R1 + S1 + S2: Re-evaluate session reuse when permission scope narrows, policy changes, or fresh session requested.
       const finalPermLevel = auth.effectivePermLevel;
       const workspaceChanged = finalPermLevel !== freshTask.permLevel || prevRun?.permLevel !== finalPermLevel;
-      const policyChanged = auth.effectiveApprovalPolicy !== task.approvalPolicy || auth.effectiveApprovalPolicy !== freshTask.approvalPolicy;
+      const policyChanged =
+        auth.effectiveApprovalPolicy !== task.approvalPolicy ||
+        auth.effectiveApprovalPolicy !== freshTask.approvalPolicy;
+      let drifted = false;
+      if (prevRun && freshTask.worktreePath) {
+        const delivered = this.store.listReviewSnapshots(taskId).find((s) => s.runId === prevRun.id);
+        if (delivered) {
+          try {
+            const live = this.worktrees.captureCandidateSnapshot(this.getWorktreeRef(freshTask));
+            drifted =
+              live.candidateTreeHash !== delivered.candidateTreeHash ||
+              live.indexTreeHash !== delivered.indexTreeHash ||
+              live.worktreeHead !== delivered.worktreeHead;
+          } catch {
+            drifted = true;
+          }
+        }
+      }
       const canResumeNative =
-        !opts.forceFreshSession && !opts.approvalPolicy &&
+        !drifted &&
+        !freshTask.directRoot &&
+        !opts.forceFreshSession &&
+        !opts.approvalPolicy &&
         !workspaceChanged &&
         !policyChanged &&
         Boolean(prevRun?.externalSessionId) &&
@@ -2077,8 +2255,11 @@ export class TaskRuntimeEngine {
         adapter.capabilities.sessionResume;
 
       const prompt = canResumeNative
-        ? [...this.contextLines(task), resolvedInstruction ?? "Continue the task from where you left off."].join("\n\n")
-        : this.buildHandoffBrief(this.store.getTask(taskId)!, resolvedInstruction, prevRun);
+        ? [...this.contextLines(task), resolvedInstruction ?? "Continue the task from where you left off."].join(
+            "\n\n",
+          )
+        : this.buildHandoffBrief(this.store.getTask(taskId)!, resolvedInstruction, drifted ? null : prevRun) +
+          (drifted ? "\n工作区已发生变化。重新读取当前磁盘文件，禁止依据旧结果作答。" : "");
 
       if (!canResumeNative) {
         const briefWrite = writeArtifactAtomic(
@@ -2098,13 +2279,16 @@ export class TaskRuntimeEngine {
             toExecutor: targetExecutorId,
             effectivePermLevel: finalPermLevel,
             effectiveApprovalPolicy: auth.effectiveApprovalPolicy,
-            forceFreshSession: Boolean(opts.forceFreshSession || opts.approvalPolicy || workspaceChanged || policyChanged),
+            forceFreshSession: Boolean(
+              drifted || opts.forceFreshSession || opts.approvalPolicy || workspaceChanged || policyChanged,
+            ),
           },
         });
       }
 
       const run = await this.dispatchRun(taskId, {
         fileQueueIds: pendingIdsToConsume,
+        epoch,
         turnInstruction: resolvedInstruction,
         attachments:opts.attachments,
         executorId: targetExecutorId,
@@ -2117,9 +2301,7 @@ export class TaskRuntimeEngine {
         idempotencyKey: key,
         requestFingerprint: key ? handoffFingerprint : undefined,
       });
-      if (pendingIdsToConsume.length > 0) {
-        this.store.markSupplementsConsumed(pendingIdsToConsume);
-      }
+
       if (auth.shouldTightenTaskPolicy) {
         this.store.updateTaskBrief(taskId, { approvalPolicy: auth.effectiveApprovalPolicy });
       }
@@ -2318,9 +2500,117 @@ export class TaskRuntimeEngine {
     return null;
   }
 
+  private verificationBinding(task: Task) {
+    const p = task.projectId ? this.store.getProject(task.projectId) : null;
+    const c = this.store.coordination(task.id);
+    return JSON.stringify([
+      task.id,
+      task.leaseVersion,
+      c.requirements,
+      c.epoch,
+      task.approvalPolicy,
+      p?.id,
+      p?.updatedAt,
+    ]);
+  }
+
+  checkSummary(task: Task) {
+    const events = this.store.verificationHistory(task.id);
+    if (!events.length || task.status === "archived" || task.status === "cancelled") return "未验证";
+    const binding = this.verificationBinding(task);
+    const latest = events[0].payload;
+    if (latest.binding && latest.binding !== binding) return "已失效";
+    if (latest.status === "running") return this.verifyingTasks.has(task.id) ? "验证中" : "未验证 · 上次检查中断";
+    if (latest.status === "unverified" && latest.reason) return "未验证 · " + latest.reason;
+    const root = task.directRoot ?? task.worktreePath;
+    if (latest.hash) {
+      try {
+        if (!root || manifest(root).hash !== latest.hash) return "已失效";
+      } catch {
+        return "已失效";
+      }
+    }
+    const labels = new Map<string, string>();
+    for (const { payload: p } of events) {
+      if (p.binding !== binding || p.hash !== latest.hash) break;
+      if (p.command && !labels.has(String(p.command)))
+        labels.set(
+          String(p.command),
+          p.status === "verified_pass" ? "通过" : p.status === "failed" ? "失败" : "未验证",
+        );
+    }
+    const plan = events.find(
+      (e) => e.payload.binding === binding && e.payload.hash === latest.hash && Array.isArray(e.payload.commands),
+    );
+    if (plan && !plan.payload.reason)
+      for (const cmd of plan.payload.commands as string[]) {
+        if (!labels.has(cmd)) labels.set(cmd, "未验证");
+      }
+    return [...labels].map(([key, value]) => key + " · " + value).join("，") || "未验证";
+  }
+
+  private async postDelivery(task: Task, runId: string) {
+    const root = (task.directRoot ?? task.worktreePath)!;
+    const source = manifest(root);
+    const binding = this.verificationBinding(task);
+    const project = this.store.getProject(task.projectId!);
+    const scripts = existsSync(join(root, "package.json"))
+      ? JSON.parse(readFileSync(join(root, "package.json"), "utf8")).scripts
+      : {};
+    const commands = ["typecheck", "build", "test", "test:ui"]
+      .filter((k) => scripts?.[k])
+      .map((k) => "npm run " + k);
+    const fallback = this.detectDefaultVerifyCommand(root);
+    if (!commands.length && fallback) commands.push(fallback);
+    const reason =
+      task.approvalPolicy === "strict"
+        ? "任务要求逐次确认"
+        : !commands.length
+          ? "未配置检查"
+          : !project?.postVerify
+            ? "未授权自动检查"
+            : null;
+    const file = writeArtifactAtomic(
+      join(this.artifactsDir, task.id, runId + "-manifest.json"),
+      JSON.stringify(source),
+    );
+    const artifact = this.store.createArtifact({
+      taskId: task.id,
+      runId,
+      artifactType: "verification_log",
+      ...file,
+    });
+    this.store.publish({
+      taskId: task.id,
+      runId,
+      eventType: "verification",
+      payload: {
+        binding,
+        hash: source.hash,
+        requirementVersion: this.store.coordination(task.id).requirements,
+        artifactId: artifact.id,
+        status: "unverified",
+        reason,
+        commands,
+      },
+    });
+    if (reason) return;
+    for (const command of commands) {
+      const current = this.store.getTask(task.id)!;
+      if (
+        current.status !== "ready_for_review" ||
+        binding !== this.verificationBinding(current) ||
+        manifest(root).hash !== source.hash
+      )
+        return;
+      const result = await this.verifyTaskSnapshot(task.id, { command, automatic: true });
+      if (result.verificationStatus === "unverified") return;
+    }
+  }
+
   async verifyTaskSnapshot(
     taskId: string,
-    opts: { command?: string } = {}
+    opts: { command?: string; automatic?: boolean } = {},
   ): Promise<{
     snapshot: ReviewSnapshot | null;
     command: string;
@@ -2343,9 +2633,10 @@ export class TaskRuntimeEngine {
     }
 
     if (task.directRoot) {
-      if (opts.command) throw Error("直接开发仅允许手动运行项目默认校验");
-      if (!project?.directAuthorized || project.rootPath!==task.directRoot || task.status==="archived") throw Error("直接开发授权不可用");
-      this.assertNoDirectoryWriteConflict(cwd,taskId);
+      if (opts.command && !opts.automatic) throw Error("直接开发仅允许手动运行项目默认校验");
+      if (!project?.directAuthorized || project.rootPath !== task.directRoot || task.status === "archived")
+        throw Error("直接开发授权不可用");
+      this.assertNoDirectoryWriteConflict(cwd, taskId);
       direct.validate(this.directFile(taskId));
     }
     const command = opts.command?.trim() || this.detectDefaultVerifyCommand(cwd);
@@ -2356,50 +2647,100 @@ export class TaskRuntimeEngine {
 
     // WP-05 (D2): Hold task-level verification lock across the entire async verification so no
     // concurrent dispatch, apply, merge, or cleanup can race with verification!
+    if (opts.automatic && (!project?.postVerify || task.approvalPolicy === "strict"))
+      throw Error("未授权自动验证");
+    if (["cancelled", "archived"].includes(task.status)) throw Error("任务已结束");
+    const controller = new AbortController();
+    let completeCheck!: () => void;
+    this.checkCompletion.set(
+      taskId,
+      new Promise<void>((resolve) => {
+        completeCheck = resolve;
+      }),
+    );
+    this.checkControllers.set(taskId, controller);
     this.verifyingTasks.add(taskId);
     try {
       // Bind verification to live candidate snapshot when a Git worktree is present
       let snapshot: ReviewSnapshot | null = null;
       if (task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
-        snapshot = this.captureTaskSnapshot(taskId).snapshot;
+        snapshot = this.captureTaskSnapshot(taskId, { runId: this.store.listRunsByTask(taskId)[0]?.id }).snapshot;
       }
 
-      const execRes = await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
-        execFile(
-          "/bin/zsh",
-          ["-lc", command],
-          { cwd, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
-          (err, stdout, stderr) => {
-            const code = err && typeof (err as any).code === "number" ? (err as any).code : err ? 1 : 0;
-            resolve({ exitCode: code, stdout: stdout ?? "", stderr: stderr ?? "" });
-          }
-        );
+      const startedAt = new Date().toISOString();
+      const source = task.worktreePath || task.directRoot ? manifest(cwd) : null;
+      const binding = this.verificationBinding(task);
+      const runId = this.store.listRunsByTask(taskId)[0]?.id ?? null;
+      const evidence = {
+        command: redact(command),
+        startedAt,
+        binding,
+        hash: source?.hash,
+        root: cwd,
+        base: task.baseCommit,
+        snapshotId: snapshot?.id,
+      };
+      this.store.publish({
+        taskId,
+        runId,
+        eventType: "verification",
+        payload: { ...evidence, status: "running" },
       });
-
-      const combinedOutput = [execRes.stdout, execRes.stderr].filter(Boolean).join("\n").trim();
-
-      // M1-04: Check whether workspace files mutated during verification
+      // Default and project-authorized checks run on disposable copies. Explicit terminal
+      // commands keep their existing worktree semantics, including mutation detection.
+      const copy = source && (!opts.command || opts.automatic) ? checkout(source) : null;
+      let execRes;
+      const screenshots: string[] = [];
       let changedDuringVerify = false;
+      try {
+        execRes = await executeCheck(copy?.dir ?? cwd, command, controller.signal, (pid) =>
+          this.store.verificationPid(taskId, pid),
+        );
+        if (execRes.stop.confirmed) this.store.verificationPid(taskId, null);
+        if (copy && command === "npm run test:ui" && execRes.exitCode === 0) {
+          for (const shot of collectScreenshots(copy.dir, execRes.output)) {
+            const art = writeArtifactAtomic(
+              join(this.artifactsDir, taskId, randomUUID() + "-" + shot.name + ".png"),
+              shot.data,
+            );
+            screenshots.push(
+              this.store.createArtifact({ taskId, runId, artifactType: "ui_screenshot", ...art }).id,
+            );
+          }
+          if (!screenshots.length) execRes.unavailable = true;
+        }
+        changedDuringVerify =
+          !!copy?.changed() ||
+          (!!source && manifest(cwd).hash !== source.hash) ||
+          this.verificationBinding(this.store.getTask(taskId)!) !== binding;
+      } finally {
+        copy?.dispose();
+      }
+      const combinedOutput = execRes.output;
+
       if (snapshot && task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
         const afterSnap = this.worktrees.captureCandidateSnapshot(this.getWorktreeRef(task));
-        changedDuringVerify = afterSnap.candidateTreeHash !== snapshot.candidateTreeHash ||
-          afterSnap.indexTreeHash !== snapshot.indexTreeHash || afterSnap.worktreeHead !== snapshot.worktreeHead;
+        changedDuringVerify ||=
+          afterSnap.candidateTreeHash !== snapshot.candidateTreeHash ||
+          afterSnap.indexTreeHash !== snapshot.indexTreeHash ||
+          afterSnap.worktreeHead !== snapshot.worktreeHead;
       }
 
       if (task.directRoot) {
         try { direct.validate(this.directFile(taskId)); } catch { changedDuringVerify=true; }
       }
-      const verificationStatus: VerificationStatus = changedDuringVerify
-        ? "unverified"
-        : execRes.exitCode === 0
-          ? "verified_pass"
-          : "failed";
+      const verificationStatus: VerificationStatus =
+        changedDuringVerify || controller.signal.aborted || execRes.unavailable
+          ? "unverified"
+          : execRes.exitCode === 0
+            ? "verified_pass"
+            : "failed";
 
       // Write FULL untrimmed output into verification_log artifact file
       const fullLogContent = [
         `source=harness_exec`,
         `kind=${verifyKind}`,
-        `command=${command}`,
+        `command=${redact(command)}`,
         `exit_code=${execRes.exitCode}`,
         `changed_during_verify=${changedDuringVerify}`,
         `status=${verificationStatus}`,
@@ -2408,11 +2749,12 @@ export class TaskRuntimeEngine {
       ].join("\n");
 
       const logWrite = writeArtifactAtomic(
-        join(this.artifactsDir, taskId, `verify_${Date.now()}.log`),
-        fullLogContent
+        join(this.artifactsDir, taskId, `verify_${randomUUID()}.log`),
+        fullLogContent,
       );
       const artifact = this.store.createArtifact({
         taskId,
+        runId,
         artifactType: "verification_log",
         ...logWrite,
       });
@@ -2427,7 +2769,7 @@ export class TaskRuntimeEngine {
       const evidenceSummary = [
         `source=harness_exec`,
         `kind=${verifyKind}`,
-        `command=${command}`,
+        `command=${redact(command)}`,
         `exit_code=${execRes.exitCode}`,
         changedDuringVerify ? "note=校验期间工作区文件发生变化，需重新校验" : "",
         bodyExcerpt,
@@ -2444,6 +2786,29 @@ export class TaskRuntimeEngine {
         ).snapshot;
       }
 
+      this.store.publish({
+        taskId,
+        runId,
+        eventType: "verification",
+        payload: {
+          ...evidence,
+          status: verificationStatus,
+          endedAt: new Date().toISOString(),
+          exitCode: execRes.exitCode,
+          artifactId: artifact.id,
+          stop: execRes.stop,
+          screenshots,
+          reason: controller.signal.aborted
+            ? "已停止"
+            : command === "npm run test:ui" && execRes.exitCode === 0 && !screenshots.length
+              ? "缺少设置页截图"
+              : execRes.unavailable
+                ? "环境不可用或进程中断"
+                : changedDuringVerify
+                  ? "版本已变化"
+                  : null,
+        },
+      });
       return {
         snapshot,
         command,
@@ -2456,6 +2821,9 @@ export class TaskRuntimeEngine {
         verificationStatus,
       };
     } finally {
+      this.checkCompletion.delete(taskId);
+      completeCheck();
+      this.checkControllers.delete(taskId);
       this.verifyingTasks.delete(taskId);
     }
   }
@@ -2600,7 +2968,9 @@ export class TaskRuntimeEngine {
   }
 
   async shutdownAll(): Promise<void> {
-    const taskIds = Array.from(this.activeRuns.keys());
+    for (const timer of this.waiting.values()) clearInterval(timer);
+    this.waiting.clear();
+    const taskIds = [...new Set([...this.activeRuns.keys(), ...this.verifyingTasks])];
     await Promise.all(taskIds.map((id) => this.pauseTask(id, "daemon_shutdown")));
   }
 

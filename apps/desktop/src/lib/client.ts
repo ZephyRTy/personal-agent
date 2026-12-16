@@ -59,6 +59,7 @@ export interface TaskDetailPayload {
   snapshots: ReviewSnapshot[];
   artifacts: Artifact[];
   events: HarnessEvent[];
+  unknownReceipts?:{id:string;text:string}[];
   queuedSupplements?: QueuedSupplementItem[];
   undelivered?: UndeliveredSummary;
   recoveryInfo?: TaskRecoveryInfo;
@@ -348,6 +349,16 @@ export class HarnessApiClient {
       supersededQueuedCount?: number;
       queuedSupplements: QueuedSupplementItem[];
     }>("POST", `/api/tasks/${id}/append`, body);
+  }
+  reconcile(id:string,item:string,requeue:boolean) {
+    return this.request("POST",`/api/tasks/${id}/receipt`,{item,requeue});
+  }
+  reviewDelivery(id:string) {
+    return this.request<{checklist:{items:{assertion:string;source:string;manual:boolean}[]},
+      review:{findings:{item:number;result:string;reason:string}[];suggestions:string[]}}>("POST",`/api/tasks/${id}/shadow-review`);
+  }
+  switchKernel(id:string,enabled:boolean) {
+    return this.request("PATCH",`/api/tasks/${id}/kernel`,{enabled});
   }
   undoDirect(id:string) {
     return this.request("POST", `/api/tasks/${id}/undo-direct`);
