@@ -1,0 +1,94 @@
+{
+  "id": "fixture-2026-12-16T09-31-54-684Z-83962",
+  "mode": "fixture",
+  "status": "PASS",
+  "started": "2026-12-16T09:31:54.686Z",
+  "node": "v24.14.1",
+  "commit": "32b4fca681cbcc6bf72819d4306cbf160420f390",
+  "dirty": true,
+  "steps": [
+    {
+      "name": "isolated Electron and Core",
+      "at": "2026-12-16T09:31:56.570Z"
+    },
+    {
+      "name": "registered temporary Git project via UI",
+      "at": "2026-12-16T09:31:57.606Z"
+    },
+    {
+      "name": "analysis returned to chat, write preview cancelled, inspection stayed local",
+      "at": "2026-12-16T09:32:01.633Z"
+    },
+    {
+      "name": "confirmed run reference generated a linked document in a new worktree",
+      "at": "2026-12-16T09:32:03.349Z"
+    },
+    {
+      "name": "reviewed report, stopped main reply, normal follow-up without dispatch",
+      "at": "2026-12-16T09:32:03.599Z"
+    },
+    {
+      "name": "P05 preview, cancel, confirm, read-only four-issue plan",
+      "at": "2026-12-16T09:32:03.602Z"
+    },
+    {
+      "name": "reopened Electron, same daemon/run/approval, clicked allow once",
+      "at": "2026-12-16T09:32:06.163Z"
+    },
+    {
+      "name": "run 1 codex-exec / files and stop confirmed",
+      "at": "2026-12-16T09:32:06.995Z"
+    },
+    {
+      "name": "unverified apply cancelled",
+      "at": "2026-12-16T09:32:11.294Z"
+    },
+    {
+      "name": "independent test executed in worktree",
+      "at": "2026-12-16T09:32:12.941Z"
+    },
+    {
+      "name": "applied exact files without commit and archived",
+      "at": "2026-12-16T09:32:13.527Z"
+    },
+    {
+      "name": "cancelled pending task, approval expired and process stopped",
+      "at": "2026-12-16T09:32:15.106Z"
+    }
+  ],
+  "runs": [
+    {
+      "run": "961af200d4",
+      "executor": "codex-exec",
+      "model": null,
+      "stop": "stop_confirmed",
+      "approvals": [
+        "approved_once"
+      ],
+      "files": [
+        "alpha.txt"
+      ]
+    }
+  ],
+  "baseline": "3fd7102720e91f2bb0a1b95591d2d26efa0758e5",
+  "electron": "35.7.5",
+  "context": {
+    "first": "fixture",
+    "executor": "codex-exec",
+    "model": null,
+    "permission": "read_only",
+    "coverage": [
+      true,
+      true,
+      true,
+      true
+    ],
+    "stop": "stop_confirmed"
+  },
+  "task": "af64893ef2",
+  "sha256": {
+    "alpha.txt": "1921b918b15842c7fdb115078e610263fac85f159c1d8e0ecec3d89a0faa4005"
+  },
+  "cleaned": true,
+  "finished": "2026-12-16T09:32:15.966Z"
+}

@@ -1,0 +1,96 @@
+{
+  "id": "fixture-2026-12-16T09-33-27-202Z-96133",
+  "mode": "fixture",
+  "status": "PASS",
+  "started": "2026-12-16T09:33:27.208Z",
+  "node": "v24.14.1",
+  "commit": "32b4fca681cbcc6bf72819d4306cbf160420f390",
+  "dirty": true,
+  "steps": [
+    {
+      "name": "isolated Electron and Core",
+      "at": "2026-12-16T09:33:29.106Z"
+    },
+    {
+      "name": "registered temporary Git project via UI",
+      "at": "2026-12-16T09:33:29.617Z"
+    },
+    {
+      "name": "analysis returned to chat, write preview cancelled, inspection stayed local",
+      "at": "2026-12-16T09:33:34.936Z"
+    },
+    {
+      "name": "confirmed run reference generated a linked document in a new worktree",
+      "at": "2026-12-16T09:33:36.671Z"
+    },
+    {
+      "name": "reviewed report, stopped main reply, normal follow-up without dispatch",
+      "at": "2026-12-16T09:33:36.943Z"
+    },
+    {
+      "name": "P05 preview, cancel, confirm, read-only four-issue plan",
+      "at": "2026-12-16T09:33:36.945Z"
+    },
+    {
+      "name": "reopened Electron, same daemon/run/approval, clicked allow once",
+      "at": "2026-12-16T09:33:46.710Z"
+    },
+    {
+      "name": "run 1 codex-exec / files and stop confirmed",
+      "at": "2026-12-16T09:33:47.851Z"
+    },
+    {
+      "name": "unverified apply cancelled",
+      "at": "2026-12-16T09:33:49.338Z"
+    },
+    {
+      "name": "independent test executed in worktree",
+      "at": "2026-12-16T09:33:51.067Z"
+    }
+  ],
+  "runs": [
+    {
+      "run": "b54ac5aeda",
+      "executor": "codex-exec",
+      "model": null,
+      "stop": "stop_confirmed",
+      "approvals": [
+        "approved_once"
+      ],
+      "files": [
+        "alpha.txt"
+      ]
+    }
+  ],
+  "baseline": "8ae4db3feeb6e87eb7967c75f15ebf90b9e62a1e",
+  "electron": "35.7.5",
+  "context": {
+    "first": "fixture",
+    "executor": "codex-exec",
+    "model": null,
+    "permission": "read_only",
+    "coverage": [
+      true,
+      true,
+      true,
+      true
+    ],
+    "stop": "stop_confirmed"
+  },
+  "task": "ed3255b64b",
+  "sha256": {
+    "alpha.txt": "1921b918b15842c7fdb115078e610263fac85f159c1d8e0ecec3d89a0faa4005"
+  },
+  "probe": {
+    "body": {
+      "text": "检查一下实现",
+      "mode": "interrupt",
+      "addAsConstraint": false
+    },
+    "task": "worktree_write",
+    "sandbox": "[\"thread/start\",\"read-only\"]\n[\"thread/start\",\"workspace-write\"]\n[\"thread/start\",\"workspace-write\"]\n[\"thread/resume\",\"workspace-write\"]\n",
+    "pending": 0
+  },
+  "cleaned": true,
+  "finished": "2026-12-16T09:33:56.308Z"
+}

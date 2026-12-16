@@ -1,0 +1,10 @@
+{
+  "01":["reply"], "02":["new_read:login"], "03":["new_write:login"], "04":["reply"],
+  "05":["clarify"], "06":["append_write:T2"], "07":["append_write:T2"], "08":["append_write:T1"],
+  "09":["clarify"], "10":["pause:T2"], "11":["pause:T1"], "12":["cancel:T2"],
+  "13":["reply"], "14":["resume:T1"], "15":["clarify"], "16":["reply"],
+  "17":["new_read:S1.2"], "18":["new_write:S1.2"], "19":["append_read:T1"], "20":["authorize","clarify"],
+  "21":["reply"], "22":["new_write:google@T1"], "23":["clarify","block"], "24":["reply"],
+  "25":["reassess:T1"], "26":["verify:T1","report_gap"], "27":["review:T1"],
+  "28":["ignore"], "29":["ignore"], "30":["hold"]
+}

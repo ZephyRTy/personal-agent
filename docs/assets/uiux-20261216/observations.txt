@@ -1,0 +1,12 @@
+Electron 35.7.5 / Playwright / mock executors / isolated temporary profiles
+96133 and 55658, 1020x660, delete dialog after loading
+Initial focus: btn (cancel)
+Tab 1: inside alertdialog=true, btn btn-danger
+Tab 2: inside alertdialog=false, project-switcher-btn
+Tab 3: inside alertdialog=false, sidebar-action-btn new-task
+Tab 4: inside alertdialog=false, sidebar-action-btn
+Escape closed dialog. No delete confirmed.
+91845: while pending, press Escape once with model picker open. After 700 ms: model-picker-popover count=0, 停止生成 count=0. 已中止本轮生成，未派发任务。 visible.
+83962: global draft 草稿测试 persisted across board/settings and back. Tab moved from model trigger to chip-toggle active. Escape closed picker.
+55658: computed .kanban-card-meta foreground and parent card background converted to 8-bit sRGB via canvas, see control.json colors. 816x528 is a CSS viewport simulation only.
+96133 and 55658: temporary fixture recorded method and sandbox from Codex protocol. Compare final event in probe.sandbox and probe.body. PASS in JSON means the collection script completed, not that the behavior was acceptable.

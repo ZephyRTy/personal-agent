@@ -1,0 +1,57 @@
+{
+  "id": "fixture-2026-12-16T09-36-03-804Z-91845",
+  "mode": "fixture",
+  "status": "PASS",
+  "started": "2026-12-16T09:36:03.805Z",
+  "node": "v24.14.1",
+  "commit": "32b4fca681cbcc6bf72819d4306cbf160420f390",
+  "dirty": true,
+  "steps": [
+    {
+      "name": "isolated Electron and Core",
+      "at": "2026-12-16T09:36:05.539Z"
+    },
+    {
+      "name": "registered temporary Git project via UI",
+      "at": "2026-12-16T09:36:06.036Z"
+    },
+    {
+      "name": "analysis returned to chat, write preview cancelled, inspection stayed local",
+      "at": "2026-12-16T09:36:10.652Z"
+    },
+    {
+      "name": "confirmed run reference generated a linked document in a new worktree",
+      "at": "2026-12-16T09:36:12.370Z"
+    },
+    {
+      "name": "reviewed report, stopped main reply, normal follow-up without dispatch",
+      "at": "2026-12-16T09:36:13.661Z"
+    },
+    {
+      "name": "P05 preview, cancel, confirm, read-only four-issue plan",
+      "at": "2026-12-16T09:36:13.662Z"
+    },
+    {
+      "name": "additional navigation",
+      "at": "2026-12-16T09:36:16.304Z"
+    }
+  ],
+  "runs": [],
+  "baseline": "3571fe3c57207a8243d8087931f800e1ae197a35",
+  "electron": "35.7.5",
+  "context": {
+    "first": "fixture",
+    "executor": "codex-exec",
+    "model": null,
+    "permission": "read_only",
+    "coverage": [
+      true,
+      true,
+      true,
+      true
+    ],
+    "stop": "stop_confirmed"
+  },
+  "cleaned": true,
+  "finished": "2026-12-16T09:36:16.844Z"
+}

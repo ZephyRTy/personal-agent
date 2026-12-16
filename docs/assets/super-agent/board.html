@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>工作看板 · Super Agent 交互原型</title>
+<style>
+:root{--ink:oklch(26% .025 245);--muted:oklch(48% .024 242);--line:oklch(90% .014 238);--bg:oklch(99.8% .002 240);--pale:oklch(97.7% .008 238);--blue:oklch(46% .106 243);--tint:oklch(95% .024 238);--gold:oklch(48% .105 64);--sand:oklch(97.5% .025 78);--green:oklch(43% .081 162);font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+*{box-sizing:border-box}body,h1,h2,h3,p,blockquote{margin:0}button,input,textarea{font:inherit;color:inherit}button,label,summary{cursor:pointer}button{border:0;background:transparent;padding:0}button:hover,summary:hover{color:var(--blue)}button:active{opacity:.78}button:focus-visible,summary:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+header{border-bottom:1px solid var(--line)}nav,.flex,.btn,.label,.mark,.row{display:flex;align-items:center;gap:10px}
+nav,main{max-width:1410px;margin:auto}nav{height:64px;padding:0 3.6%;font-size:14px}nav strong{font-size:16px;letter-spacing:-.4px}svg{vertical-align:middle;flex-shrink:0}.mark{background:var(--blue);color:var(--bg);width:30px;justify-content:center;height:30px;border-radius:9px}
+.sep{margin:0 6px;color:var(--muted)}.grow{flex:1;min-width:0}.muted,small,time,summary{color:var(--muted)}small,time,.sm,summary{font-size:13px}
+main{display:grid;grid-template-columns:1.6fr 1fr;min-height:calc(100vh - 65px)}section{padding:33px 5.8%}aside{background:var(--pale);border-left:1px solid var(--line);padding:36px 7.5%;min-width:0}
+h1{font-size:27px;letter-spacing:-.6px}h2{font-size:21px;letter-spacing:-.2px;line-height:1.45;margin:19px 0 10px}
+.desc{font-size:14px;color:var(--muted);margin:4px 0 19px}.top{justify-content:space-between}
+.alert,.row{width:100%;text-align:left;border-radius:10px}
+.alert{display:flex;gap:13px;align-items:center;padding:16px 18px;border:1px solid var(--line);background:var(--pale)}
+.alert.wait{background:var(--sand);border-color:oklch(86% .065 76)}.wait .label,.amber{color:var(--gold)}
+.label{color:var(--blue);font-size:13px;font-weight:600;gap:7px}.alert strong{display:block;margin-top:4px;font-size:16px}.alert small{display:block;margin-top:3px}
+.alert:hover,.row:hover{box-shadow:0 0 0 1px var(--blue)}h3{font-size:14px;display:flex;gap:9px;align-items:center;margin:23px 0 5px}
+.count{font-size:12px;padding:0 7px;border-radius:6px;background:var(--pale);color:var(--muted);font-variant-numeric:tabular-nums}
+.row{padding:15px 13px;gap:14px}.row+.row{position:relative}.row+.row:before{content:"";position:absolute;inset:0 11px auto;height:1px;background:var(--line)}.row[aria-pressed=true],.row:hover{background:var(--tint)}.row[aria-pressed=true]{box-shadow:0 0 0 1px oklch(81% .06 238)}
+.row b,.row small{display:block}.row small{margin-top:3px;font-size:14px}.row time{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.run,.blue{color:var(--blue)}.review{color:var(--green)}.pause,.queue{color:var(--muted)}
+.panel{position:sticky;top:24px}blockquote{font-size:16px;line-height:1.65;margin:20px 0 17px}blockquote small{display:block;margin-bottom:4px}
+p{font-size:14px;color:var(--muted);line-height:1.75}aside h3{margin-top:20px}hr{border:0;border-top:1px solid var(--line);margin:22px 0}
+.choice{display:flex;gap:10px;align-items:center;background:var(--bg);border:1px solid var(--line);padding:12px 14px;margin:9px 0;border-radius:9px;font-size:14px}
+.choice:has(input:checked){border-color:var(--blue);background:var(--tint)}input{accent-color:var(--blue);margin:0;width:16px;height:16px}.choice small{display:block}.choice:hover{border-color:var(--blue)}
+.effects{padding:9px 0;font-size:14px;line-height:1.7}.actions{flex-wrap:wrap;margin-top:15px}.btn{border:1px solid oklch(84% .02 238);border-radius:8px;padding:8px 14px;background:var(--bg);font-size:14px;font-weight:550;justify-content:center;gap:6px}.btn:hover{border-color:var(--blue)}
+.primary{background:var(--blue);border-color:var(--blue);color:var(--bg)}.primary:hover{background:oklch(38% .1 243);color:var(--bg)}button:disabled{opacity:.64;cursor:default}.flat{font-size:14px;display:inline-flex;align-items:center;gap:5px;padding:6px;color:var(--muted)}
+details{margin-top:19px}details p{font-size:13px;margin-top:8px}textarea{border:1px solid var(--line);background:var(--bg);padding:10px;width:100%;resize:vertical;border-radius:8px;margin:8px 0;font-size:14px}
+.history{padding:11px 0;color:var(--muted);font-size:13px;display:flex;gap:12px;border-top:1px solid var(--line)}.history time{white-space:nowrap}
+.back{display:none}.ok{font-size:14px;color:var(--green);margin:13px 0}#notice{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:11px 18px;border-radius:10px;max-width:90%;font-size:14px;pointer-events:none}#notice:empty{display:none}
+@media(max-width:1150px){section{padding:22px 4%}aside{padding:26px 5%}main{grid-template-columns:1.46fr 1fr}.row{padding:10px 6px;gap:10px}.row small{font-size:13px}h3{margin-top:16px}nav{height:54px}.alert{padding:11px 12px}.choice{padding:9px}.desc{margin-bottom:12px}main{min-height:calc(100vh - 55px)}}
+@media(max-width:840px){main{display:block}.panel{position:static}aside{border:0;border-top:1px solid var(--line);padding:26px 5% 68px}nav{font-size:12px;gap:5px}nav strong{font-size:14px}.sep,.project{display:none}.back{display:block}.row time{display:none}h1{font-size:23px}#notice{width:max-content}.alert strong{font-size:15px}.row{gap:8px}.row small{line-height:1.5}}
+</style>
+<header><nav><span class="mark"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="1.65"><path d="m12 2 10 6-10 6L2 8zM2 12l10 6 10-6M2 16l10 6 10-6"/></svg></span><strong>Super Agent</strong><span class="sep">/</span><span class="project">Web 客户端</span><span class="grow"></span><small>交互原型 · 模拟数据</small><button class="flat" id="reset">重置演示</button></nav></header>
+<main><section id="board" aria-label="工作看板"></section><aside id="side" aria-label="选中项详情"></aside></main>
+<div role="status" id="notice"></div>
+<script>
+const $=s=>document.getElementById(s)
+const paths={run:'M21 12a9 9 0 1 1-9-9M12 7v5l3 2M16 3l4 1-1 4',pause:'M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0M10 9v6m4-6v6',queue:'M6 3h12M6 21h12M7 3v4l10 10v4M17 3v4L7 17v4',review:'M20 12a9 9 0 1 1-6-8M8 11l4 4L22 4',right:'M9 6l6 6-6 6',intent:'M21 12a9 9 0 1 1-9-9M16 4l4 0 0 4M20 4l-8 8M12 8a4 4 0 1 0 4 4',ask:'M12 2a10 10 0 1 1 0 20 10 10 0 1 1 0-20M9 9a3 3 0 1 1 4 3q-1 .5-1 2M12 17v.1',x:'M6 6l12 12M18 6L6 18',check:'M5 12l5 5L20 6'}
+function icon(name,size=18){return '<svg aria-hidden="true" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[name]+'"/></svg>'}
+const esc=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+const groups={run:'正在执行',queue:'等待依赖',pause:'已暂停',review:'待验收'}
+const base=[
+{title:'开发登录页面',tag:'登录页',state:'run',at:'10:42',now:'正在接入账号密码登录，页面布局已完成',next:'检查错误提示和重复提交。',msg:'用左右分栏，先做账号密码登录。',goal:'在现有登录页接入账号密码登录，沿用项目组件。',limit:'不接入 Google 登录，不改共享认证模块。',proof:'尚未验证真实登录。',source:'10:38 你确认了左右分栏和登录方式。'},
+{title:'重构用户中心',tag:'用户中心',state:'run',at:'10:41',now:'正在调整个人资料表单，头像组件已拆出',next:'核对保存前后的字段和校验提示。',msg:'把用户中心的资料页拆一下，别动接口。',goal:'拆分头像与个人资料表单，保持现有交互。',limit:'仅修改资料页组件，保留原来的请求接口。',proof:'尚未回归资料保存流程。',source:'10:40 你要求保留现有接口。'},
+{title:'验证登录后的页面跳转',tag:'登录跳转验证',state:'queue',at:'10:39',now:'等登录页提供可测试版本，暂未启动',next:'登录页就绪后，用测试账号验证返回原页面。',msg:'等登录页能用时，帮我测一下登录后跳转。',goal:'核对用户登录后能否返回原来的受限页面。',limit:'只测试，不修改代码或线上数据。',proof:'尚未收到登录页的可测试版本。',source:'10:39 你要求在登录页面可用后开始。'},
+{title:'排查支付页重复请求',tag:'支付页排查',state:'review',at:'10:34',now:'已定位重复触发点，排查报告等你核对',next:'你可验收本次调查。修改代码需要另行委派。',msg:'看看支付页为什么会重复请求，先别改。',goal:'定位重复请求产生的条件，给出复现与修复建议。',limit:'只读排查，未修改文件。',proof:'复现记录显示连续点击会发送两次请求。建议提交期间禁用按钮。未验证生产环境。',source:'10:19 你明确要求只做调查。'}]
+let tasks,sel,choice,target,history,edited,timer,step
+const request='刚才那个页面也适配一下手机。'
+function notify(s){$('notice').textContent=s;clearTimeout(timer);timer=setTimeout(()=>$('notice').textContent='',3200)}
+function reset(){tasks=structuredClone(base);sel=-1;choice=-1;target=-1;history=[];edited=false;step=0;notify('');render()}
+function log(s){notify("");step++;history.unshift([String(10+Math.floor((42+step)/60))+':'+String((42+step)%60).padStart(2,'0'),s])}
+function fresh(i){tasks[i].at=history[0][0]}
+function mobile(){return matchMedia('(max-width:840px)').matches}
+function show(i){sel=i;edited=false;render();if(mobile())$('side').scrollIntoView();$('detail').focus({preventScroll:true})}
+function row(t,i){return '<button class="row" aria-pressed="'+(sel===i)+'" onclick="show('+i+')"><span class="'+t.state+'">'+icon(t.state,21)+'</span><span class="grow"><b>'+t.title+'</b><small>'+t.now+'</small>'+(t.queued?'<small class="amber">补充已排队，尚未采用</small>':'')+'</span><time>'+t.at+'</time>'+icon('right',15)+'</button>'}
+function render(){
+const num=s=>tasks.filter(t=>t.state===s).length
+const info=target===-1?'待你确认 · 尚未派发':target===-2?'已撤回 · 原任务不变':'已指定「'+tasks[target].tag+'」 · '+(tasks[target].mobilePending?'补充已排队':'补充已采用')
+$('board').innerHTML='<div class="flex top"><h1>工作看板</h1><small>今天 · '+(history[0]?.[0]||'10:42')+'</small></div><div class="desc">'+num('run')+' 项执行中　·　'+num('queue')+' 项等待依赖　·　'+num('review')+' 项待验收'+(num('pause')?'　·　'+num('pause')+' 项已暂停':'')+'</div>'+
+'<button class="alert '+(target===-1?'wait':'')+'" onclick="show(-1)" aria-pressed="'+(sel===-1)+'"><span class="grow"><span class="label">'+icon(target===-1?'ask':'check',16)+info+'</span><strong>'+(target===-1?'手机适配要加到哪个页面？':'“'+request+'”')+'</strong><small>'+(target===-1?'登录页和用户中心都在开发，这条补充还没交给任何任务。':'查看这条指令的处理记录')+'</small></span>'+icon('right')+'</button>'+
+Object.entries(groups).map(([k,title])=>num(k)?'<h3>'+title+'<span class="count">'+num(k)+'</span></h3>'+tasks.map((t,i)=>t.state===k?row(t,i):'').join(''):'').join('')
+detail()}
+function btn(text,call,primary=false){return '<button class="btn '+(primary?'primary':'')+'" onclick="'+call+'">'+text+'</button>'}
+function detail(){
+let s='<div class="panel"><div class="flex"><span id="detail" tabindex="-1" class="label grow">'+icon('intent')+(sel===-1?'指令核对':'任务详情')+'</span><button class="flat back" onclick="window.scrollTo(0,0)">返回总览 ↑</button></div>'
+if(sel===-1){
+ s+='<blockquote><small>你的原话 · 10:42</small>“'+request+'”</blockquote><hr>'
+ if(target===-1){
+ s+='<h2>我理解你要调整移动端布局</h2><p>最近提到过登录页和用户中心。你说的“刚才那个页面”指哪一个？</p><h3>补充到哪项工作？</h3>'+
+ tasks.slice(0,2).map((t,i)=>'<label class="choice"><input type="radio" name="page" '+(choice===i?'checked':'')+' onchange="choice='+i+';effect()"><span><b>'+t.title+'</b><small>'+t.source+'</small></span></label>').join('')+
+ '<div class="effects" id="effects"></div><div class="flex actions">'+btn('确认并追加','send()',true)+btn('撤回这条补充','withdraw()')+'</div><details><summary>查看两条原始消息</summary>'+tasks.slice(0,2).map(t=>'<p>'+t.title+' · “'+t.msg+'”</p>').join('')+'</details>'
+ }else if(target===-2)s+='<h2>已撤回这条补充</h2><p>两项工作的原要求都没有改变。</p>'
+ else s+='<h2>'+tasks[target].title+'</h2><p>'+(tasks[target].mobilePending?'补充已进入该任务的队列，执行器尚未采用。':'执行器已接收移动端适配要求。另一项任务没有变化。')+'</p><div class="flex actions">'+btn('查看目标任务','show(target)',true)+'</div>'
+}else{
+const t=tasks[sel]
+s+='<h2>'+t.title+'</h2><div class="label '+t.state+'">'+icon(t.state,16)+groups[t.state]+' · '+t.at+' 更新</div><blockquote><small>你的原话</small>“'+t.msg+'”</blockquote><h3>我理解的目标</h3><p>'+t.goal+'</p><h3>范围与限制</h3><p>'+t.limit+'</p><hr><h3>当前进展</h3><p>'+t.now+'。'+t.proof+'</p><h3>下一步</h3><p>'+(t.state==='pause'?'等待你恢复，已有工作保留。':t.next)+'</p>'
+if(t.queued)s+='<h3 class="amber">已排队，尚未采用</h3><p>'+esc(t.queued)+'</p><div class="flex actions">'+(t.state==='run'?btn('模拟执行器接收','receive()',true):'')+btn('撤回补充','undo()')+'</div>'
+if(sel<2){
+s+='<div class="flex actions">'+btn(t.state==='run'?'暂停任务':'恢复任务','toggle()',!t.queued)+(!t.queued&&!edited?btn('纠正要求','edit()'):'')+'</div>'
+if(edited)s+='<form onsubmit="add(event)"><h3><label for="change">只补充到「'+t.tag+'」</label></h3><textarea id="change" rows="2" required maxlength="150" placeholder="例如，只改排版，保留所有字段"></textarea><div class="flex"><button class="btn primary">加入补充队列</button>'+btn('取消','event.preventDefault();edited=false;detail()')+'</div></form>'
+}else if(sel===2)s+='<div class="actions flex">'+btn('查看依赖 · 登录页','show(0)')+'</div>'
+else s+='<details><summary>查看排查证据</summary><p>模拟记录 · 测试环境连续点击两次，两次请求间隔 180 ms。单击只发起一次。未测试网络重试。</p></details>'
+if(t.extra)s+='<h3>已采用的补充</h3>'+t.extra.map(x=>'<p>'+esc(x)+'</p>').join('')
+}
+if(history.length)s+='<hr><h3>最近变更</h3>'+history.slice(0,4).map(([tm,v])=>'<div class="history"><time>'+tm+'</time>'+v+'</div>').join('')
+$('side').innerHTML=s+'</div>';if($('effects'))effect()
+}
+function effect(){const action=$('effects').nextElementSibling.firstElementChild;action.disabled=choice<0;action.textContent=choice<0?'确认并追加':'追加到'+tasks[choice].tag;$('effects').textContent=choice<0?'只调整选中页面的移动端布局，保留现有接口。':'只调整'+tasks[choice].tag+'的移动端布局，保留现有接口。'+tasks[1-choice].tag+'不变。'}
+function send(){if(choice<0)return;if(tasks[choice].queued){notify('请先处理该任务已排队的补充');return}target=choice;tasks[target].mobilePending=true;tasks[target].queued='适配'+tasks[target].tag+'的移动端布局，保留现有接口。';log('手机适配已追加到'+tasks[target].tag+'，等待接收');fresh(target);show(target);notify('已排队，等待执行器采用')}
+function withdraw(){target=-2;log('撤回了手机适配要求');render()}
+function edit(){edited=true;detail();$('change').focus()}
+function add(e){e.preventDefault();const v=$('change').value.trim();if(!v)return;tasks[sel].queued=v;edited=false;log(tasks[sel].tag+'收到一条补充，等待接收');fresh(sel);render()}
+function undo(){const t=tasks[sel];if(t.mobilePending&&sel===target)target=-2;t.mobilePending=false;t.queued='';log(t.tag+'撤回未采用的补充');fresh(sel);render()}
+function receive(){const t=tasks[sel];(t.extra??=[]).push(t.queued);if(t.mobilePending)t.next='完成当前步骤后调整移动端布局，并检查小屏显示。';t.mobilePending=false;t.queued='';log(t.tag+'已采用补充要求');fresh(sel);render()}
+function toggle(){const t=tasks[sel];if(t.state==='run'){t.saved=t.now;t.now='已确认停止，保留原有进度';t.state='pause'}else{t.state='run';t.now=t.saved}edited=false;log(t.tag+(t.state==='run'?'已恢复':'已暂停'));fresh(sel);render()}
+$('reset').onclick=reset;reset()
+</script></html>
