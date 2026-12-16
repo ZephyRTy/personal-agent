@@ -514,6 +514,8 @@ export function App() {
       taskId?: string;
       controlAction?: "pause" | "resume" | "cancel";
       disambiguationId?: string;
+      expectedBranch?:string;
+      deliveryMode?: "direct"|"isolated";
       permLevel?: "read_only" | "worktree_write";
       approvalPolicy?: ApprovalPolicy;
       forceNewTask?: boolean;
@@ -548,6 +550,8 @@ export function App() {
               executorId: payload.executorId,
               modelId: payload.modelId,
               reasoningEffort: payload.reasoningEffort,
+              expectedBranch: payload.expectedBranch,
+              deliveryMode: payload.deliveryMode,
               permLevel: payload.permLevel,
               approvalPolicy: payload.approvalPolicy,
             },

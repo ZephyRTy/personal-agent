@@ -42,6 +42,8 @@ function mapProject(r: Row): Project {
     defaultExecutorId: r.default_executor_id,
     defaultModel: r.default_model ?? null,
     defaultEffort: r.default_effort ?? null,
+    directAuthorized: Boolean(r.direct_authorized),
+    defaultDeliveryMode: r.delivery_mode ?? "isolated",
     defaultPermLevel: r.default_perm_level,
     defaultApprovalPolicy: (r.default_approval_policy as ApprovalPolicy) ?? "on_request",
     autoRouteEnabled: r.auto_route_enabled === undefined ? true : Boolean(r.auto_route_enabled),
@@ -54,6 +56,7 @@ function mapTask(r: Row): Task {
   return {
     id: r.id,
     projectId: r.project_id ?? null,
+    ...(r.direct_root ? {directRoot:r.direct_root} : {}),
     title: r.title,
     goal: r.goal,
     constraints: JSON.parse(r.constraints_json || "[]"),
@@ -341,6 +344,9 @@ export class HarnessStore {
         ts,
         ts
       );
+    if (input.directAuthorized && input.isGitRepo) {
+      this.updateProject(id,{directAuthorized:true, defaultDeliveryMode:input.defaultDeliveryMode ?? "direct"});
+    }
     return this.getProject(id)!;
   }
 
@@ -373,6 +379,8 @@ export class HarnessStore {
       defaultExecutorId?: string;
       defaultModel?: string | null;
       defaultEffort?: string | null;
+      directAuthorized?: boolean;
+      defaultDeliveryMode?: "isolated"|"direct";
       defaultPermLevel?: PermissionLevel;
       defaultApprovalPolicy?: ApprovalPolicy;
       autoRouteEnabled?: boolean;
@@ -385,10 +393,12 @@ export class HarnessStore {
     this.db
       .prepare(
         `UPDATE projects
-         SET name = ?, default_executor_id = ?, default_model = ?, default_effort = ?, default_perm_level = ?, default_approval_policy = ?, auto_route_enabled = ?, scope_partition = ?, updated_at = ?
+         SET direct_authorized = ?, delivery_mode = ?, name = ?, default_executor_id = ?, default_model = ?, default_effort = ?, default_perm_level = ?, default_approval_policy = ?, auto_route_enabled = ?, scope_partition = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
+        Number(patch.directAuthorized ?? current.directAuthorized ?? false),
+        patch.directAuthorized === false ? "isolated" : patch.defaultDeliveryMode ?? current.defaultDeliveryMode ?? "isolated",
         patch.name ?? current.name,
         patch.defaultExecutorId ?? current.defaultExecutorId,
         patch.defaultModel !== undefined ? patch.defaultModel : (current.defaultModel ?? null),
@@ -412,6 +422,7 @@ export class HarnessStore {
   // ---------- Tasks (Atomic with Events) ----------
 
   createTaskWithEvent(input: {
+    direct?: {root:string; branch:string; head:string};
     dispatchContext?: Task["dispatchContext"];
     idempotencyKey?: string;
     requestFingerprint?: string;
@@ -456,6 +467,8 @@ export class HarnessStore {
           ts
         );
 
+      if (input.direct) this.db.prepare("UPDATE tasks SET direct_root=?, target_branch=?, base_commit=? WHERE id=?")
+        .run(input.direct.root,input.direct.branch,input.direct.head,id);
       const ev = this.appendEvent({
         idempotencyKey: input.idempotencyKey ?? null,
         taskId: id,

@@ -56,11 +56,14 @@ export const ProjectSchema = z.object({
   name: z.string().min(1),
   rootPath: z.string().min(1),
   isGitRepo: z.boolean(),
+  currentBranch: z.string().nullable().optional(),
   defaultBranch: z.string().nullable(),
   scopePartition: ScopePartitionSchema,
   defaultExecutorId: z.string(),
   defaultModel: z.string().nullable().optional(),
   defaultEffort: z.string().nullable().optional(),
+  directAuthorized: z.boolean().optional(),
+  defaultDeliveryMode: z.enum(["isolated","direct"]).optional(),
   defaultPermLevel: PermissionLevelSchema,
   defaultApprovalPolicy: ApprovalPolicySchema.default("on_request"),
   autoRouteEnabled: z.boolean().default(true),
@@ -76,6 +79,8 @@ export const CreateProjectInputSchema = z.object({
   defaultExecutorId: z.string().default("agy-acp"),
   defaultModel: z.string().nullable().optional(),
   defaultEffort: z.string().nullable().optional(),
+  directAuthorized: z.boolean().optional(),
+  defaultDeliveryMode: z.enum(["isolated","direct"]).optional(),
   defaultPermLevel: PermissionLevelSchema.optional(),
   defaultApprovalPolicy: ApprovalPolicySchema.optional(),
   autoRouteEnabled: z.boolean().optional(),
@@ -87,6 +92,8 @@ export const UpdateProjectInputSchema = z.object({
   defaultExecutorId: z.string().min(1).optional(),
   defaultModel: z.string().nullable().optional(),
   defaultEffort: z.string().nullable().optional(),
+  directAuthorized: z.boolean().optional(),
+  defaultDeliveryMode: z.enum(["isolated","direct"]).optional(),
   defaultPermLevel: PermissionLevelSchema.optional(),
   defaultApprovalPolicy: ApprovalPolicySchema.optional(),
   autoRouteEnabled: z.boolean().optional(),
@@ -104,6 +111,7 @@ export const DeliverySchema = z.object({
 export type Delivery = z.infer<typeof DeliverySchema>;
 
 export const TaskSchema = z.object({
+  directRoot: z.string().optional(),
   latestResult: z.object({ delivery: DeliverySchema.optional(), runId: z.string(), summary: z.string(), error: z.string().nullable(), files: z.array(z.string()) }).optional(),
   dispatchContext: z.object({
     version: z.literal(1),

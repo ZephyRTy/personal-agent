@@ -783,6 +783,29 @@ async function run() {
     await page.getByRole("button", { name: "设置", exact: true }).click();
     check(await effort.inputValue() === "medium", "AGY medium lost after reload");
     record("AGY legacy low displayed and medium persisted across reload");
+
+    step = "direct workspace";
+    const mode = page.getByLabel("Acceptance 开发模式", { exact: true });
+    check(await mode.inputValue() === "disabled", "existing project auto-authorized");
+    await mode.selectOption("direct");
+    await until("direct authorization",async()=> (await api("/api/projects")).projects[0].defaultDeliveryMode==="direct");
+    await page.getByRole("button",{name:"超级助理",exact:true}).click();
+    check(await page.getByLabel("本次开发模式").inputValue()==="direct","wrong project default");
+    await page.locator("#global-composer-input").fill("@codex DIRECTCHECK 修改 guard.txt");
+    await page.locator('[aria-label="发送"]').click();
+    const directTask=await until("direct task",async()=>(await api("/api/tasks")).tasks.find(t=>t.goal.includes("DIRECTCHECK") && t.status==="ready_for_review"));
+    check(directTask.directRoot===repo && !directTask.worktreePath && read(join(repo,"guard.txt"))==="preview\n","wrong direct workspace");
+    await page.locator(".sidebar-task-btn").filter({hasText:"DIRECTCHECK"}).first().click();
+    await page.getByLabel("直接开发交付").waitFor();
+    check(!await page.getByRole("button",{name:"应用改动（不提交）"}).count(),"direct apply button visible");
+    await shot("05-direct");
+    page.once("dialog", dialog=>dialog.accept());
+    await page.getByRole("button",{name:"撤销本次改动"}).click();
+    await until("undo direct",async()=>read(join(repo,"guard.txt"))===seed["guard.txt"]);
+    await page.getByRole("button",{name:"完成任务并保留文件"}).click();
+    await until("archive direct",async()=>(await api("/api/tasks/"+directTask.id)).task.status==="archived");
+    check(git(repo,"rev-parse","HEAD")===report.baseline,"direct task committed");
+    record("direct workspace preview, undo and archive");
   }
 }
 async function cleanup() {

@@ -36,6 +36,8 @@ export interface GlobalFeedEntry {
     executorId?: string;
     modelId?: string;
     reasoningEffort?: string;
+    expectedBranch?: string;
+    deliveryMode?: "direct"|"isolated";
     permLevel?: "read_only" | "worktree_write";
     approvalPolicy?: ApprovalPolicy;
   };
@@ -80,6 +82,8 @@ interface GlobalAssistantViewProps {
     taskId?: string;
     controlAction?: "pause" | "resume" | "cancel";
     disambiguationId?: string;
+    expectedBranch?: string;
+    deliveryMode?: "direct"|"isolated";
     permLevel?: "read_only" | "worktree_write";
     approvalPolicy?: ApprovalPolicy;
     forceNewTask?: boolean;
@@ -168,6 +172,9 @@ export function GlobalAssistantView({
   const projectNameById = (projectId: string | null | undefined) =>
     projectId ? projects.find((p) => p.id === projectId)?.name ?? null : null;
 
+  const [override,setOverride]=useState<{id:string;mode:"direct"|"isolated"}>();
+  const deliveryMode=activeProject?.directAuthorized && effectiveScope==="project"
+    ? (override?.id===activeProject.id ? override.mode : activeProject.defaultDeliveryMode) : "isolated";
   const projectSupportsIsolation = Boolean(effectiveScope === "project" && activeProject?.isGitRepo);
   const effectiveApprovalPolicy: ApprovalPolicy =
     approvalPolicy ||
@@ -187,10 +194,13 @@ export function GlobalAssistantView({
         executorId: executorId || undefined,
         modelId: modelId || undefined,
         reasoningEffort: reasoningEffort || undefined,
+        expectedBranch: deliveryMode==="direct" ? activeProject?.currentBranch ?? "" : undefined,
+        deliveryMode,
         permLevel: readOnlyMode ? "read_only" : undefined,
         approvalPolicy: approvalPolicy || undefined,
         scopeLabel,
       });
+      setOverride(undefined);
     } catch (err: any) {
       setError(err?.message ?? String(err));
     } finally {
@@ -229,7 +239,7 @@ export function GlobalAssistantView({
               </div>
               <h1 className="doc-title">选择一个本地项目目录</h1>
               <p style={{ margin: 0, color: "var(--ink-secondary)", fontSize: "14px", lineHeight: 1.65 }}>
-                添加目录后即可在超级助理中对话与派发子代理：Git 项目的代码改动会在独立分支推进，验收后再应用或合并；非 Git 普通目录默认只读保护。
+                添加目录后即可在超级助理中对话与派发子代理：Git 项目默认在独立分支推进，验收后再应用或合并；非 Git 普通目录默认只读保护。
               </p>
               <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBlockStart: 4 }}>
                 <button
@@ -280,7 +290,7 @@ export function GlobalAssistantView({
               <span>
                 {effectiveScope === "project" && activeProject
                   ? activeProject.isGitRepo
-                    ? `在「${activeProject.name}」内发起新任务或问答；代码改动在独立分支推进，补充旧任务可进入左侧任务线程`
+                    ? `在「${activeProject.name}」内发起新任务或问答；新任务按所选开发模式推进，补充旧任务可进入左侧任务线程`
                     : `在普通目录「${activeProject.name}」（非 Git）内工作；当前默认${activeProject.defaultPermLevel === "read_only" ? "只读分析" : "直接修改原目录（串行互斥）"}`
                   : "跨项目统一问答、查询进度或通过 @项目名 / 控制指令调度子代理"}
               </span>
@@ -383,7 +393,7 @@ export function GlobalAssistantView({
                     )}
 
                     {r?.action === "context_preview" && (
-                      <ContextPreview preview={r} onCancel={() => onCancelPreview(entry.id)} onConfirm={contextSelection =>
+                      <ContextPreview direct={entry.requestMeta?.deliveryMode==="direct"} preview={r} onCancel={() => onCancelPreview(entry.id)} onConfirm={contextSelection =>
                         onSubmitAssistant({
                           ...entry.requestMeta,
                           text:entry.inputText, scopeLabel:entry.scopeLabel,
@@ -458,7 +468,9 @@ export function GlobalAssistantView({
                                 text: "基于这份分析结果开发并验证修复", scopeLabel,
                                 executorId: executorId || undefined, modelId: modelId || undefined,
                                 reasoningEffort: reasoningEffort || undefined, approvalPolicy: approvalPolicy || undefined,
-                                permLevel: readOnlyMode ? "read_only" : undefined,
+                                expectedBranch: deliveryMode==="direct" ? activeProject?.currentBranch ?? "" : undefined,
+        deliveryMode,
+        permLevel: readOnlyMode ? "read_only" : undefined,
                               })}>基于此结果开发</button>
                             )}
                           </section>
@@ -553,6 +565,8 @@ export function GlobalAssistantView({
                                     executorId: entry.requestMeta?.executorId,
                                     modelId: entry.requestMeta?.modelId,
                                     reasoningEffort: entry.requestMeta?.reasoningEffort,
+                                    expectedBranch: entry.requestMeta?.expectedBranch,
+                                    deliveryMode: entry.requestMeta?.deliveryMode,
                                     permLevel: entry.requestMeta?.permLevel,
                                     approvalPolicy: entry.requestMeta?.approvalPolicy,
                                     scopeLabel: entry.scopeLabel,
@@ -579,7 +593,9 @@ export function GlobalAssistantView({
                                   executorId: entry.requestMeta?.executorId,
                                   modelId: entry.requestMeta?.modelId,
                                   reasoningEffort: entry.requestMeta?.reasoningEffort,
-                                  permLevel: entry.requestMeta?.permLevel,
+                                  expectedBranch: entry.requestMeta?.expectedBranch,
+                                    deliveryMode: entry.requestMeta?.deliveryMode,
+                                    permLevel: entry.requestMeta?.permLevel,
                                   approvalPolicy: entry.requestMeta?.approvalPolicy,
                                   forceNewTask: true,
                                   scopeLabel: entry.scopeLabel,
@@ -658,7 +674,17 @@ export function GlobalAssistantView({
             />
           </div>
 
-          {effectiveApprovalPolicy === "full_auto" && !readOnlyMode && (
+          {projectSupportsIsolation && activeProject && !readOnlyMode && !attachedTask && (
+            <div className="composer-context-bar">
+              <select className="agent-select" aria-label="本次开发模式" value={deliveryMode}
+                onChange={e=>setOverride({id:activeProject.id,mode:e.target.value as "direct"|"isolated"})}>
+                <option value="isolated">隔离开发</option>
+                {activeProject.directAuthorized && <option value="direct">直接开发</option>}
+              </select>
+              <span>{activeProject.rootPath} · {activeProject.directAuthorized ? activeProject.currentBranch ?? "未绑定分支" : activeProject.defaultBranch} {deliveryMode==="isolated"?"· 新建独立工作树":"· 写入原目录"}</span>
+            </div>
+          )}
+          {deliveryMode!=="direct" && effectiveApprovalPolicy === "full_auto" && !readOnlyMode && (
             <div
               className="composer-context-bar"
               style={{ background: "var(--rose-bg, #fff1f2)", borderColor: "var(--rose)", color: "var(--rose)" }}

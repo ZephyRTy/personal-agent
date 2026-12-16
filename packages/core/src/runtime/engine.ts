@@ -127,7 +127,40 @@ export function detectReadOnlyConstraint(text: string): boolean {
   );
 }
 
+import * as direct from "./direct.ts";
+
 export class TaskRuntimeEngine {
+  private directFile(id:string) { return join(this.artifactsDir,id,"changes.json"); }
+  directChanges(id:string) {
+    if (!this.store.getTask(id)?.directRoot || !existsSync(this.directFile(id))) return;
+    const {edits, pending, verification}=direct.loadJournal(this.directFile(id));
+    return {edits:pending ? [...edits,...pending] : edits, interrupted:!!pending, verification};
+  }
+  undoDirect(id:string) {
+    const task=this.store.getTask(id);
+    if (!task?.directRoot || task.status==="archived") throw Error("不可撤销");
+    if (!task.projectId || !this.store.getProject(task.projectId)?.directAuthorized) throw Error("请先恢复直接开发授权");
+    this.assertNoUnconfirmedRun(id,"undo");
+    this.assertNoDirectoryWriteConflict(task.directRoot,id);
+    direct.undo(this.directFile(id));
+  }
+  private waiting = new Map<string,NodeJS.Timeout>();
+  private enqueueDirect(task:Task, opts:Parameters<TaskRuntimeEngine["dispatchRun"]>[1]) {
+    const timer=setInterval(()=>{
+      if (!this.waiting.has(task.id)) {clearInterval(timer);return;}
+      const live=this.store.getTask(task.id);
+      if (live?.status==="queued") {
+        try { this.assertNoDirectoryWriteConflict(task.directRoot!,task.id); } catch { return; }
+      }
+      clearInterval(timer);
+      this.waiting.delete(task.id);
+      if (live?.status==="queued") void this.dispatchRun(task.id,opts).catch(err=>{
+        if (this.store.getTask(task.id)?.status==="queued")
+          this.store.transitionTaskStatus(task.id,"paused",{reason:String(err)});
+      });
+    },300);
+    this.waiting.set(task.id,timer.unref());
+  }
   reviewAnswer?: (goal: string, answer: string, signal: AbortSignal) =>
     Promise<{complete:boolean; answer:string} | null>;
   public readonly store: HarnessStore;
@@ -575,6 +608,9 @@ export class TaskRuntimeEngine {
    */
   private assertNoDirectoryWriteConflict(targetCwd: string, excludingTaskId: string): void {
     const targetReal = canonicalizeDirPath(targetCwd);
+    for (const id of this.verifyingTasks) {
+      if (this.store.getTask(id)?.directRoot===targetReal) throw Error("该目录正在校验");
+    }
 
     for (const activeCtx of this.activeRuns.values()) {
       if (activeCtx.taskId === excludingTaskId) continue;
@@ -668,6 +704,8 @@ export class TaskRuntimeEngine {
   updateProject(projectId: string, patch: UpdateProjectInput): Project | null {
     const current = this.store.getProject(projectId);
     if (!current) return null;
+    if (patch.defaultDeliveryMode==="direct" && !(current.isGitRepo && (patch.directAuthorized ?? current.directAuthorized)))
+      throw Error("请先授权 Git 工作区直接写入");
     if (patch.defaultApprovalPolicy && !current.isGitRepo) {
       if (patch.defaultApprovalPolicy === "auto_workspace" || patch.defaultApprovalPolicy === "full_auto") {
         throw new Error(
@@ -846,6 +884,8 @@ export class TaskRuntimeEngine {
     reasoningEffort?: string | null;
     permLevel?: PermissionLevel;
     approvalPolicy?: ApprovalPolicy;
+    expectedBranch?: string;
+    deliveryMode?: "isolated"|"direct";
     autoStart?: boolean;
   }): Promise<{ deduplicated: boolean; task: Task; run: Run | null }> {
     const project = input.projectId ? this.store.getProject(input.projectId) : null;
@@ -858,7 +898,14 @@ export class TaskRuntimeEngine {
       isGitRepo: Boolean(project?.isGitRepo),
     });
 
+    const useDirect = permLevel==="worktree_write" && (input.deliveryMode ?? project?.defaultDeliveryMode)==="direct";
+    if (useDirect && (!project?.directAuthorized || !project.isGitRepo || !["agy-acp","codex-exec"].includes(executorId)))
+      throw Error("直接开发需要项目明确授权并使用 AGY 或 Codex");
+    const binding=useDirect ? direct.identity(project!.rootPath) : undefined;
+    if (binding && input.expectedBranch!==undefined && binding.branch!==input.expectedBranch)
+      throw Error("预览后分支发生变化，请刷新后重试");
     const created = this.store.createTaskWithEvent({
+      direct: binding,
       dispatchContext: input.dispatchContext,
       idempotencyKey: input.idempotencyKey,
       requestFingerprint: input.requestFingerprint,
@@ -898,7 +945,7 @@ export class TaskRuntimeEngine {
     let task = created.task;
 
     // F03: Provision isolated Git Worktree when writing to a Git repo
-    if (project && project.isGitRepo && permLevel === "worktree_write") {
+    if (!task.directRoot && project && project.isGitRepo && permLevel === "worktree_write") {
       const wt = this.worktrees.createWorktree(project.rootPath, project.id, task.id);
       task = this.store.assignWorktree(task.id, wt);
     }
@@ -909,14 +956,22 @@ export class TaskRuntimeEngine {
 
     // WP-06 (E4): Only inherit project.defaultModel / defaultEffort when staying on the project's default executor family!
     const useProjectDefaultModel = Boolean(project && executorId === project.defaultExecutorId);
-    const run = await this.dispatchRun(task.id, {
+    const startup = {
       executorId,
       modelId: input.modelId ?? (useProjectDefaultModel ? project?.defaultModel : undefined) ?? undefined,
       reasoningEffort:
         input.reasoningEffort ?? (useProjectDefaultModel ? project?.defaultEffort : undefined) ?? undefined,
       approvalPolicy,
       prompt: this.buildInitialPrompt(task),
-    });
+    };
+    if (task.directRoot) {
+      try { this.assertNoDirectoryWriteConflict(task.directRoot,task.id); }
+      catch {
+        this.enqueueDirect(task,startup);
+        return {deduplicated:false,task,run:null};
+      }
+    }
+    const run=await this.dispatchRun(task.id,startup);
 
     return { deduplicated: false, task: this.store.getTask(task.id)!, run };
   }
@@ -968,7 +1023,18 @@ export class TaskRuntimeEngine {
 
     // CR-01 + WP-05 (D3): Hard Fail-Closed Isolation Guard — Git writable tasks MUST hold a valid isolated worktree
     // on its assigned task branch, and NEVER fall back to mutating the user's main project root directory!
-    if (project?.isGitRepo && effectivePermLevel === "worktree_write") {
+    const isDirect=!!task.directRoot && effectivePermLevel==="worktree_write";
+    if (task.directRoot) {
+      if (!project?.isGitRepo || project.rootPath!==task.directRoot || ["archived","cancelled"].includes(task.status))
+        throw Error("直接开发工作区不可用");
+      const base=direct.identity(task.directRoot);
+      if (base.branch!==task.targetBranch || base.head!==task.baseCommit) throw Error("工作区分支或 HEAD 已变化");
+      if (isDirect) {
+        if (!project.directAuthorized || !["agy-acp","codex-exec"].includes(adapter.id)) throw Error("禁止直接开发");
+        this.assertNoDirectoryWriteConflict(task.directRoot,taskId);
+        direct.baseline(this.directFile(taskId),base);
+      }
+    } else if (project?.isGitRepo && effectivePermLevel === "worktree_write") {
       if (!task.worktreePath || !existsSync(task.worktreePath)) {
         throw new Error(
           `Refusing writable dispatch on task ${taskId}: Git project task has no valid isolated worktree (archived or cleaned tasks cannot write directly to main repo root)`
@@ -1090,12 +1156,13 @@ export class TaskRuntimeEngine {
         taskId,
         runId: run.id,
         cwd,
-        prompt: opts.prompt,
+        directProposal: isDirect,
+        prompt: isDirect ? opts.prompt+direct.editProtocol : opts.prompt,
         modelId: resolvedWire.wireModelId,
         reasoningEffort: resolvedWire.wireEffort,
-        permLevel: effectivePermLevel,
-        approvalPolicy: effectiveApprovalPolicy,
-        resumeSessionId: opts.resumeSessionId,
+        permLevel: isDirect ? "read_only" : effectivePermLevel,
+        approvalPolicy: isDirect ? "strict" : effectiveApprovalPolicy,
+        resumeSessionId: isDirect ? undefined : opts.resumeSessionId,
         logFilePath,
         onRuntimeInfo: (info) => {
           if (typeof info.pid === "number") ctx.observedPid = info.pid;
@@ -1142,7 +1209,7 @@ export class TaskRuntimeEngine {
           });
           const evalRes = evaluateApprovalByPolicy({
             policy: livePolicy,
-            permLevel: effectivePermLevel,
+            permLevel: isDirect ? "read_only" : effectivePermLevel,
             isGitRepo: Boolean(project?.isGitRepo),
             worktreePath: liveTask?.worktreePath ?? project?.rootPath ?? null,
             toolName: payload.toolName,
@@ -1289,6 +1356,15 @@ export class TaskRuntimeEngine {
           result.stopReason === "completed" ? result.reviewCandidate : undefined;
         const original = result.summary.trim() || candidate || "";
         let answer = original;
+        if (isDirect && stopEvidence.confirmed && result.stopReason==="completed" && !deniedWrite && !rejected.length) {
+          if (!this.store.getProject(task.projectId!)?.directAuthorized) throw Error("直接开发授权已撤销");
+          try { answer=direct.deliver(this.directFile(taskId),original); }
+          catch (err) {
+            this.store.transitionTaskStatus(taskId,"paused",{reason:String(err)});
+            delivery.reason=String(err);
+            answer="直接开发已暂停。"+String(err);
+          }
+        } else if (isDirect && rejected.length) deniedWrite=true;
         if (result.stopReason === "cancelled") {
           delivery.status = "cancelled";
         } else if (deniedWrite || (rejected.length && (!answer || result.stopReason !== "completed"))) {
@@ -2035,6 +2111,7 @@ export class TaskRuntimeEngine {
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
     if (!project) throw new Error(`Task ${taskId} has no bound project`);
 
+    this.assertNoDirectoryWriteConflict(project.rootPath,taskId);
     const snapshot = this.store.getReviewSnapshot(snapshotId);
     if (!snapshot || snapshot.taskId !== taskId) {
       throw new Error(`ReviewSnapshot ${snapshotId} not found for task ${taskId}`);
@@ -2078,6 +2155,7 @@ export class TaskRuntimeEngine {
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
     if (!project) throw new Error(`Task ${taskId} has no bound project`);
 
+    this.assertNoDirectoryWriteConflict(project.rootPath,taskId);
     const snapshot = this.store.getReviewSnapshot(snapshotId);
     if (!snapshot || snapshot.taskId !== taskId) {
       throw new Error(`ReviewSnapshot ${snapshotId} not found for task ${taskId}`);
@@ -2158,6 +2236,12 @@ export class TaskRuntimeEngine {
       throw new Error(`No accessible workspace directory for task ${taskId}`);
     }
 
+    if (task.directRoot) {
+      if (opts.command) throw Error("直接开发仅允许手动运行项目默认校验");
+      if (!project?.directAuthorized || project.rootPath!==task.directRoot || task.status==="archived") throw Error("直接开发授权不可用");
+      this.assertNoDirectoryWriteConflict(cwd,taskId);
+      direct.validate(this.directFile(taskId));
+    }
     const command = opts.command?.trim() || this.detectDefaultVerifyCommand(cwd);
     if (!command) {
       throw new Error("未自动识别到可用的校验命令，请在命令框中指定要运行的校验命令（如 npm test）");
@@ -2196,6 +2280,9 @@ export class TaskRuntimeEngine {
           afterSnap.indexTreeHash !== snapshot.indexTreeHash || afterSnap.worktreeHead !== snapshot.worktreeHead;
       }
 
+      if (task.directRoot) {
+        try { direct.validate(this.directFile(taskId)); } catch { changedDuringVerify=true; }
+      }
       const verificationStatus: VerificationStatus = changedDuringVerify
         ? "unverified"
         : execRes.exitCode === 0
@@ -2242,6 +2329,7 @@ export class TaskRuntimeEngine {
         .filter(Boolean)
         .join("\n");
 
+      if (task.directRoot) direct.recordVerification(this.directFile(taskId),verificationStatus);
       if (snapshot) {
         snapshot = this.store.updateReviewSnapshotVerification(
           snapshot.id,

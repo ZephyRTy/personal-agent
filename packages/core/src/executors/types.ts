@@ -39,6 +39,7 @@ export interface ExecutorRunRequest {
   approvalPolicy?: ApprovalPolicy;
   resumeSessionId?: string | null;
   logFilePath: string;
+  directProposal?: boolean;
   timeoutMs?: number;
   onStream: (event: StreamEvent) => void;
   onPermissionRequest: (payload: PermissionCallbackPayload) => Promise<PermissionOutcome>;

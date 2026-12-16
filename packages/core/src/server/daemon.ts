@@ -333,7 +333,8 @@ export class CoreDaemonServer {
       }
       // Projects
       if (method === "GET" && path === "/api/projects") {
-        sendJson(res, 200, { projects: this.runtime.store.listProjects() });
+        sendJson(res, 200, { projects: this.runtime.store.listProjects().map(p=>p.isGitRepo && p.directAuthorized ?
+          {...p,currentBranch:this.runtime.worktrees.getCurrentBranchOrNull(p.rootPath)} : p) });
         return;
       }
       if (method === "POST" && path === "/api/projects") {
@@ -539,6 +540,7 @@ export class CoreDaemonServer {
           undelivered: this.runtime.inspectTaskUndelivered(task.id),
           recoveryInfo: this.runtime.getTaskRecoveryInfo(task.id),
           taskAllowPatterns: this.runtime.getTaskAllowPatterns(task.id),
+          directChanges: this.runtime.directChanges(task.id),
           snapshotStale: this.runtime.isLatestSnapshotStale(task.id),
         });
         return;
@@ -553,10 +555,15 @@ export class CoreDaemonServer {
       }
 
       const taskAction = path.match(
-        /^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|append|snapshot|verify|apply|merge|complete|discard|open-ide|terminal-exec|recheck-stop)$/
+        /^\/api\/tasks\/([^/]+)\/(undo-direct|pause|resume|cancel|handoff|append|snapshot|verify|apply|merge|complete|discard|open-ide|terminal-exec|recheck-stop)$/
       );
       if (method === "POST" && taskAction) {
         const [, taskId, action] = taskAction;
+        if (action === "undo-direct") {
+          this.runtime.undoDirect(taskId);
+          sendJson(res,200,{ok:true});
+          return;
+        }
         if (action === "recheck-stop") {
           const body = RecheckStopInputSchema.parse(await readJsonBody(req));
           const out = this.runtime.recheckUnconfirmedStop(taskId, undefined, {
@@ -583,6 +590,7 @@ export class CoreDaemonServer {
           return;
         }
         if (action === "terminal-exec") {
+          if (this.runtime.store.getTask(taskId)?.directRoot) throw Error("直接开发任务不开放内置终端");
           const task = this.runtime.store.getTask(taskId);
           if (!task) {
             sendJson(res, 404, { error: "Task not found" });

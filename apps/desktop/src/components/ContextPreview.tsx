@@ -8,10 +8,12 @@ import {
 type Preview = Extract<CommandRouteResult, { action: "context_preview" }>;
 
 export function ContextPreview({
+  direct,
   preview,
   onConfirm,
   onCancel,
 }: {
+  direct?: boolean;
   preview: Preview;
   onCancel: () => Promise<boolean>;
   onConfirm: (selection: ContextSelection) => Promise<void>;
@@ -57,7 +59,7 @@ export function ContextPreview({
           </details>
           <div>
             <span className="pill">
-              {source.permLevel === "read_only" ? "只读分析" : "允许工作树写入"}
+              {source.permLevel === "read_only" ? "只读分析" : direct ? "直接写入项目目录" : "允许工作树写入"}
             </span>{" "}
             {source.objective}
           </div>

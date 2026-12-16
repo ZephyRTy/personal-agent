@@ -27,6 +27,12 @@ require("node:readline")
       send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
       if (planning) {
         const text = params.input[0].text;
+        if (text.includes("DIRECTCHECK") && text.includes("由宿主写入")) {
+          const delta = JSON.stringify({summary:"完成预览",files:[{path:"guard.txt",content:"preview\n"}]});
+          send({method:"item/agentMessage/delta",params:{threadId,turnId,itemId:"direct",delta}});
+          send({method:"turn/completed",params:{threadId,turn:{id:turnId,status:"completed"}}});
+          return;
+        }
         if (
           ![
             "分析产物",

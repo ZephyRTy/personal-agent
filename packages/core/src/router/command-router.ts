@@ -173,6 +173,8 @@ function computeCommandFingerprint(input: SubmitCommandInput): string {
     executorId: input.executorId ?? null,
     modelId: input.modelId ?? null,
     reasoningEffort: input.reasoningEffort ?? null,
+    expectedBranch: input.expectedBranch,
+    deliveryMode: input.deliveryMode,
     permLevel: input.permLevel ?? null,
     approvalPolicy: input.approvalPolicy ?? null,
     constraints: normalizedConstraints,
@@ -1218,6 +1220,8 @@ export class CommandRouter {
       executorId: chosenExecutorId,
       modelId: input.modelId,
       reasoningEffort: input.reasoningEffort,
+      expectedBranch: input.expectedBranch,
+      deliveryMode: input.deliveryMode,
       permLevel: finalPermLevel,
       approvalPolicy: input.approvalPolicy,
     });

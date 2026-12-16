@@ -61,6 +61,7 @@ export interface TaskDetailPayload {
   queuedSupplements?: QueuedSupplementItem[];
   undelivered?: UndeliveredSummary;
   recoveryInfo?: TaskRecoveryInfo;
+  directChanges?: {edits:{path:string;before:string|null;after:string}[];interrupted:boolean;verification?:string};
   taskAllowPatterns?: string[];
   snapshotStale?: boolean;
 }
@@ -341,6 +342,9 @@ export class HarnessApiClient {
       supersededQueuedCount?: number;
       queuedSupplements: QueuedSupplementItem[];
     }>("POST", `/api/tasks/${id}/append`, body);
+  }
+  undoDirect(id:string) {
+    return this.request("POST", `/api/tasks/${id}/undo-direct`);
   }
   captureSnapshot(id: string) {
     return this.request<{ snapshot: ReviewSnapshot; fullDiff: string }>("POST", `/api/tasks/${id}/snapshot`);

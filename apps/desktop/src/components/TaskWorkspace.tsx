@@ -692,7 +692,7 @@ export function TaskWorkspace({
                   )
                 )}
 
-                {task.worktreePath && (
+                {(task.worktreePath || task.directRoot) && (
                   <button
                     type="button"
                     className="menu-item"
@@ -1171,8 +1171,30 @@ export function TaskWorkspace({
             </section>
           )}
 
+          {task.directRoot && <section aria-label="直接开发交付" style={{padding:12,maxHeight:"35vh",overflow:"auto"}}>
+            <div>直接开发 · {task.directRoot} · {task.targetBranch}</div>
+            {detail.directChanges?.interrupted && <strong>写入中断，请人工核对文件和恢复记录</strong>}
+            {detail.directChanges?.edits.map(e=><details key={e.path}>
+              <summary>{e.path} · 查看本次差异</summary>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:12}}>
+                <pre style={{overflow:"auto"}}>修改前{"\n"}{e.before??"（新文件）"}</pre>
+                <pre style={{overflow:"auto"}}>修改后{"\n"}{e.after}</pre>
+              </div>
+            </details>)}
+            <div className="delivery-bar-actions">
+              <span>{detail.directChanges?.verification==="verified_pass"?"校验通过":detail.directChanges?.verification==="failed"?"校验失败":"未校验"}</span>
+              {!isRunning && !isStopUnconfirmed && task.status!=="archived" && <>
+                <button className="btn" disabled={verifying} onClick={()=>void handleVerify()}>运行校验</button>
+                <button className="btn" disabled={verifying || !detail.directChanges?.edits.length} onClick={async()=>{
+                  if (!window.confirm("撤销本任务的全部改动？如有外部修改将停止。")) return;
+                  try {await client.undoDirect(task.id); await onRefresh();} catch(err){setNotice({tone:"amber",text:String(err)});}
+                }}>撤销本次改动</button>
+                {task.status==="ready_for_review" && <button className="btn btn-primary" disabled={verifying} onClick={()=>void handleComplete()}>完成任务并保留文件</button>}
+              </>}
+            </div>
+          </section>}
           {/* Zero-file-diff completion bar (read-only tasks OR writable tasks that produced no code edits) */}
-          {(task.status === "ready_for_review" || task.status === "answered") && !hasFileChanges && (
+          {(task.status === "ready_for_review" || task.status === "answered") && !task.directRoot && !hasFileChanges && (
             <section className="delivery-bar neutral" aria-label="无代码改动收尾">
               <div className="delivery-bar-text">
                 <CheckCircle2 size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />

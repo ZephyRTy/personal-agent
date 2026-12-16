@@ -208,7 +208,8 @@ export class AgyAcpAdapter implements ExecutorAdapter {
         }
         if (activeSessionId) {
           const modeId = req.permLevel === "read_only" ? "plan" : useFullAuto ? "auto" : "default";
-          await transport.setMode(activeSessionId, modeId).catch(() => undefined);
+          if (req.directProposal) await transport.setMode(activeSessionId, "plan");
+        else await transport.setMode(activeSessionId, modeId).catch(() => undefined);
         }
 
         prompting = true;

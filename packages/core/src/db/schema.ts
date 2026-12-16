@@ -205,6 +205,9 @@ export class HarnessDatabase {
     ensureColumn("tasks", "dispatch_context_json", "TEXT");
     ensureColumn("runs", "reasoning_effort", "TEXT");
     ensureColumn("runs", "cwd", "TEXT");
+    ensureColumn("projects", "direct_authorized", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("projects", "delivery_mode", "TEXT NOT NULL DEFAULT 'isolated'");
+    ensureColumn("tasks", "direct_root", "TEXT");
     ensureColumn("runs", "delivery_json", "TEXT");
     ensureColumn("runs", "perm_level", "TEXT");
     ensureColumn("queued_supplements", "reasoning_effort", "TEXT");

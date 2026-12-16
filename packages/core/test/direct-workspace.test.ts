@@ -1,0 +1,167 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  mkdtempSync,
+  realpathSync,
+  readFileSync,
+  writeFileSync,
+  symlinkSync,
+  existsSync,
+  rmSync,
+  mkdirSync,
+} from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { setTimeout as wait } from "node:timers/promises";
+import * as direct from "../src/runtime/direct.ts";
+import {
+  ExecutorRegistry,
+  HarnessStore,
+  TaskRuntimeEngine,
+} from "../src/index.ts";
+import { AgyAcpAdapter } from "../src/executors/agy-acp.ts";
+function fixture(t: test.TestContext) {
+  const temp = realpathSync(mkdtempSync(join(tmpdir(), "direct-")));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const root = join(temp, "root");
+  mkdirSync(root);
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: root, encoding: "utf8" });
+  const page = join(root, "page");
+  git("init", "-q", "-b", "main");
+  writeFileSync(page, "base");
+  git("add", ".");
+  git(
+    "-c",
+    "user.email=t@example.com",
+    "-c",
+    "user.name=T",
+    "commit",
+    "-qm",
+    "base",
+  );
+  writeFileSync(page, "staged");
+  git("add", ".");
+  writeFileSync(page, "user");
+  writeFileSync(join(root, "note"), "existing");
+  return { root, page, git, temp, file: join(temp, "state.json") };
+}
+const change = (content: string, path = "page") =>
+  JSON.stringify({ summary: "ok", files: [{ path, content }] });
+test("direct: multiple edits, restart, preserve staged/unstaged/untracked", (t) => {
+  const { root, page, git, file } = fixture(t);
+  const base = direct.identity(root);
+  direct.baseline(file, base);
+  direct.deliver(file, change("one"));
+  direct.baseline(file, base);
+  direct.deliver(file, change("two"));
+  direct.deliver(file, change("new", "new.txt"));
+  direct.deliver(file, change("modified", "note"));
+  assert.equal(readFileSync(page, "utf8"), "two");
+  direct.undo(file);
+  assert.equal(readFileSync(page, "utf8"), "user");
+  assert.equal(readFileSync(join(root, "note"), "utf8"), "existing");
+  assert.equal(existsSync(join(root, "new.txt")), false);
+  assert.equal(git("show", ":page"), "staged");
+  assert.deepEqual(direct.identity(root), base);
+});
+test("direct: branch, index, links, late edits and interrupted recovery fail closed", (t) => {
+  const { root, page, git, file } = fixture(t);
+  symlinkSync(page, join(root, "alias"));
+  direct.baseline(file, direct.identity(root));
+  for (const path of ["alias", "../x", ".git/config", "/tmp/x"])
+    assert.throws(() => direct.deliver(file, change("bad", path)));
+  direct.deliver(file, change("agent"));
+  git("switch", "-qc", "other");
+  assert.throws(() => direct.undo(file));
+  git("switch", "-q", "main");
+  writeFileSync(page, "human");
+  assert.throws(() => direct.deliver(file, change("agent2")));
+  assert.throws(() => direct.undo(file));
+  assert.equal(readFileSync(page, "utf8"), "human");
+  git("add", "page");
+  assert.throws(() => direct.deliver(file, change("new", "new.txt")));
+});
+test("direct: authorization, queue, pinning, undo conflict and archive", async (t) => {
+  const { root, page, temp } = fixture(t);
+  const registry = new ExecutorRegistry();
+  const mock = new AgyAcpAdapter();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let calls = 0;
+  mock.startRun = async (req) => {
+    assert.equal(req.permLevel, "read_only");
+    assert.equal(req.cwd, root);
+    const n = ++calls;
+    return {
+      requestCancel() {},
+      done: gate.then(() => ({
+        stopReason: "completed" as const,
+        summary: change("v" + n),
+      })),
+      confirmStop: async () => ({
+        confirmed: true,
+        method: "already_exited" as const,
+        cancelSent: false,
+        confirmedAt: new Date().toISOString(),
+        exitCode: 0,
+        exitSignal: null,
+      }),
+    };
+  };
+  registry.register(mock);
+  const store = new HarnessStore(join(temp, "db"));
+  t.after(() => store.close());
+  const rt = new TaskRuntimeEngine({ dataDir: temp, store, registry });
+  const p = rt.registerProject({
+    rootPath: root,
+    name: "x",
+    scopePartition: "personal",
+    defaultExecutorId: mock.id,
+  });
+  const request = {
+    projectId: p.id,
+    title: "x",
+    goal: "edit",
+    deliveryMode: "direct" as const,
+  };
+  await assert.rejects(rt.createAndStartTask(request), /授权/);
+  rt.updateProject(p.id, {
+    directAuthorized: true,
+    defaultDeliveryMode: "direct",
+  });
+  const first = await rt.createAndStartTask(request);
+  const second = await rt.createAndStartTask(request);
+  assert.equal(second.task.status, "queued");
+  assert.equal(calls, 1);
+  rt.updateProject(p.id, { defaultDeliveryMode: "isolated" });
+  release();
+  for (
+    let i = 0;
+    i < 60 && store.getTask(second.task.id)?.status !== "ready_for_review";
+    i++
+  )
+    await wait(50);
+  assert.equal(readFileSync(page, "utf8"), "v2");
+  assert.throws(() => rt.undoDirect(first.task.id));
+  rt.completeTask(second.task.id);
+  assert.equal(readFileSync(page, "utf8"), "v2");
+  assert.equal(store.getTask(first.task.id)?.directRoot, root);
+});
+test("direct: interrupted journal blocks redelivery and undo", (t) => {
+  const { root, file, page } = fixture(t);
+  const journal = direct.baseline(file, direct.identity(root));
+  writeFileSync(
+    file,
+    JSON.stringify({
+      ...journal,
+      pending: [{ path: "page", before: "user", after: "agent" }],
+    }),
+  );
+  assert.throws(() => direct.deliver(file, change("bad")), /中断/);
+  assert.throws(() => direct.undo(file), /中断/);
+  assert.equal(readFileSync(page, "utf8"), "user");
+});

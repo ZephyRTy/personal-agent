@@ -10,6 +10,8 @@ const ContextSelectionSchema = z.object({
 export type ContextSelection = z.infer<typeof ContextSelectionSchema>;
 
 export const SubmitCommandInputSchema = z.object({
+  expectedBranch: z.string().optional(),
+  deliveryMode: z.enum(["isolated","direct"]).optional(),
   referenceRunId: z.string().min(1).optional(),
   contextSelection: ContextSelectionSchema.optional(),
   idempotencyKey: z.string().min(1),
