@@ -18,11 +18,15 @@
     "dev:core": "npm --workspace @personal-agent/core run dev",
     "dev:desktop": "npm --workspace @personal-agent/desktop run dev:electron",
     "dev:candidate": "node scripts/launch-candidate.mjs",
-    "build:desktop": "npm --workspace @personal-agent/desktop run build"
+    "build:desktop": "npm --workspace @personal-agent/desktop run build",
+    "acceptance": "npm run build:desktop && node scripts/acceptance/run.mjs",
+    "acceptance:live": "npm run acceptance -- --live",
+    "acceptance:all": "node docs/audit/m2-batch.mjs --acceptance"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/ws": "^8.18.1",
+    "playwright-core": "1.61.1",
     "typescript": "^5.8.3"
   }
 }

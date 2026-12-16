@@ -26,6 +26,7 @@ export * from "./server/daemon.ts";
 export * from "./utils/id.ts";
 export * from "./utils/process.ts";
 export * from "./utils/fingerprint.ts";
+export * from "./utils/data-dir-lock.ts";
 
 export interface BootstrapOptions {
   dataDir: string;
@@ -77,6 +78,7 @@ export function createHarnessCore(opts: BootstrapOptions) {
   const server = new CoreDaemonServer({
     runtime,
     router,
+    dataDir: opts.dataDir,
     port: opts.port ?? 0,
     authToken: opts.authToken,
     onShutdownRequested: opts.onShutdownRequested,

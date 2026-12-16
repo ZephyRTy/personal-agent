@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { join, resolve as resolvePath } from "node:path";
 import {
   buildApprovalPatternKey,
   classifyVerifyCommand,
   detectExecutorDirective,
   evaluateApprovalByPolicy,
+  narrowApprovalPolicy,
   narrowPermissionLevel,
   resolveEffectiveApprovalPolicy,
   resolveWireModelAndEffort,
@@ -60,7 +61,9 @@ interface ActiveRunContext {
   runId: string;
   executorId: string;
   projectId: string | null;
+  cwd: string;
   permLevel: PermissionLevel;
+  approvalPolicy: ApprovalPolicy;
   phase: "starting" | "running";
   handle: ExecutorRunHandle | null;
   observedPid?: number;
@@ -71,6 +74,28 @@ interface ActiveRunContext {
   startFinished: Promise<void>;
   resolveStartFinished: () => void;
   pendingApprovalResolvers: Map<string, (outcome: PermissionOutcome) => void>;
+}
+
+function canonicalizeDirPath(dirPath: string): string {
+  try {
+    return realpathSync(dirPath);
+  } catch {
+    return resolvePath(dirPath);
+  }
+}
+
+export function canSwitchApprovalPolicyInPlace(
+  executorId: string,
+  activePolicy: ApprovalPolicy,
+  nextPolicy: ApprovalPolicy
+): boolean {
+  if (activePolicy === nextPolicy) return true;
+  if (executorId === "direct-llm") return true;
+  // M2-07: Both AGY (`--dangerously-skip-permissions`) and Codex (`approvalPolicy: "never"`) lock full_auto at launch.
+  if (activePolicy === "full_auto" || nextPolicy === "full_auto") return false;
+  // Codex maps `strict` to native `"untrusted"` vs `"on-request"`, fixed per turn.
+  if (executorId === "codex-exec" && (activePolicy === "strict" || nextPolicy === "strict")) return false;
+  return true;
 }
 
 export interface TaskRuntimeOptions {
@@ -87,6 +112,7 @@ export interface QueuedSupplement {
   modelId?: string;
   reasoningEffort?: string;
   permLevelOverride?: PermissionLevel;
+  approvalPolicy?: ApprovalPolicy;
   createdAt: string;
 }
 
@@ -108,6 +134,12 @@ export class TaskRuntimeEngine {
   public readonly scratchReadOnlyDir: string;
 
   private activeRuns = new Map<string, ActiveRunContext>(); // keyed by taskId (covers both starting & running)
+  private verifyingTasks = new Set<string>(); // WP-05 (D2): mutually exclude dispatch/apply/merge/clean while independent verification runs
+  private inflightHandoffs = new Map<
+    string,
+    { fingerprint: string; promise: Promise<Run> }
+  >(); // M2-03 + WP-04 (B4): atomic in-flight dedup with full request fingerprint
+  private inflightTaskResumes = new Map<string, Promise<Run>>(); // WP-04 (B1): serialize/coalesce concurrent keyless resumes per task
   private taskAllowPatterns = new Map<string, Set<string>>(); // task-scoped "allow_for_task" patterns (never leak across tasks or restarts)
   private streamListeners = new Set<StreamDeltaListener>();
 
@@ -152,14 +184,18 @@ export class TaskRuntimeEngine {
     }
   }
 
-  /** T04 + CR-02: Recover any interrupted/unconfirmed runs on Daemon boot without silently re-running. */
+  private executorUsesSubprocess(executorId: string): boolean {
+    return executorId !== "direct-llm";
+  }
+
+  /** T04 + CR-02 + M2-05: Recover any interrupted/unconfirmed runs on Daemon boot without silently re-running. */
   recoverOnBoot(isGroupAliveFn: (pid: number) => boolean = isProcessGroupAlive): Task[] {
-    return this.store.recoverInterruptedRunsOnBoot(isGroupAliveFn);
+    return this.store.recoverInterruptedRunsOnBoot(isGroupAliveFn, (id) => this.executorUsesSubprocess(id));
   }
 
   /**
    * M2-P01: Computes truthful recovery classification for paused/interrupted tasks so UI distinguishes
-   * active user pause vs daemon-restart resumable vs unconfirmed still-alive process lock.
+   * active user pause vs daemon-restart resumable vs unconfirmed still-alive/unknown-PID process lock.
    */
   getTaskRecoveryInfo(taskId: string): TaskRecoveryInfo {
     const task = this.store.getTask(taskId);
@@ -172,6 +208,7 @@ export class TaskRuntimeEngine {
       expiredApprovalCount: 0,
       pendingSupplementCount: 0,
       unconfirmedPid: null,
+      stopUnconfirmedReason: null,
     };
     if (!task) return empty;
 
@@ -182,9 +219,8 @@ export class TaskRuntimeEngine {
     const pendingSupplements = this.store.listPendingSupplements(taskId);
 
     const expiredApprovalCount = approvals.filter((a) => a.status === "expired").length;
-    const lastRecoveryEv = [...events]
-      .reverse()
-      .find((e) => e.eventType === "task_state_changed" && e.payload?.reason === "daemon_restart_recovery");
+    // WP-07 (E1): Dedicated latest-recovery query avoids truncation when a task has >200 diagnostic events
+    const lastRecoveryEv = this.store.getLatestRecoveryEvent(taskId);
 
     const meaningfulEvents = events.filter(
       (e) =>
@@ -219,6 +255,7 @@ export class TaskRuntimeEngine {
           expiredApprovalCount,
           pendingSupplementCount: pendingSupplements.length,
           unconfirmedPid: persisted.pid ?? null,
+          stopUnconfirmedReason: persisted.pid != null ? "alive" : "pid_unknown",
         };
       }
     }
@@ -238,6 +275,7 @@ export class TaskRuntimeEngine {
         expiredApprovalCount,
         pendingSupplementCount: pendingSupplements.length,
         unconfirmedPid: null,
+        stopUnconfirmedReason: null,
       };
     }
 
@@ -245,17 +283,26 @@ export class TaskRuntimeEngine {
   }
 
   /**
-   * M2-P01: Re-probes an unconfirmed persisted run process group.
-   * Releases the write lock ONLY if the process group is confirmed exited (`!isGroupAliveFn(pid)`).
+   * M2-P01 + M2-05: Re-probes an unconfirmed persisted run process group.
+   * - Known PID: releases lock ONLY if `!isGroupAliveFn(pid)` (even if `forceManualConfirm` is true).
+   * - Missing PID (subprocess executor): NEVER silently unlocks; requires explicit `forceManualConfirm: true`
+   *   after the user confirms no residual process remains.
    */
   recheckUnconfirmedStop(
     taskId: string,
-    isGroupAliveFn: (pid: number) => boolean = isProcessGroupAlive
-  ): { confirmed: boolean; alive: boolean; pid: number | null; task: Task } {
+    isGroupAliveFn: (pid: number) => boolean = isProcessGroupAlive,
+    opts?: { forceManualConfirm?: boolean }
+  ): { confirmed: boolean; alive: boolean; pid: number | null; reason?: "alive" | "pid_unknown"; task: Task } {
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     if (this.activeRuns.has(taskId)) {
-      return { confirmed: false, alive: true, pid: this.activeRuns.get(taskId)?.observedPid ?? null, task };
+      return {
+        confirmed: false,
+        alive: true,
+        pid: this.activeRuns.get(taskId)?.observedPid ?? null,
+        reason: "alive",
+        task,
+      };
     }
     if (!task.activeRunId) {
       return { confirmed: true, alive: false, pid: null, task };
@@ -265,26 +312,63 @@ export class TaskRuntimeEngine {
       return { confirmed: true, alive: false, pid: persisted?.pid ?? null, task };
     }
 
-    const alive = persisted.pid ? isGroupAliveFn(persisted.pid) : false;
-    if (alive) {
-      return { confirmed: false, alive: true, pid: persisted.pid ?? null, task };
+    if (persisted.pid !== null) {
+      const alive = isGroupAliveFn(persisted.pid);
+      if (alive) {
+        return { confirmed: false, alive: true, pid: persisted.pid, reason: "alive", task };
+      }
+      const stopEvidence: StopEvidence = {
+        confirmed: true,
+        pid: persisted.pid,
+        cancelSent: false,
+        method: "already_exited",
+        exitCode: null,
+        exitSignal: null,
+        confirmedAt: new Date().toISOString(),
+      };
+      const res = this.store.confirmRunStopped(persisted.id, {
+        stopEvidence,
+        nextTaskStatus: "paused",
+        errorMessage: persisted.errorMessage ?? "Previous process confirmed exited after restart recheck",
+      });
+      return { confirmed: true, alive: false, pid: persisted.pid, task: res.task };
     }
 
-    const stopEvidence: StopEvidence = {
-      confirmed: true,
-      pid: persisted.pid ?? undefined,
-      cancelSent: false,
-      method: "already_exited",
-      exitCode: null,
-      exitSignal: null,
-      confirmedAt: new Date().toISOString(),
-    };
-    const res = this.store.confirmRunStopped(persisted.id, {
-      stopEvidence,
-      nextTaskStatus: "paused",
-      errorMessage: persisted.errorMessage ?? "Previous process confirmed exited after restart recheck",
-    });
-    return { confirmed: true, alive: false, pid: persisted.pid ?? null, task: res.task };
+    if (!this.executorUsesSubprocess(persisted.executorId)) {
+      const stopEvidence: StopEvidence = {
+        confirmed: true,
+        cancelSent: false,
+        method: "no_subprocess_executor",
+        exitCode: null,
+        exitSignal: null,
+        confirmedAt: new Date().toISOString(),
+      };
+      const res = this.store.confirmRunStopped(persisted.id, {
+        stopEvidence,
+        nextTaskStatus: "paused",
+        errorMessage: persisted.errorMessage ?? "In-process HTTP executor had no subprocess",
+      });
+      return { confirmed: true, alive: false, pid: null, task: res.task };
+    }
+
+    if (opts?.forceManualConfirm === true) {
+      const stopEvidence: StopEvidence = {
+        confirmed: true,
+        cancelSent: false,
+        method: "manual_confirm",
+        exitCode: null,
+        exitSignal: null,
+        confirmedAt: new Date().toISOString(),
+      };
+      const res = this.store.confirmRunStopped(persisted.id, {
+        stopEvidence,
+        nextTaskStatus: "paused",
+        errorMessage: "User manually confirmed no residual subprocess remains for unknown-PID run",
+      });
+      return { confirmed: true, alive: false, pid: null, task: res.task };
+    }
+
+    return { confirmed: false, alive: false, pid: null, reason: "pid_unknown", task };
   }
 
   /** M2-P04: List active task-scoped "allow_for_task" patterns */
@@ -338,21 +422,77 @@ export class TaskRuntimeEngine {
   }
 
   /**
-   * M2-P03: Read-only preview of the exact handoff brief & metadata before user confirms cross-executor handoff.
+   * S1 + S2 + S3: Single source of truth for effective next-run permission level and approval policy.
+   * Shared by BOTH `previewHandoffBrief` and `handoffOrResumeTask` so preview and dispatch never diverge,
+   * queued `read_only` / `strict` restrictions are never widened, and old queued `full_auto` never reverts
+   * a later tightened task policy.
+   */
+  private resolveNextRunAuthorization(
+    task: Task,
+    project: Project | null,
+    pending: QueuedSupplement[],
+    opts: {
+      permLevelOverride?: PermissionLevel;
+      approvalPolicy?: ApprovalPolicy;
+      willConsumePending: boolean;
+    }
+  ): {
+    effectivePermLevel: PermissionLevel;
+    effectiveApprovalPolicy: ApprovalPolicy;
+    shouldTightenTaskPolicy: boolean;
+  } {
+    const basePerm = narrowPermissionLevel(task.permLevel, opts.permLevelOverride);
+    const queuedRequiresReadOnly =
+      opts.willConsumePending && pending.some((p) => p.permLevelOverride === "read_only");
+    const effectivePermLevel: PermissionLevel = queuedRequiresReadOnly ? "read_only" : basePerm;
+
+    const queuedPolicies = opts.willConsumePending ? pending.map((p) => p.approvalPolicy) : [];
+    const mergedPolicy = opts.approvalPolicy
+      ? narrowApprovalPolicy([opts.approvalPolicy, ...queuedPolicies])
+      : narrowApprovalPolicy([task.approvalPolicy, ...queuedPolicies]);
+    const effectiveApprovalPolicy = resolveEffectiveApprovalPolicy({
+      requested: mergedPolicy,
+      taskPolicy: task.approvalPolicy,
+      projectPolicy: project?.defaultApprovalPolicy ?? null,
+      isGitRepo: Boolean(project?.isGitRepo),
+    });
+
+    const strictestOfTaskAndEffective = narrowApprovalPolicy([task.approvalPolicy, effectiveApprovalPolicy]);
+    const shouldTightenTaskPolicy =
+      !opts.approvalPolicy &&
+      strictestOfTaskAndEffective === effectiveApprovalPolicy &&
+      effectiveApprovalPolicy !== task.approvalPolicy;
+
+    return { effectivePermLevel, effectiveApprovalPolicy, shouldTightenTaskPolicy };
+  }
+
+  /**
+   * M2-P03 + S3: Read-only preview of the exact handoff brief & authorization metadata before user confirms handoff.
    */
   previewHandoffBrief(
     taskId: string,
-    opts: { targetExecutorId?: string; modelId?: string | null; permLevelOverride?: PermissionLevel } = {}
+    opts: {
+      targetExecutorId?: string;
+      modelId?: string | null;
+      permLevelOverride?: PermissionLevel;
+      approvalPolicy?: ApprovalPolicy;
+    } = {}
   ): HandoffPreview {
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     const runs = this.store.listRunsByTask(taskId);
     const prevRun = runs[0] ?? null;
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
-    const targetExecutorId = opts.targetExecutorId ?? prevRun?.executorId ?? project?.defaultExecutorId ?? "agy-acp";
-    const execCfg = this.store.getExecutorConfig(targetExecutorId);
-    const effectivePermLevel = narrowPermissionLevel(task.permLevel, opts.permLevelOverride);
     const pending = this.store.listPendingSupplements(taskId);
+    const lastPending = pending.length > 0 ? pending[pending.length - 1] : null;
+    const targetExecutorId =
+      opts.targetExecutorId ?? lastPending?.executorId ?? prevRun?.executorId ?? project?.defaultExecutorId ?? "agy-acp";
+    const execCfg = this.store.getExecutorConfig(targetExecutorId);
+    const auth = this.resolveNextRunAuthorization(task, project, pending, {
+      permLevelOverride: opts.permLevelOverride,
+      approvalPolicy: opts.approvalPolicy,
+      willConsumePending: pending.length > 0,
+    });
     const additionalInstruction = pending.length > 0 ? pending.map((p) => p.text).join("\n") : undefined;
     const briefText = this.buildHandoffBrief(task, additionalInstruction, prevRun);
 
@@ -387,9 +527,9 @@ export class TaskRuntimeEngine {
     return {
       briefText,
       targetExecutorId,
-      targetModelId: opts.modelId ?? execCfg?.defaultModel ?? null,
-      effectivePermLevel,
-      approvalPolicy: task.approvalPolicy,
+      targetModelId: opts.modelId ?? lastPending?.modelId ?? execCfg?.defaultModel ?? null,
+      effectivePermLevel: auth.effectivePermLevel,
+      approvalPolicy: auth.effectiveApprovalPolicy,
       goal: task.goal,
       constraints: task.constraints,
       changedFiles,
@@ -407,6 +547,9 @@ export class TaskRuntimeEngine {
    * Refuses any workspace mutation, cleanup, apply, merge, or re-dispatch while stop is unconfirmed.
    */
   private assertNoUnconfirmedRun(taskId: string, operation: string): void {
+    if (this.verifyingTasks.has(taskId)) {
+      throw new Error(`Cannot ${operation} task ${taskId} while independent verification is running`);
+    }
     if (this.activeRuns.has(taskId)) {
       throw new Error(`Cannot ${operation} task ${taskId} while an executor run is starting or active`);
     }
@@ -421,7 +564,84 @@ export class TaskRuntimeEngine {
     }
   }
 
+  /**
+   * M2-02: Real-path directory write mutual exclusion across BOTH in-memory active runs
+   * AND persisted unconfirmed runs in SQLite (covering symlinks, aliases, re-registered projects,
+   * and post-restart stop_unconfirmed locks).
+   */
+  private assertNoDirectoryWriteConflict(targetCwd: string, excludingTaskId: string): void {
+    const targetReal = canonicalizeDirPath(targetCwd);
+
+    for (const activeCtx of this.activeRuns.values()) {
+      if (activeCtx.taskId === excludingTaskId) continue;
+      if (activeCtx.permLevel !== "worktree_write") continue;
+      if (canonicalizeDirPath(activeCtx.cwd) === targetReal) {
+        throw new Error(
+          `目录写互斥冲突（不支持多任务并发写入）：任务 ${activeCtx.taskId} 正在写入同一真实目录，请等待其完成或切换为只读分析。`
+        );
+      }
+    }
+
+    for (const persisted of this.store.listUnconfirmedRuns()) {
+      if (persisted.taskId === excludingTaskId) continue;
+      const otherTask = this.store.getTask(persisted.taskId);
+      // R2: Read persisted run-level permLevel and cwd first so write locks survive project removal/re-registration.
+      const otherPerm: PermissionLevel = persisted.permLevel ?? otherTask?.permLevel ?? "worktree_write";
+      if (otherPerm !== "worktree_write") continue;
+      const otherProject = otherTask?.projectId ? this.store.getProject(otherTask.projectId) : null;
+      const otherCwd = persisted.cwd ?? otherTask?.worktreePath ?? otherProject?.rootPath;
+      if (!otherCwd) continue;
+      if (canonicalizeDirPath(otherCwd) === targetReal) {
+        throw new Error(
+          `目录写互斥冲突（不支持多任务并发写入）：任务 ${persisted.taskId}（run ${persisted.id}, stop_state='${persisted.stopState}'）在同一真实目录存在尚未确认停止的写入运行，请先确认其进程退出后再派发可写任务（或改用只读分析）。`
+        );
+      }
+    }
+  }
+
   // ---------- Projects ----------
+
+  /**
+   * R2 Defense-in-Depth: Reject removing a project via runtime API while any of its tasks
+   * still holds an active or unconfirmed writable run. (Even if the project row is removed directly
+   * in SQLite, persisted `runs.cwd` independently preserves the real-path directory write lock.)
+   */
+  deleteProject(projectId: string): boolean {
+    const project = this.store.getProject(projectId);
+    if (!project) return false;
+    const projectReal = canonicalizeDirPath(project.rootPath);
+    for (const activeCtx of this.activeRuns.values()) {
+      if (
+        activeCtx.permLevel === "worktree_write" &&
+        (activeCtx.projectId === projectId || canonicalizeDirPath(activeCtx.cwd) === projectReal)
+      ) {
+        throw new Error(
+          `无法移除项目「${project.name}」：任务 ${activeCtx.taskId} 正在执行可写运行，请先暂停或等待完成。`
+        );
+      }
+    }
+    for (const persisted of this.store.listUnconfirmedRuns()) {
+      const t = this.store.getTask(persisted.taskId);
+      const perm: PermissionLevel = persisted.permLevel ?? t?.permLevel ?? "worktree_write";
+      if (perm !== "worktree_write") continue;
+      const runDir = persisted.cwd ?? t?.worktreePath ?? (t?.projectId === projectId ? project.rootPath : null);
+      if (t?.projectId === projectId || (runDir && canonicalizeDirPath(runDir) === projectReal)) {
+        throw new Error(
+          `无法移除项目「${project.name}」：任务 ${persisted.taskId}（run ${persisted.id}）存在尚未确认停止的写入运行，请先确认进程退出后再移除。`
+        );
+      }
+    }
+    // WP-05 (D1): Refuse removing a project that still has tasks with undelivered Git worktree changes
+    for (const t of this.store.listTasks({ projectId })) {
+      if (t.status === "archived" || t.status === "cancelled") continue;
+      if (this.inspectTaskUndelivered(t.id).hasAny) {
+        throw new Error(
+          `无法移除项目「${project.name}」：任务「${t.title}」(${t.id}) 仍有未交付的代码改动，请先应用、合并或显式放弃后再移除项目。`
+        );
+      }
+    }
+    return this.store.deleteProject(projectId);
+  }
 
   registerProject(input: CreateProjectInput): Project {
     const gitInfo = inspectGitRepo(input.rootPath);
@@ -462,7 +682,21 @@ export class TaskRuntimeEngine {
     if (!isGitRepo && (policy === "auto_workspace" || policy === "full_auto")) {
       throw new Error("非 Git 普通目录无独立工作区隔离，最高仅支持「高风险确认」或「每步确认」。");
     }
+    const activeCtx = this.activeRuns.get(taskId);
+    if (activeCtx && !canSwitchApprovalPolicyInPlace(activeCtx.executorId, activeCtx.approvalPolicy, policy)) {
+      const err: any = new Error(
+        `当前轮次正在以「${activeCtx.approvalPolicy}」运行，底层执行器（${activeCtx.executorId}）不支持运行中热切换至「${policy}」。请先暂停并确认进程停止后再应用新审批方式。`
+      );
+      err.code = "POLICY_REQUIRES_PAUSE";
+      err.requiresPause = true;
+      err.currentPolicy = activeCtx.approvalPolicy;
+      err.targetPolicy = policy;
+      throw err;
+    }
     const updated = this.store.updateTaskBrief(taskId, { approvalPolicy: policy });
+    if (activeCtx) {
+      activeCtx.approvalPolicy = policy;
+    }
     this.store.appendEvent({
       taskId,
       runId: task.activeRunId,
@@ -471,9 +705,75 @@ export class TaskRuntimeEngine {
         reason: "approval_policy_changed",
         fromPolicy: task.approvalPolicy,
         toPolicy: policy,
+        appliedToActiveRun: Boolean(activeCtx),
       },
     });
     return updated;
+  }
+
+  /**
+   * M2-07: Honest approval policy transition.
+   * - When no active run exists: updates immediately for subsequent turns.
+   * - When an active run can synchronize natively via Harness callbacks: updates in place (`effectiveImmediately: true`).
+   * - When native launch flags lock the policy (e.g. `full_auto` entry/exit or Codex `strict`):
+   *   - `applyMode === "auto"` rejects with `POLICY_REQUIRES_PAUSE` (never falsely claiming immediate effect).
+   *   - `applyMode === "pause_and_apply"` pauses the run, confirms `stop_confirmed`, then updates the policy.
+   */
+  async changeTaskApprovalPolicy(
+    taskId: string,
+    policy: ApprovalPolicy,
+    applyMode: "auto" | "pause_and_apply" = "auto"
+  ): Promise<{
+    task: Task;
+    effectiveImmediately: boolean;
+    appliesToNextRun: boolean;
+    pausedForPolicyChange: boolean;
+  }> {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    const isGitRepo = Boolean(project?.isGitRepo);
+    if (!isGitRepo && (policy === "auto_workspace" || policy === "full_auto")) {
+      throw new Error("非 Git 普通目录无独立工作区隔离，最高仅支持「高风险确认」或「每步确认」。");
+    }
+
+    const activeCtx = this.activeRuns.get(taskId);
+    if (!activeCtx) {
+      const updated = this.updateTaskApprovalPolicy(taskId, policy);
+      return {
+        task: updated,
+        effectiveImmediately: false,
+        appliesToNextRun: true,
+        pausedForPolicyChange: false,
+      };
+    }
+
+    if (canSwitchApprovalPolicyInPlace(activeCtx.executorId, activeCtx.approvalPolicy, policy)) {
+      const updated = this.updateTaskApprovalPolicy(taskId, policy);
+      return {
+        task: updated,
+        effectiveImmediately: true,
+        appliesToNextRun: false,
+        pausedForPolicyChange: false,
+      };
+    }
+
+    if (applyMode !== "pause_and_apply") {
+      // Trigger the canonical POLICY_REQUIRES_PAUSE error
+      this.updateTaskApprovalPolicy(taskId, policy);
+    }
+
+    const stopEv = await this.pauseTask(taskId, "approval_policy_change");
+    if (stopEv && !stopEv.confirmed) {
+      throw new Error(`无法切换审批策略：任务 ${taskId} 上轮进程尚未确认停止。`);
+    }
+    const updated = this.updateTaskApprovalPolicy(taskId, policy);
+    return {
+      task: updated,
+      effectiveImmediately: false,
+      appliesToNextRun: true,
+      pausedForPolicyChange: true,
+    };
   }
 
   async refreshExecutorModels(executorId: string): Promise<{
@@ -515,6 +815,7 @@ export class TaskRuntimeEngine {
 
   async createAndStartTask(input: {
     idempotencyKey?: string;
+    requestFingerprint?: string;
     projectId?: string | null;
     title: string;
     goal: string;
@@ -538,6 +839,7 @@ export class TaskRuntimeEngine {
 
     const created = this.store.createTaskWithEvent({
       idempotencyKey: input.idempotencyKey,
+      requestFingerprint: input.requestFingerprint,
       projectId: project?.id ?? null,
       title: input.title,
       goal: input.goal,
@@ -549,6 +851,25 @@ export class TaskRuntimeEngine {
 
     if (created.deduplicated) {
       const existingRun = created.task.activeRunId ? this.store.getRun(created.task.activeRunId) : null;
+      // WP-04 (B6): If the prior creation failed during startup (status='failed' with no active run),
+      // allow same-key retry to re-dispatch cleanly instead of returning a dead failed task as success.
+      if (
+        created.task.status === "failed" &&
+        !existingRun &&
+        !this.activeRuns.has(created.task.id) &&
+        input.autoStart !== false
+      ) {
+        const useProjectDefaultModel = Boolean(project && executorId === project.defaultExecutorId);
+        const retryRun = await this.dispatchRun(created.task.id, {
+          executorId,
+          modelId: input.modelId ?? (useProjectDefaultModel ? project?.defaultModel : undefined) ?? undefined,
+          reasoningEffort:
+            input.reasoningEffort ?? (useProjectDefaultModel ? project?.defaultEffort : undefined) ?? undefined,
+          approvalPolicy,
+          prompt: this.buildInitialPrompt(created.task),
+        });
+        return { deduplicated: false, task: this.store.getTask(created.task.id)!, run: retryRun };
+      }
       return { deduplicated: true, task: created.task, run: existingRun };
     }
 
@@ -564,10 +885,13 @@ export class TaskRuntimeEngine {
       return { deduplicated: false, task, run: null };
     }
 
+    // WP-06 (E4): Only inherit project.defaultModel / defaultEffort when staying on the project's default executor family!
+    const useProjectDefaultModel = Boolean(project && executorId === project.defaultExecutorId);
     const run = await this.dispatchRun(task.id, {
       executorId,
-      modelId: input.modelId ?? project?.defaultModel ?? undefined,
-      reasoningEffort: input.reasoningEffort ?? project?.defaultEffort ?? undefined,
+      modelId: input.modelId ?? (useProjectDefaultModel ? project?.defaultModel : undefined) ?? undefined,
+      reasoningEffort:
+        input.reasoningEffort ?? (useProjectDefaultModel ? project?.defaultEffort : undefined) ?? undefined,
       approvalPolicy,
       prompt: this.buildInitialPrompt(task),
     });
@@ -597,6 +921,8 @@ export class TaskRuntimeEngine {
       resumeSessionId?: string | null;
       permLevelOverride?: PermissionLevel;
       approvalPolicy?: ApprovalPolicy;
+      idempotencyKey?: string;
+      requestFingerprint?: string;
     }
   ): Promise<Run> {
     const task = this.store.getTask(taskId);
@@ -618,12 +944,31 @@ export class TaskRuntimeEngine {
 
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
 
-    // CR-01: Hard Fail-Closed Isolation Guard — Git writable tasks MUST hold a valid isolated worktree,
-    // and NEVER fall back to mutating the user's main project root directory!
+    // CR-01 + WP-05 (D3): Hard Fail-Closed Isolation Guard — Git writable tasks MUST hold a valid isolated worktree
+    // on its assigned task branch, and NEVER fall back to mutating the user's main project root directory!
     if (project?.isGitRepo && effectivePermLevel === "worktree_write") {
       if (!task.worktreePath || !existsSync(task.worktreePath)) {
         throw new Error(
           `Refusing writable dispatch on task ${taskId}: Git project task has no valid isolated worktree (archived or cleaned tasks cannot write directly to main repo root)`
+        );
+      }
+      if (task.worktreeBranch) {
+        const liveWtBranch = this.worktrees.getCurrentBranchOrNull(task.worktreePath);
+        if (liveWtBranch !== task.worktreeBranch) {
+          throw new Error(
+            `Refusing writable dispatch on task ${taskId}: isolated worktree branch drifted from '${task.worktreeBranch}' to '${liveWtBranch ?? "DETACHED"}'. Please switch back to '${task.worktreeBranch}' before resuming.`
+          );
+        }
+      }
+    }
+
+    // WP-05 (D10): Re-inspect plain directories before writable dispatch — if the directory was initialized
+    // as a Git repository after registration, refuse silently writing directly into the Git repo root!
+    if (project && !project.isGitRepo && effectivePermLevel === "worktree_write") {
+      const liveGit = inspectGitRepo(project.rootPath);
+      if (liveGit.isGitRepo) {
+        throw new Error(
+          `普通目录「${project.name}」现已初始化为 Git 仓库，拒绝直接写入主目录；请重新同步或以 Git 仓库模式重新添加该项目以启用独立分支隔离。`
         );
       }
     }
@@ -635,15 +980,11 @@ export class TaskRuntimeEngine {
       );
     }
 
-    // U03 / PRD F3.2: Directory-level write mutual exclusion for non-Git directories
-    if (project && !project.isGitRepo && effectivePermLevel === "worktree_write") {
-      for (const activeCtx of this.activeRuns.values()) {
-        if (activeCtx.taskId !== taskId && activeCtx.projectId === project.id && activeCtx.permLevel === "worktree_write") {
-          throw new Error(
-            `普通目录「${project.name}」（非 Git 仓库）不支持多任务并发写入：任务 ${activeCtx.taskId} 正在直接写入该目录，请等待完成或切换为只读分析。`
-          );
-        }
-      }
+    const cwd = task.worktreePath ?? project?.rootPath ?? this.scratchReadOnlyDir;
+
+    // U03 / PRD F3.2 / M2-02: Real-path directory write mutual exclusion (memory + SQLite persisted unconfirmed runs)
+    if (effectivePermLevel === "worktree_write") {
+      this.assertNoDirectoryWriteConflict(cwd, taskId);
     }
 
     const execCfg = this.store.getExecutorConfig(adapter.id);
@@ -665,7 +1006,6 @@ export class TaskRuntimeEngine {
       );
     }
 
-    const cwd = task.worktreePath ?? project?.rootPath ?? this.scratchReadOnlyDir;
     const logFilePath = join(this.logsDir, `${taskId}-${Date.now()}.log`);
 
     const savedCatalog = (execCfg?.config?.modelCatalog as ExecutorModelCatalog | undefined)?.models ?? [];
@@ -690,6 +1030,10 @@ export class TaskRuntimeEngine {
       modelId: resolvedWire.wireModelId,
       reasoningEffort: resolvedWire.wireEffort ?? requestedEffort,
       logFilePath,
+      idempotencyKey: opts.idempotencyKey,
+      requestFingerprint: opts.requestFingerprint,
+      cwd: canonicalizeDirPath(cwd),
+      permLevel: effectivePermLevel,
     });
     const run = started.run;
 
@@ -705,7 +1049,9 @@ export class TaskRuntimeEngine {
       runId: run.id,
       executorId: adapter.id,
       projectId: project?.id ?? null,
+      cwd,
       permLevel: effectivePermLevel,
+      approvalPolicy: effectiveApprovalPolicy,
       phase: "starting",
       handle: null,
       stopRequested: false,
@@ -757,10 +1103,10 @@ export class TaskRuntimeEngine {
           if (ctx.stopRequested) {
             return { outcome: "cancelled", reason: `task_${ctx.stopNextStatus ?? "cancelled"}` };
           }
-          // Read live task approvalPolicy so mid-task policy toggles take effect immediately
+          // Use ctx.approvalPolicy (synced on allowed in-place switches & pinned to this run's effective policy)
           const liveTask = this.store.getTask(taskId);
           const livePolicy = resolveEffectiveApprovalPolicy({
-            requested: liveTask?.approvalPolicy ?? effectiveApprovalPolicy,
+            requested: ctx.approvalPolicy,
             isGitRepo: Boolean(project?.isGitRepo),
           });
           const evalRes = evaluateApprovalByPolicy({
@@ -819,12 +1165,30 @@ export class TaskRuntimeEngine {
             toolArgs: payload.toolArgs,
             options: payload.options,
           });
+          // If an in-process synchronous event listener already resolved this approval during `createApproval`,
+          // return its resolved outcome immediately instead of registering a dangling waiter.
+          const postCreate = this.store.getApproval(approval.id);
+          if (postCreate && postCreate.status !== "pending") {
+            if (postCreate.selectedOptionId) {
+              const matched = postCreate.options.find((o) => o.optionId === postCreate.selectedOptionId);
+              return {
+                outcome: "selected",
+                optionId: postCreate.selectedOptionId,
+                matchedKind: matched?.kind ?? "allow_once",
+              };
+            }
+            return { outcome: "cancelled", reason: `already_${postCreate.status}` };
+          }
           return new Promise<PermissionOutcome>((resolve) => {
             pendingApprovalResolvers.set(approval.id, resolve);
           });
         },
       });
     } catch (err: any) {
+      // M2-03: Release idempotencyKey if startup threw so the client can safely retry with the same key
+      if (opts.idempotencyKey) {
+        this.store.releaseEventIdempotencyKey(opts.idempotencyKey);
+      }
       // CR-03: Distinguish definitely-not-started vs unknown-alive process on startup throw
       const pidAlive = typeof ctx.observedPid === "number" && isProcessGroupAlive(ctx.observedPid);
       if (this.activeRuns.get(taskId)?.runId === run.id) {
@@ -854,7 +1218,10 @@ export class TaskRuntimeEngine {
 
     ctx.handle = handle;
     ctx.phase = "running";
-    if (typeof handle.pid === "number") ctx.observedPid = handle.pid;
+    if (typeof handle.pid === "number") {
+      ctx.observedPid = handle.pid;
+      this.store.updateRunRuntimeInfo(run.id, { pid: handle.pid });
+    }
 
     // CR-03: If cancel/pause arrived while adapter.startRun() was still awaiting, immediately cancel!
     if (ctx.stopRequested) {
@@ -958,8 +1325,13 @@ export class TaskRuntimeEngine {
     input: { runId: string; decision: PermissionDecision; reason?: string }
   ): { approval: Approval; outcome: PermissionOutcome } {
     const resolved = this.store.resolveApproval(approvalId, input);
-    // Record task-scoped "allow_for_task" pattern strictly within this task's in-memory set
-    if (input.decision === "allow_for_task" && resolved.approval.status === "approved_for_task") {
+    // WP-02 (A1): Record task-scoped "allow_for_task" pattern ONLY when this call genuinely transitioned
+    // a pending approval to approved (never on duplicate/late replay where outcome is cancelled).
+    if (
+      resolved.outcome.outcome === "selected" &&
+      input.decision === "allow_for_task" &&
+      resolved.approval.status === "approved_for_task"
+    ) {
       const key = buildApprovalPatternKey(
         resolved.approval.toolName,
         resolved.approval.toolSummary,
@@ -991,21 +1363,37 @@ export class TaskRuntimeEngine {
     const ctx = this.activeRuns.get(taskId);
 
     if (!ctx) {
-      // CR-02: Even if in-memory activeRuns is empty (e.g. after restart), do NOT silently override unconfirmed persisted run
+      // WP-03 (B2/B7): Terminal states (cancelled / archived) cannot be reopened via pause or re-cancelled into paused
+      if (task.status === "archived") {
+        throw new Error(`任务 ${taskId} 已归档，无法执行${nextStatus === "paused" ? "暂停" : "取消"}操作。`);
+      }
+      if (task.status === "cancelled") {
+        if (nextStatus === "paused") {
+          throw new Error(`任务 ${taskId} 已取消，无法重新暂停或恢复。`);
+        }
+        return null;
+      }
+      // CR-02 + M2-05: Even if in-memory activeRuns is empty (e.g. after restart), do NOT silently override unconfirmed persisted run
       if (task.activeRunId) {
         const persisted = this.store.getRun(task.activeRunId);
         if (persisted && persisted.stopState !== "stop_confirmed") {
-          const alive = persisted.pid ? isProcessGroupAlive(persisted.pid) : false;
-          if (alive) {
+          if (persisted.pid !== null) {
+            const alive = isProcessGroupAlive(persisted.pid);
+            if (alive) {
+              throw new Error(
+                `Task ${taskId} still has an unconfirmed running process group (pid=${persisted.pid}); cannot transition state until confirmed stopped`
+              );
+            }
+          } else if (this.executorUsesSubprocess(persisted.executorId)) {
             throw new Error(
-              `Task ${taskId} still has an unconfirmed running process group (pid=${persisted.pid}); cannot transition state until confirmed stopped`
+              `Task ${taskId} has an unconfirmed run (${persisted.id}) with unknown PID; cannot confirm process exit automatically`
             );
           }
           const ev: StopEvidence = {
             confirmed: true,
             pid: persisted.pid ?? undefined,
             cancelSent: false,
-            method: "already_exited",
+            method: persisted.pid !== null ? "already_exited" : "no_subprocess_executor",
             exitCode: null,
             exitSignal: null,
             confirmedAt: new Date().toISOString(),
@@ -1122,7 +1510,10 @@ export class TaskRuntimeEngine {
     narrowPermissionLevel(task.permLevel, effectivePermOverride);
 
     const isRunning = this.activeRuns.has(taskId);
-    const shouldQueue = isRunning && opts.mode === "queue";
+    const existingPending = this.store.listPendingSupplements(taskId);
+    // WP-03 (B5): In `queue` mode, preserve existing queued instructions & constraints when running OR paused with pending queue
+    const shouldQueue =
+      opts.mode === "queue" && (isRunning || (task.status === "paused" && existingPending.length > 0));
     const addAsConstraint = Boolean(opts.addAsConstraint || inferredReadOnly);
 
     this.store.recordTaskSupplement(taskId, {
@@ -1134,7 +1525,7 @@ export class TaskRuntimeEngine {
       executorId: executorId ?? null,
     });
 
-    if (opts.approvalPolicy) {
+    if (opts.approvalPolicy && !shouldQueue && !isRunning) {
       this.updateTaskApprovalPolicy(taskId, opts.approvalPolicy);
     }
     if (opts.reasoningEffort !== undefined) {
@@ -1149,6 +1540,7 @@ export class TaskRuntimeEngine {
         modelId: opts.modelId,
         reasoningEffort: opts.reasoningEffort,
         permLevelOverride: effectivePermOverride,
+        approvalPolicy: opts.approvalPolicy,
       });
       const refreshed = this.store.getTask(taskId)!;
       const activeRun = refreshed.activeRunId ? this.store.getRun(refreshed.activeRunId) : null;
@@ -1156,6 +1548,27 @@ export class TaskRuntimeEngine {
         task: refreshed,
         run: activeRun,
         queued: true,
+        supersededQueuedCount: 0,
+        queuedSupplements: this.getQueuedSupplements(taskId),
+      };
+    }
+
+    // WP-03 (B5): If `queue` mode on a non-paused idle task still has pending items, drain them together without superseding!
+    if (opts.mode === "queue" && existingPending.length > 0) {
+      this.store.enqueueSupplement({
+        taskId,
+        text: opts.text,
+        executorId,
+        modelId: opts.modelId,
+        reasoningEffort: opts.reasoningEffort,
+        permLevelOverride: effectivePermOverride,
+        approvalPolicy: opts.approvalPolicy,
+      });
+      const run = await this.handoffOrResumeTask(taskId, {});
+      return {
+        task: this.store.getTask(taskId)!,
+        run,
+        queued: false,
         supersededQueuedCount: 0,
         queuedSupplements: this.getQueuedSupplements(taskId),
       };
@@ -1198,124 +1611,252 @@ export class TaskRuntimeEngine {
       forceFreshSession?: boolean;
     }
   ): Promise<Run> {
-    if (opts.idempotencyKey) {
-      const existingEv = this.store.getEventByIdempotencyKey(opts.idempotencyKey);
-      if (existingEv?.runId) {
-        const existingRun = this.store.getRun(existingEv.runId);
-        if (existingRun) return existingRun;
+    const key = opts.idempotencyKey?.trim() || undefined;
+    const handoffFingerprint = JSON.stringify({
+      taskId,
+      executorId: opts.executorId ?? null,
+      modelId: opts.modelId ?? null,
+      reasoningEffort: opts.reasoningEffort ?? null,
+      additionalInstruction: opts.additionalInstruction ?? null,
+      permLevelOverride: opts.permLevelOverride ?? null,
+      approvalPolicy: opts.approvalPolicy ?? null,
+      forceFreshSession: Boolean(opts.forceFreshSession),
+    });
+
+    if (key) {
+      // 1. R5 + WP-04 (B4): Check in-flight reservation FIRST with full request fingerprint!
+      const inflight = this.inflightHandoffs.get(key);
+      if (inflight) {
+        if (inflight.fingerprint !== handoffFingerprint) {
+          throw new Error(`Idempotency key '${key}' conflicts with an in-flight handoff with different parameters.`);
+        }
+        return inflight.promise;
+      }
+
+      // 2. Persisted replay check (survives restarts once startup succeeded) with full fingerprint guard
+      const existingEv = this.store.getEventByIdempotencyKey(key);
+      if (existingEv) {
+        const savedFp =
+          typeof existingEv.payload?.requestFingerprint === "string"
+            ? existingEv.payload.requestFingerprint
+            : null;
+        if (savedFp && savedFp !== handoffFingerprint) {
+          throw new Error(
+            `Idempotency key '${key}' conflicts with an earlier handoff that used different target or restriction parameters.`
+          );
+        }
+        const existingExec =
+          typeof existingEv.payload?.executorId === "string"
+            ? existingEv.payload.executorId
+            : typeof existingEv.payload?.toExecutor === "string"
+              ? existingEv.payload.toExecutor
+              : null;
+        if (existingEv.taskId !== taskId || (opts.executorId && existingExec && existingExec !== opts.executorId)) {
+          throw new Error(
+            `Idempotency key '${key}' conflicts with an earlier handoff targeting task=${existingEv.taskId} executor=${existingExec ?? "unknown"}`
+          );
+        }
+        if (existingEv.runId) {
+          const existingRun = this.store.getRun(existingEv.runId);
+          if (existingRun) return existingRun;
+        }
       }
     }
-    const task = this.store.getTask(taskId);
-    if (!task) throw new Error(`Task not found: ${taskId}`);
-    if (task.status === "archived" || task.status === "cancelled") {
-      throw new Error("该任务已归档或已取消，无法继续执行；请在超级助理中基于最新分支发起新任务。");
+
+    // WP-04 (B1): Coalesce concurrent keyless ordinary resumes on the same task so two clicks never launch 2 runs!
+    const isPlainResume =
+      !key &&
+      !opts.additionalInstruction &&
+      !opts.executorId &&
+      !opts.modelId &&
+      !opts.permLevelOverride &&
+      !opts.approvalPolicy &&
+      !opts.forceFreshSession;
+    if (isPlainResume && this.inflightTaskResumes.has(taskId)) {
+      return this.inflightTaskResumes.get(taskId)!;
     }
 
-    if (opts.approvalPolicy) {
-      this.updateTaskApprovalPolicy(taskId, opts.approvalPolicy);
-    }
-
-    // Validate permission ceiling before stopping or dispatching (B03)
-    const effectivePermLevel = narrowPermissionLevel(task.permLevel, opts.permLevelOverride);
-
-    if (this.activeRuns.has(taskId)) {
-      const stopEv = await this.pauseTask(taskId, "handoff_requested");
-      if (stopEv && !stopEv.confirmed) {
-        throw new Error(`Cannot hand off task ${taskId}: previous executor process group could not be confirmed stopped.`);
+    const executeHandoff = async (): Promise<Run> => {
+      const task = this.store.getTask(taskId);
+      if (!task) throw new Error(`Task not found: ${taskId}`);
+      if (task.status === "archived" || task.status === "cancelled") {
+        throw new Error("该任务已归档或已取消，无法继续执行；请在超级助理中基于最新分支发起新任务。");
       }
-    }
 
-    // CR-07: Peek pending supplements BEFORE dispatch; only mark consumed AFTER dispatchRun succeeds
-    // so a failed dispatch (e.g. concurrency limit or startup error) never loses queued items!
-    let resolvedInstruction = opts.additionalInstruction;
-    let resolvedPermOverride = opts.permLevelOverride;
-    let resolvedExecutorOverride = opts.executorId;
-    let resolvedModelOverride = opts.modelId;
-    let resolvedEffortOverride = opts.reasoningEffort;
-    let pendingIdsToConsume: string[] = [];
-    if (!resolvedInstruction) {
-      const pending = this.store.listPendingSupplements(taskId);
-      if (pending.length > 0) {
-        pendingIdsToConsume = pending.map((p) => p.id);
+      // WP-05 (D2): Reject handoff/resume while independent verification is actively running
+      if (this.verifyingTasks.has(taskId)) {
+        throw new Error(`Cannot handoff/resume task ${taskId} while independent verification is running`);
+      }
+
+      // Validate permission ceiling before stopping or dispatching (B03)
+      narrowPermissionLevel(task.permLevel, opts.permLevelOverride);
+
+      // WP-04 (B3): Preflight target executor existence, enabled status, cooldown, capability, and concurrency
+      // BEFORE pausing the active run so an invalid/unavailable target leaves the original run untouched!
+      const prePending = !opts.additionalInstruction ? this.store.listPendingSupplements(taskId) : [];
+      const preWillConsume = prePending.length > 0;
+      const preLast = preWillConsume ? prePending[prePending.length - 1] : null;
+      const preLatestRuns = this.store.listRunsByTask(taskId);
+      const prePrevRun = preLatestRuns[0] ?? null;
+      const preProject = task.projectId ? this.store.getProject(task.projectId) : null;
+      const preTargetExecutorId =
+        opts.executorId ?? preLast?.executorId ?? prePrevRun?.executorId ?? preProject?.defaultExecutorId ?? "agy-acp";
+      const preAdapter = this.registry.get(preTargetExecutorId);
+      if (!preAdapter) {
+        throw new Error(`Unknown executor: ${preTargetExecutorId}`);
+      }
+      const preAuth = this.resolveNextRunAuthorization(task, preProject, prePending, {
+        permLevelOverride: opts.permLevelOverride,
+        approvalPolicy: opts.approvalPolicy,
+        willConsumePending: preWillConsume,
+      });
+      if (preAuth.effectivePermLevel === "worktree_write" && !preAdapter.capabilities.worktreeWrite) {
+        throw new Error(
+          `Executor '${preAdapter.id}' does not declare worktreeWrite capability (cannot run writable step on task ${taskId})`
+        );
+      }
+      const preExecCfg = this.store.getExecutorConfig(preAdapter.id);
+      if (preExecCfg && !preExecCfg.enabled) {
+        throw new Error(`Executor '${preAdapter.id}' is disabled`);
+      }
+      if (preExecCfg?.cooldownUntil && Date.parse(preExecCfg.cooldownUntil) > Date.now()) {
+        // Record rate_limited state with actual blocked target ONLY if not currently running another active executor
+        if (!this.activeRuns.has(taskId)) {
+          this.store.transitionTaskStatus(taskId, "rate_limited", {
+            executorId: preAdapter.id,
+            cooldownUntil: preExecCfg.cooldownUntil,
+          });
+        }
+        throw new Error(`Executor '${preAdapter.id}' is in rate-limit cooldown until ${preExecCfg.cooldownUntil}`);
+      }
+      const activeCtxOnThisTask = this.activeRuns.get(taskId);
+      const otherActiveForTarget =
+        this.countActiveRunsForExecutor(preAdapter.id) -
+        (activeCtxOnThisTask?.executorId === preAdapter.id ? 1 : 0);
+      if (preExecCfg && otherActiveForTarget >= preExecCfg.maxConcurrency) {
+        throw new Error(`Executor '${preAdapter.id}' reached max concurrency (${preExecCfg.maxConcurrency})`);
+      }
+
+      if (this.activeRuns.has(taskId)) {
+        const stopEv = await this.pauseTask(taskId, "handoff_requested");
+        if (stopEv && !stopEv.confirmed) {
+          throw new Error(`Cannot hand off task ${taskId}: previous executor process group could not be confirmed stopped.`);
+        }
+      }
+
+      // CR-07 + R1 + S1 + S2 + S3: Peek pending supplements BEFORE dispatch; only mark consumed AFTER dispatchRun succeeds
+      // and compute effective permission & approval policy through the single source of truth `resolveNextRunAuthorization`.
+      let resolvedInstruction = opts.additionalInstruction;
+      let resolvedExecutorOverride = opts.executorId;
+      let resolvedModelOverride = opts.modelId;
+      let resolvedEffortOverride = opts.reasoningEffort;
+      const pending = !resolvedInstruction ? this.store.listPendingSupplements(taskId) : [];
+      const willConsumePending = pending.length > 0;
+      const pendingIdsToConsume = pending.map((p) => p.id);
+      if (willConsumePending) {
         resolvedInstruction = pending.map((p) => p.text).join("\n");
         const last = pending[pending.length - 1];
         if (!resolvedExecutorOverride) resolvedExecutorOverride = last.executorId;
         if (!resolvedModelOverride) resolvedModelOverride = last.modelId;
         if (!resolvedEffortOverride) resolvedEffortOverride = last.reasoningEffort;
-        if (!resolvedPermOverride && pending.some((p) => p.permLevelOverride === "read_only")) {
-          resolvedPermOverride = "read_only";
-        }
       }
-    }
 
-    const latestRuns = this.store.listRunsByTask(taskId);
-    const prevRun = latestRuns[0] ?? null;
-    const project = task.projectId ? this.store.getProject(task.projectId) : null;
-    const targetExecutorId = resolvedExecutorOverride ?? prevRun?.executorId ?? project?.defaultExecutorId ?? "agy-acp";
-    const adapter = this.registry.get(targetExecutorId);
-    if (!adapter) throw new Error(`Unknown executor: ${targetExecutorId}`);
-
-    // B03: Re-evaluate session reuse when permission scope narrows or independent judgement is requested.
-    const finalPermLevel = narrowPermissionLevel(task.permLevel, resolvedPermOverride);
-    const permissionNarrowed = finalPermLevel !== task.permLevel;
-    const canResumeNative =
-      !opts.forceFreshSession &&
-      !permissionNarrowed &&
-      Boolean(prevRun?.externalSessionId) &&
-      prevRun?.executorId === targetExecutorId &&
-      adapter.capabilities.sessionResume;
-
-    const prompt = canResumeNative
-      ? resolvedInstruction ?? "Continue the task from where you left off."
-      : this.buildHandoffBrief(this.store.getTask(taskId)!, resolvedInstruction, prevRun);
-
-    if (!canResumeNative) {
-      const briefWrite = writeArtifactAtomic(
-        join(this.artifactsDir, taskId, `handoff_brief_${Date.now()}.md`),
-        prompt
-      );
-      this.store.createArtifact({
-        taskId,
-        artifactType: "handoff_brief",
-        ...briefWrite,
+      const freshTask = this.store.getTask(taskId)!;
+      const latestRuns = this.store.listRunsByTask(taskId);
+      const prevRun = latestRuns[0] ?? null;
+      const project = freshTask.projectId ? this.store.getProject(freshTask.projectId) : null;
+      const auth = this.resolveNextRunAuthorization(freshTask, project, pending, {
+        permLevelOverride: opts.permLevelOverride,
+        approvalPolicy: opts.approvalPolicy,
+        willConsumePending,
       });
-      this.store.appendEvent({
-        taskId,
-        eventType: "handoff_started",
-        payload: {
-          fromExecutor: prevRun?.executorId ?? null,
-          toExecutor: targetExecutorId,
-          effectivePermLevel: finalPermLevel,
-          forceFreshSession: Boolean(opts.forceFreshSession || permissionNarrowed),
-        },
-      });
-    }
 
-    const run = await this.dispatchRun(taskId, {
-      executorId: targetExecutorId,
-      modelId: resolvedModelOverride,
-      reasoningEffort: resolvedEffortOverride,
-      prompt,
-      resumeSessionId: canResumeNative ? prevRun!.externalSessionId : null,
-      permLevelOverride: resolvedPermOverride,
-      approvalPolicy: opts.approvalPolicy,
+      // Apply explicit caller-requested approval policy AFTER pausing any prior active run (M2-07)
+      if (opts.approvalPolicy) {
+        this.updateTaskApprovalPolicy(taskId, auth.effectiveApprovalPolicy);
+      }
+
+      const targetExecutorId = resolvedExecutorOverride ?? prevRun?.executorId ?? project?.defaultExecutorId ?? "agy-acp";
+      const adapter = this.registry.get(targetExecutorId);
+      if (!adapter) throw new Error(`Unknown executor: ${targetExecutorId}`);
+
+      // B03 + R1 + S1 + S2: Re-evaluate session reuse when permission scope narrows, policy changes, or fresh session requested.
+      const finalPermLevel = auth.effectivePermLevel;
+      const permissionNarrowed = finalPermLevel !== freshTask.permLevel;
+      const policyChanged = auth.effectiveApprovalPolicy !== freshTask.approvalPolicy;
+      const canResumeNative =
+        !opts.forceFreshSession &&
+        !permissionNarrowed &&
+        !policyChanged &&
+        Boolean(prevRun?.externalSessionId) &&
+        prevRun?.executorId === targetExecutorId &&
+        adapter.capabilities.sessionResume;
+
+      const prompt = canResumeNative
+        ? resolvedInstruction ?? "Continue the task from where you left off."
+        : this.buildHandoffBrief(this.store.getTask(taskId)!, resolvedInstruction, prevRun);
+
+      if (!canResumeNative) {
+        const briefWrite = writeArtifactAtomic(
+          join(this.artifactsDir, taskId, `handoff_brief_${Date.now()}.md`),
+          prompt
+        );
+        this.store.createArtifact({
+          taskId,
+          artifactType: "handoff_brief",
+          ...briefWrite,
+        });
+        this.store.appendEvent({
+          taskId,
+          eventType: "handoff_started",
+          payload: {
+            fromExecutor: prevRun?.executorId ?? null,
+            toExecutor: targetExecutorId,
+            effectivePermLevel: finalPermLevel,
+            effectiveApprovalPolicy: auth.effectiveApprovalPolicy,
+            forceFreshSession: Boolean(opts.forceFreshSession || permissionNarrowed || policyChanged),
+          },
+        });
+      }
+
+      const run = await this.dispatchRun(taskId, {
+        executorId: targetExecutorId,
+        modelId: resolvedModelOverride,
+        reasoningEffort: resolvedEffortOverride,
+        prompt,
+        resumeSessionId: canResumeNative ? prevRun!.externalSessionId : null,
+        permLevelOverride: finalPermLevel,
+        approvalPolicy: auth.effectiveApprovalPolicy,
+        idempotencyKey: key,
+        requestFingerprint: key ? handoffFingerprint : undefined,
+      });
+      if (pendingIdsToConsume.length > 0) {
+        this.store.markSupplementsConsumed(pendingIdsToConsume);
+      }
+      if (auth.shouldTightenTaskPolicy) {
+        this.store.updateTaskBrief(taskId, { approvalPolicy: auth.effectiveApprovalPolicy });
+      }
+      return run;
+    };
+
+    const promise = executeHandoff().finally(() => {
+      if (key && this.inflightHandoffs.get(key)?.promise === promise) {
+        this.inflightHandoffs.delete(key);
+      }
+      if (this.inflightTaskResumes.get(taskId) === promise) {
+        this.inflightTaskResumes.delete(taskId);
+      }
     });
-    if (opts.idempotencyKey) {
-      this.store.appendEvent({
-        idempotencyKey: opts.idempotencyKey,
-        taskId,
-        runId: run.id,
-        eventType: "handoff_started",
-        payload: {
-          toExecutor: targetExecutorId,
-          dedupAnchor: true,
-        },
+    if (key) {
+      this.inflightHandoffs.set(key, {
+        fingerprint: handoffFingerprint,
+        promise,
       });
     }
-    if (pendingIdsToConsume.length > 0) {
-      this.store.markSupplementsConsumed(pendingIdsToConsume);
+    if (isPlainResume) {
+      this.inflightTaskResumes.set(taskId, promise);
     }
-    return run;
+    return promise;
   }
 
   // ---------- Preview Snapshot, T08 Verification, Apply & Merge (F03, M1-01~M1-04) ----------
@@ -1518,99 +2059,106 @@ export class TaskRuntimeEngine {
     }
     const verifyKind = classifyVerifyCommand(command);
 
-    // Bind verification to live candidate snapshot when a Git worktree is present
-    let snapshot: ReviewSnapshot | null = null;
-    if (task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
-      snapshot = this.captureTaskSnapshot(taskId).snapshot;
-    }
+    // WP-05 (D2): Hold task-level verification lock across the entire async verification so no
+    // concurrent dispatch, apply, merge, or cleanup can race with verification!
+    this.verifyingTasks.add(taskId);
+    try {
+      // Bind verification to live candidate snapshot when a Git worktree is present
+      let snapshot: ReviewSnapshot | null = null;
+      if (task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
+        snapshot = this.captureTaskSnapshot(taskId).snapshot;
+      }
 
-    const execRes = await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
-      execFile(
-        "/bin/zsh",
-        ["-lc", command],
-        { cwd, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
-        (err, stdout, stderr) => {
-          const code = err && typeof (err as any).code === "number" ? (err as any).code : err ? 1 : 0;
-          resolve({ exitCode: code, stdout: stdout ?? "", stderr: stderr ?? "" });
-        }
+      const execRes = await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
+        execFile(
+          "/bin/zsh",
+          ["-lc", command],
+          { cwd, timeout: 120_000, maxBuffer: 8 * 1024 * 1024 },
+          (err, stdout, stderr) => {
+            const code = err && typeof (err as any).code === "number" ? (err as any).code : err ? 1 : 0;
+            resolve({ exitCode: code, stdout: stdout ?? "", stderr: stderr ?? "" });
+          }
+        );
+      });
+
+      const combinedOutput = [execRes.stdout, execRes.stderr].filter(Boolean).join("\n").trim();
+
+      // M1-04: Check whether workspace files mutated during verification
+      let changedDuringVerify = false;
+      if (snapshot && task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
+        const afterSnap = this.worktrees.captureCandidateSnapshot(this.getWorktreeRef(task));
+        changedDuringVerify = afterSnap.candidateTreeHash !== snapshot.candidateTreeHash ||
+          afterSnap.indexTreeHash !== snapshot.indexTreeHash || afterSnap.worktreeHead !== snapshot.worktreeHead;
+      }
+
+      const verificationStatus: VerificationStatus = changedDuringVerify
+        ? "unverified"
+        : execRes.exitCode === 0
+          ? "verified_pass"
+          : "failed";
+
+      // Write FULL untrimmed output into verification_log artifact file
+      const fullLogContent = [
+        `source=harness_exec`,
+        `kind=${verifyKind}`,
+        `command=${command}`,
+        `exit_code=${execRes.exitCode}`,
+        `changed_during_verify=${changedDuringVerify}`,
+        `status=${verificationStatus}`,
+        "---",
+        combinedOutput,
+      ].join("\n");
+
+      const logWrite = writeArtifactAtomic(
+        join(this.artifactsDir, taskId, `verify_${Date.now()}.log`),
+        fullLogContent
       );
-    });
+      const artifact = this.store.createArtifact({
+        taskId,
+        artifactType: "verification_log",
+        ...logWrite,
+      });
 
-    const combinedOutput = [execRes.stdout, execRes.stderr].filter(Boolean).join("\n").trim();
+      // Keep SQLite summary bounded with explicit truncation marker pointing to the full artifact
+      const MAX_EVIDENCE_CHARS = 4000;
+      const truncated = combinedOutput.length > MAX_EVIDENCE_CHARS;
+      const bodyExcerpt = truncated
+        ? `[日志已截断，完整输出见产物 ${artifact.id}]\n${combinedOutput.slice(-MAX_EVIDENCE_CHARS)}`
+        : combinedOutput;
 
-    // M1-04: Check whether workspace files mutated during verification
-    let changedDuringVerify = false;
-    if (snapshot && task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
-      const afterSnap = this.worktrees.captureCandidateSnapshot(this.getWorktreeRef(task));
-      changedDuringVerify = afterSnap.candidateTreeHash !== snapshot.candidateTreeHash ||
-        afterSnap.indexTreeHash !== snapshot.indexTreeHash || afterSnap.worktreeHead !== snapshot.worktreeHead;
-    }
+      const evidenceSummary = [
+        `source=harness_exec`,
+        `kind=${verifyKind}`,
+        `command=${command}`,
+        `exit_code=${execRes.exitCode}`,
+        changedDuringVerify ? "note=校验期间工作区文件发生变化，需重新校验" : "",
+        bodyExcerpt,
+      ]
+        .filter(Boolean)
+        .join("\n");
 
-    const verificationStatus: VerificationStatus = changedDuringVerify
-      ? "unverified"
-      : execRes.exitCode === 0
-        ? "verified_pass"
-        : "failed";
+      if (snapshot) {
+        snapshot = this.store.updateReviewSnapshotVerification(
+          snapshot.id,
+          verificationStatus,
+          evidenceSummary
+        ).snapshot;
+      }
 
-    // Write FULL untrimmed output into verification_log artifact file
-    const fullLogContent = [
-      `source=harness_exec`,
-      `kind=${verifyKind}`,
-      `command=${command}`,
-      `exit_code=${execRes.exitCode}`,
-      `changed_during_verify=${changedDuringVerify}`,
-      `status=${verificationStatus}`,
-      "---",
-      combinedOutput,
-    ].join("\n");
-
-    const logWrite = writeArtifactAtomic(
-      join(this.artifactsDir, taskId, `verify_${Date.now()}.log`),
-      fullLogContent
-    );
-    const artifact = this.store.createArtifact({
-      taskId,
-      artifactType: "verification_log",
-      ...logWrite,
-    });
-
-    // Keep SQLite summary bounded with explicit truncation marker pointing to the full artifact
-    const MAX_EVIDENCE_CHARS = 4000;
-    const truncated = combinedOutput.length > MAX_EVIDENCE_CHARS;
-    const bodyExcerpt = truncated
-      ? `[日志已截断，完整输出见产物 ${artifact.id}]\n${combinedOutput.slice(-MAX_EVIDENCE_CHARS)}`
-      : combinedOutput;
-
-    const evidenceSummary = [
-      `source=harness_exec`,
-      `kind=${verifyKind}`,
-      `command=${command}`,
-      `exit_code=${execRes.exitCode}`,
-      changedDuringVerify ? "note=校验期间工作区文件发生变化，需重新校验" : "",
-      bodyExcerpt,
-    ]
-      .filter(Boolean)
-      .join("\n");
-
-    if (snapshot) {
-      snapshot = this.store.updateReviewSnapshotVerification(
-        snapshot.id,
+      return {
+        snapshot,
+        command,
+        verifyKind,
+        exitCode: execRes.exitCode,
+        output: combinedOutput,
+        truncated,
+        changedDuringVerify,
+        artifactId: artifact.id,
         verificationStatus,
-        evidenceSummary
-      ).snapshot;
+      };
+    } finally {
+      this.verifyingTasks.delete(taskId);
     }
-
-    return {
-      snapshot,
-      command,
-      verifyKind,
-      exitCode: execRes.exitCode,
-      output: combinedOutput,
-      truncated,
-      changedDuringVerify,
-      artifactId: artifact.id,
-      verificationStatus,
-    };
   }
 
   /**
@@ -1659,7 +2207,8 @@ export class TaskRuntimeEngine {
       };
     }
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
-    if (!project || !task.worktreePath || !task.worktreeBranch || !task.targetBranch || !task.baseCommit) {
+    // WP-05 (D1): Delivery visibility MUST survive project unbinding/deletion as long as the worktree metadata exists!
+    if (!task.worktreePath || !task.worktreeBranch || !task.targetBranch || !task.baseCommit) {
       return {
         hasAny: false,
         hasUncommitted: false,
@@ -1671,7 +2220,8 @@ export class TaskRuntimeEngine {
         targetBranch: task.targetBranch ?? null,
       };
     }
-    const check = this.worktrees.inspectUndeliveredWork(project.rootPath, this.getWorktreeRef(task));
+    const repoDir = project?.rootPath && existsSync(project.rootPath) ? project.rootPath : task.worktreePath;
+    const check = this.worktrees.inspectUndeliveredWork(repoDir, this.getWorktreeRef(task));
     return {
       hasAny: check.hasAny,
       hasUncommitted: check.hasUncommitted,

@@ -44,6 +44,9 @@ function outcomeToCodexDecision(outcome: PermissionOutcome): "accept" | "decline
   return "decline";
 }
 
+const CODEX_RATE_LIMIT_PATTERN =
+  /(?:\bhttp\s*429\b|\bstatus(?:\s*code)?[:=\s]+429\b|\b429\s+too\s+many\s+requests\b|too\s+many\s+requests|rate[\s_-]?limit(?:ed|\s+exceeded|\s+reached)|usage[\s_-]?limit\s+(?:reached|exceeded)|quota[\s_-]?exceeded|insufficient_quota)/i;
+
 const CODEX_STANDARD_APPROVAL_OPTIONS: PermissionOption[] = [
   { optionId: "accept", name: "允许这次", kind: "allow_once" },
   { optionId: "decline", name: "拒绝这次", kind: "reject_once" },
@@ -215,6 +218,9 @@ export class CodexExecAdapter implements ExecutorAdapter {
     });
 
     req.onRuntimeInfo?.({ pid: child.pid });
+    child.stdin?.on("error", () => {
+      // Ignore EPIPE / ERR_STREAM_WRITE_AFTER_END races during cooperative cancel or shutdown
+    });
 
     let exited = false;
     let exitCode: number | null = null;
@@ -246,10 +252,19 @@ export class CodexExecAdapter implements ExecutorAdapter {
     });
 
     const sendRaw = (payload: Record<string, unknown>) => {
-      if (exited || child.stdin.destroyed) {
+      if (exited || child.stdin.destroyed || child.stdin.writableEnded || !child.stdin.writable) {
         throw new Error("Codex app-server process is not running");
       }
       child.stdin.write(JSON.stringify(payload) + "\n");
+    };
+
+    const trySendRaw = (payload: Record<string, unknown>) => {
+      if (exited || child.stdin.destroyed || child.stdin.writableEnded || !child.stdin.writable) return;
+      try {
+        child.stdin.write(JSON.stringify(payload) + "\n");
+      } catch {
+        // Process exited or stdin closed while awaiting user approval
+      }
     };
 
     const rpcRequest = (method: string, params: Record<string, unknown>, timeoutMs = 30_000): Promise<any> => {
@@ -299,16 +314,14 @@ export class CodexExecAdapter implements ExecutorAdapter {
         } catch {
           outcome = { outcome: "cancelled", reason: "approval_callback_error" };
         }
-        if (!exited) {
-          sendRaw({ jsonrpc: "2.0", id, result: { decision: outcomeToCodexDecision(outcome) } });
-        }
+        trySendRaw({ jsonrpc: "2.0", id, result: { decision: outcomeToCodexDecision(outcome) } });
         return;
       }
 
       if (method === "item/fileChange/requestApproval") {
         // Hard B03 fail-closed guard in read_only mode
         if (req.permLevel === "read_only") {
-          if (!exited) sendRaw({ jsonrpc: "2.0", id, result: { decision: "decline" } });
+          trySendRaw({ jsonrpc: "2.0", id, result: { decision: "decline" } });
           return;
         }
         const reason = typeof params.reason === "string" ? params.reason : "";
@@ -329,15 +342,13 @@ export class CodexExecAdapter implements ExecutorAdapter {
         } catch {
           outcome = { outcome: "cancelled", reason: "approval_callback_error" };
         }
-        if (!exited) {
-          sendRaw({ jsonrpc: "2.0", id, result: { decision: outcomeToCodexDecision(outcome) } });
-        }
+        trySendRaw({ jsonrpc: "2.0", id, result: { decision: outcomeToCodexDecision(outcome) } });
         return;
       }
 
       if (method === "execCommandApproval" || method === "applyPatchApproval") {
         if (method === "applyPatchApproval" && req.permLevel === "read_only") {
-          if (!exited) sendRaw({ jsonrpc: "2.0", id, result: { decision: "denied" } });
+          trySendRaw({ jsonrpc: "2.0", id, result: { decision: "denied" } });
           return;
         }
         let outcome: PermissionOutcome;
@@ -352,28 +363,24 @@ export class CodexExecAdapter implements ExecutorAdapter {
         } catch {
           outcome = { outcome: "cancelled", reason: "approval_callback_error" };
         }
-        if (!exited) {
-          sendRaw({
-            jsonrpc: "2.0",
-            id,
-            result: { decision: outcome.outcome === "selected" && outcome.optionId === "accept" ? "approved" : "denied" },
-          });
-        }
+        trySendRaw({
+          jsonrpc: "2.0",
+          id,
+          result: { decision: outcome.outcome === "selected" && outcome.optionId === "accept" ? "approved" : "denied" },
+        });
         return;
       }
 
       // Fail-closed for any unsupported interactive/permission request
       if (method === "item/permissions/requestApproval") {
-        if (!exited) sendRaw({ jsonrpc: "2.0", id, result: { permissions: {}, scope: "turn" } });
+        trySendRaw({ jsonrpc: "2.0", id, result: { permissions: {}, scope: "turn" } });
         return;
       }
-      if (!exited) {
-        sendRaw({
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32601, message: `Unsupported Codex client request (fail-closed): ${method}` },
-        });
-      }
+      trySendRaw({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Unsupported Codex client request (fail-closed): ${method}` },
+      });
     };
 
     const handleNotification = (msg: any) => {
@@ -412,7 +419,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
 
       if (method === "error") {
         const errMsg = String(params.error?.message ?? JSON.stringify(params.error ?? "Codex error"));
-        if (/429|rate.?limit|quota|usage.?limit/i.test(errMsg)) {
+        if (CODEX_RATE_LIMIT_PATTERN.test(errMsg)) {
           rateLimited = true;
           req.onDiagnostic?.({ code: 429, kind: "rate_limited", rawLine: errMsg });
         } else {
@@ -428,7 +435,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
         if (activeTurnId && turn?.id && turn.id !== activeTurnId) return;
         const status = String(turn?.status ?? "completed");
         const errMsg = turn?.error?.message ? String(turn.error.message) : undefined;
-        if (errMsg && /429|rate.?limit|quota|usage.?limit/i.test(errMsg)) {
+        if (errMsg && CODEX_RATE_LIMIT_PATTERN.test(errMsg)) {
           rateLimited = true;
           req.onDiagnostic?.({ code: 429, kind: "rate_limited", rawLine: errMsg });
         }
@@ -476,7 +483,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
     child.stderr.on("data", (chunk) => {
       const text = chunk.toString();
       stderrBuf += text;
-      if (/429|rate.?limit|quota/i.test(text)) {
+      if (CODEX_RATE_LIMIT_PATTERN.test(text)) {
         rateLimited = true;
         req.onDiagnostic?.({ code: 429, kind: "rate_limited", rawLine: text.trim() });
       }
@@ -565,16 +572,20 @@ export class CodexExecAdapter implements ExecutorAdapter {
         if (turnTimer) clearTimeout(turnTimer);
 
         const summary = (deltaText || fallbackItemText).trim();
+        const turnCompletedCleanly = outcome.status === "completed" && !outcome.errorMessage;
         const isRateLimited =
-          rateLimited || Boolean(outcome.errorMessage && /429|rate.?limit|quota/i.test(outcome.errorMessage));
+          !turnCompletedCleanly &&
+          (rateLimited || Boolean(outcome.errorMessage && CODEX_RATE_LIMIT_PATTERN.test(outcome.errorMessage)));
         const stopReason: ExecutorRunResult["stopReason"] =
           cancelSent || outcome.status === "interrupted"
             ? "cancelled"
-            : isRateLimited
-              ? "rate_limited"
-              : outcome.status === "failed"
-                ? "failed"
-                : "completed";
+            : turnCompletedCleanly
+              ? "completed"
+              : isRateLimited
+                ? "rate_limited"
+                : outcome.status === "failed"
+                  ? "failed"
+                  : "completed";
 
         return {
           stopReason,
@@ -585,7 +596,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
       } catch (err: any) {
         if (turnTimer) clearTimeout(turnTimer);
         const msg = err?.message ?? String(err);
-        const isRateLimited = rateLimited || /429|rate.?limit|quota/i.test(msg);
+        const isRateLimited = rateLimited || CODEX_RATE_LIMIT_PATTERN.test(msg);
         return {
           stopReason: cancelSent ? "cancelled" : isRateLimited ? "rate_limited" : "failed",
           summary: (deltaText || fallbackItemText).trim(),

@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
 import {
   selectPermissionOption,
   type Approval,
@@ -72,6 +74,15 @@ function mapTask(r: Row): Task {
   };
 }
 
+function canonicalizeDir(dirPath: string | null | undefined): string | null {
+  if (!dirPath) return null;
+  try {
+    return realpathSync(dirPath);
+  } catch {
+    return resolvePath(dirPath);
+  }
+}
+
 function mapRun(r: Row): Run {
   return {
     id: r.id,
@@ -82,6 +93,8 @@ function mapRun(r: Row): Run {
     reasoningEffort: r.reasoning_effort ?? null,
     externalSessionId: r.external_session_id ?? null,
     pid: r.pid !== null && r.pid !== undefined ? Number(r.pid) : null,
+    cwd: r.cwd ?? null,
+    permLevel: (r.perm_level as PermissionLevel | null) ?? null,
     stopState: r.stop_state,
     stopEvidence: r.stop_evidence_json ? JSON.parse(r.stop_evidence_json) : null,
     logFilePath: r.log_file_path ?? null,
@@ -255,10 +268,33 @@ export class HarnessStore {
   }
 
   listEventsByTask(taskId: string, limit = 200): HarnessEvent[] {
+    // WP-07 (E1): Return the LATEST `limit` events in ascending seq order so long tasks don't lose recent state/recovery events
     const rows = this.db
-      .prepare(`SELECT * FROM events WHERE task_id = ? ORDER BY seq ASC LIMIT ?`)
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM events WHERE task_id = ? ORDER BY seq DESC LIMIT ?
+         ) ORDER BY seq ASC`
+      )
       .all(taskId, limit) as Row[];
     return rows.map(mapEvent);
+  }
+
+  getLatestRecoveryEvent(taskId: string): HarnessEvent | null {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM events
+         WHERE task_id = ? AND event_type = 'task_state_changed'
+         ORDER BY seq DESC
+         LIMIT 50`
+      )
+      .all(taskId) as Row[];
+    for (const raw of rows) {
+      const ev = mapEvent(raw);
+      if (ev.payload?.reason === "daemon_restart_recovery") {
+        return ev;
+      }
+    }
+    return null;
   }
 
   getLatestSeq(): number {
@@ -375,6 +411,7 @@ export class HarnessStore {
 
   createTaskWithEvent(input: {
     idempotencyKey?: string;
+    requestFingerprint?: string;
     projectId?: string | null;
     title: string;
     goal: string;
@@ -419,7 +456,11 @@ export class HarnessStore {
         idempotencyKey: input.idempotencyKey ?? null,
         taskId: id,
         eventType: "task_created",
-        payload: { title: input.title, projectId: input.projectId ?? null },
+        payload: {
+          title: input.title,
+          projectId: input.projectId ?? null,
+          ...(input.requestFingerprint ? { requestFingerprint: input.requestFingerprint } : {}),
+        },
       });
       return { deduplicated: false, task: this.getTask(id)!, event: ev };
     });
@@ -572,6 +613,10 @@ export class HarnessStore {
     const res = this.database.transaction(() => {
       const prev = this.getTask(taskId);
       if (!prev) throw new Error(`Task not found: ${taskId}`);
+      // WP-03 (B2/B7): Terminal states (cancelled / archived) must never be reopened into active/paused states
+      if ((prev.status === "cancelled" || prev.status === "archived") && status !== prev.status) {
+        throw new Error(`Cannot transition terminal task ${taskId} from '${prev.status}' to '${status}'`);
+      }
       const ts = nowIso();
       this.db.prepare(`UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?`).run(status, ts, taskId);
       const ev = this.appendEvent({
@@ -617,6 +662,10 @@ export class HarnessStore {
       modelId?: string | null;
       reasoningEffort?: string | null;
       logFilePath?: string | null;
+      idempotencyKey?: string | null;
+      requestFingerprint?: string | null;
+      cwd?: string | null;
+      permLevel?: PermissionLevel | null;
     }
   ): { task: Task; run: Run; event: HarnessEvent } {
     const res = this.database.transaction(() => {
@@ -636,12 +685,17 @@ export class HarnessStore {
       const nextLease = task.leaseVersion + 1;
       const runId = createId("run");
       const ts = nowIso();
+      const project = task.projectId ? this.getProject(task.projectId) : null;
+      // R2: Persist canonical real directory & effective permLevel directly on the Run
+      // so write ownership survives project deletion or re-registration.
+      const persistedCwd = canonicalizeDir(input.cwd ?? task.worktreePath ?? project?.rootPath ?? null);
+      const persistedPermLevel: PermissionLevel = input.permLevel ?? task.permLevel;
 
       this.db
         .prepare(
           `INSERT INTO runs
-            (id, task_id, lease_version, executor_id, model_id, reasoning_effort, stop_state, log_file_path, started_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)`
+            (id, task_id, lease_version, executor_id, model_id, reasoning_effort, cwd, perm_level, stop_state, log_file_path, started_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)`
         )
         .run(
           runId,
@@ -650,6 +704,8 @@ export class HarnessStore {
           input.executorId,
           input.modelId ?? null,
           input.reasoningEffort ?? null,
+          persistedCwd,
+          persistedPermLevel,
           input.logFilePath ?? null,
           ts
         );
@@ -661,6 +717,7 @@ export class HarnessStore {
         .run(runId, nextLease, ts, taskId);
 
       const ev = this.appendEvent({
+        idempotencyKey: input.idempotencyKey ?? undefined,
         taskId,
         runId,
         eventType: "run_started",
@@ -669,12 +726,17 @@ export class HarnessStore {
           modelId: input.modelId ?? null,
           reasoningEffort: input.reasoningEffort ?? null,
           leaseVersion: nextLease,
+          ...(input.requestFingerprint ? { requestFingerprint: input.requestFingerprint } : {}),
         },
       });
       return { task: this.getTask(taskId)!, run: this.getRun(runId)!, event: ev };
     });
     this.emit(res.event);
     return res;
+  }
+
+  releaseEventIdempotencyKey(idempotencyKey: string): void {
+    this.db.prepare(`UPDATE events SET idempotency_key = NULL WHERE idempotency_key = ?`).run(idempotencyKey);
   }
 
   updateRunRuntimeInfo(runId: string, patch: { pid?: number | null; externalSessionId?: string | null }): void {
@@ -739,7 +801,7 @@ export class HarnessStore {
           input.usage ? JSON.stringify(input.usage) : run.usage ? JSON.stringify(run.usage) : null,
           input.resultSummary ?? run.resultSummary,
           input.errorMessage ?? run.errorMessage,
-          ts,
+          input.stopEvidence.confirmed ? ts : null,
           runId
         );
 
@@ -818,7 +880,17 @@ export class HarnessStore {
    * from a prior restart). Keeps `ended_at = NULL` while the process group is still alive so subsequent
    * restarts re-probe and release the lock once the process exits.
    */
-  recoverInterruptedRunsOnBoot(isGroupAliveFn: (pid: number) => boolean): Task[] {
+  listUnconfirmedRuns(): Run[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM runs WHERE ended_at IS NULL OR stop_state != 'stop_confirmed' ORDER BY started_at DESC`)
+      .all() as Row[];
+    return rows.map(mapRun);
+  }
+
+  recoverInterruptedRunsOnBoot(
+    isGroupAliveFn: (pid: number) => boolean,
+    hasSubprocessFn: (executorId: string) => boolean = (id) => id !== "direct-llm"
+  ): Task[] {
     const recovered: Task[] = [];
     const emitted: HarnessEvent[] = [];
 
@@ -830,13 +902,39 @@ export class HarnessStore {
 
       for (const raw of openRuns) {
         const run = mapRun(raw);
-        const alive = run.pid ? isGroupAliveFn(run.pid) : false;
-        const stopState = alive ? "stop_requested" : "stop_confirmed";
+        const usesSubprocess = hasSubprocessFn(run.executorId);
+        let confirmedStopped: boolean;
+        let method: StopEvidence["method"];
+        let errorMessage: string;
+        let previousProcessAlive: boolean | null;
+
+        if (!usesSubprocess) {
+          confirmedStopped = true;
+          method = "no_subprocess_executor";
+          errorMessage = "Daemon restarted while in-process HTTP run was active (no subprocess)";
+          previousProcessAlive = false;
+        } else if (run.pid !== null) {
+          const alive = isGroupAliveFn(run.pid);
+          confirmedStopped = !alive;
+          method = alive ? "unconfirmed_alive" : "already_exited";
+          errorMessage = alive
+            ? "Daemon restarted while process group was still alive (stop unconfirmed)"
+            : "Daemon restarted while run was active";
+          previousProcessAlive = alive;
+        } else {
+          // M2-05: Missing PID for a subprocess executor cannot be proven exited -> preserve write lock!
+          confirmedStopped = false;
+          method = "pid_unknown";
+          errorMessage = "Daemon restarted before subprocess PID was recorded (stop unconfirmed)";
+          previousProcessAlive = null;
+        }
+
+        const stopState = confirmedStopped ? "stop_confirmed" : "stop_requested";
         const evidence: StopEvidence = {
-          confirmed: !alive,
+          confirmed: confirmedStopped,
           pid: run.pid ?? undefined,
           cancelSent: false,
-          method: alive ? "unconfirmed_alive" : "already_exited",
+          method,
           exitCode: null,
           exitSignal: null,
           confirmedAt: ts,
@@ -848,13 +946,7 @@ export class HarnessStore {
              SET stop_state = ?, stop_evidence_json = ?, error_message = ?, ended_at = ?
              WHERE id = ?`
           )
-          .run(
-            stopState,
-            JSON.stringify(evidence),
-            alive ? "Daemon restarted while process group was still alive (stop unconfirmed)" : "Daemon restarted while run was active",
-            alive ? null : ts,
-            run.id
-          );
+          .run(stopState, JSON.stringify(evidence), errorMessage, confirmedStopped ? ts : null, run.id);
 
         this.db
           .prepare(`UPDATE approvals SET status = 'expired', resolved_at = ? WHERE run_id = ? AND status = 'pending'`)
@@ -864,7 +956,7 @@ export class HarnessStore {
           .prepare(
             `UPDATE tasks SET status = 'paused', active_run_id = ?, updated_at = ? WHERE id = ? AND active_run_id = ?`
           )
-          .run(alive ? run.id : null, ts, run.taskId, run.id);
+          .run(confirmedStopped ? null : run.id, ts, run.taskId, run.id);
 
         const ev = this.appendEvent({
           taskId: run.taskId,
@@ -873,7 +965,8 @@ export class HarnessStore {
           payload: {
             reason: "daemon_restart_recovery",
             to: "paused",
-            previousProcessAlive: alive,
+            previousProcessAlive,
+            stopMethod: method,
           },
         });
         emitted.push(ev);
@@ -997,7 +1090,17 @@ export class HarnessStore {
         .run(status, selectedOptionId, rejectReason, ts, approvalId);
 
       if (task.activeRunId === approval.runId && task.status === "needs_input") {
-        this.db.prepare(`UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ?`).run(ts, task.id);
+        // WP-02 (A2): Stay in `needs_input` while other pending approvals remain on this run
+        const remainingPending = Number(
+          (
+            this.db
+              .prepare(`SELECT COUNT(*) AS cnt FROM approvals WHERE run_id = ? AND status = 'pending'`)
+              .get(approval.runId) as { cnt: number }
+          ).cnt
+        );
+        if (remainingPending === 0) {
+          this.db.prepare(`UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ?`).run(ts, task.id);
+        }
       }
 
       const ev = this.appendEvent({
@@ -1390,6 +1493,7 @@ export class HarnessStore {
     modelId?: string;
     reasoningEffort?: string;
     permLevelOverride?: PermissionLevel;
+    approvalPolicy?: ApprovalPolicy;
   }): {
     id: string;
     taskId: string;
@@ -1398,6 +1502,7 @@ export class HarnessStore {
     modelId?: string;
     reasoningEffort?: string;
     permLevelOverride?: PermissionLevel;
+    approvalPolicy?: ApprovalPolicy;
     createdAt: string;
   } {
     const id = createId("qsp");
@@ -1405,8 +1510,8 @@ export class HarnessStore {
     this.db
       .prepare(
         `INSERT INTO queued_supplements
-          (id, task_id, text, executor_id, model_id, reasoning_effort, perm_level_override, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+          (id, task_id, text, executor_id, model_id, reasoning_effort, perm_level_override, approval_policy, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
       )
       .run(
         id,
@@ -1416,6 +1521,7 @@ export class HarnessStore {
         input.modelId ?? null,
         input.reasoningEffort ?? null,
         input.permLevelOverride ?? null,
+        input.approvalPolicy ?? null,
         createdAt
       );
     return {
@@ -1426,6 +1532,7 @@ export class HarnessStore {
       modelId: input.modelId,
       reasoningEffort: input.reasoningEffort,
       permLevelOverride: input.permLevelOverride,
+      approvalPolicy: input.approvalPolicy,
       createdAt,
     };
   }
@@ -1437,6 +1544,7 @@ export class HarnessStore {
     modelId?: string;
     reasoningEffort?: string;
     permLevelOverride?: PermissionLevel;
+    approvalPolicy?: ApprovalPolicy;
     createdAt: string;
   }> {
     const rows = this.db
@@ -1451,6 +1559,7 @@ export class HarnessStore {
       modelId: (r.model_id as string | null) ?? undefined,
       reasoningEffort: (r.reasoning_effort as string | null) ?? undefined,
       permLevelOverride: (r.perm_level_override as PermissionLevel | null) ?? undefined,
+      approvalPolicy: (r.approval_policy as ApprovalPolicy | null) ?? undefined,
       createdAt: String(r.created_at),
     }));
   }
@@ -1462,6 +1571,7 @@ export class HarnessStore {
     modelId?: string;
     reasoningEffort?: string;
     permLevelOverride?: PermissionLevel;
+    approvalPolicy?: ApprovalPolicy;
     createdAt: string;
   }> {
     return this.database.transaction(() => {

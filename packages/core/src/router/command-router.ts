@@ -4,6 +4,7 @@ import {
   selectExecutorByPolicy,
   type CommandRouteResult,
   type PermissionLevel,
+  type Project,
   type SubmitCommandInput,
   type Task,
 } from "@personal-agent/shared";
@@ -153,6 +154,35 @@ function inferInitialPermLevel(text: string): PermissionLevel | undefined {
   return undefined;
 }
 
+function computeCommandFingerprint(input: SubmitCommandInput): string {
+  // WP-04 (C2): Include normalized constraints, controlAction, and disambiguationId so altered requests never reuse old receipts
+  const normalizedConstraints = (input.constraints ?? []).map((c) => c.trim()).filter(Boolean);
+  return JSON.stringify({
+    text: input.text.trim(),
+    projectId: input.projectId ?? null,
+    taskId: input.taskId ?? null,
+    executorId: input.executorId ?? null,
+    modelId: input.modelId ?? null,
+    reasoningEffort: input.reasoningEffort ?? null,
+    permLevel: input.permLevel ?? null,
+    approvalPolicy: input.approvalPolicy ?? null,
+    constraints: normalizedConstraints,
+    forceNewTask: Boolean(input.forceNewTask),
+    controlAction: input.controlAction ?? null,
+    disambiguationId: input.disambiguationId ?? null,
+  });
+}
+
+interface PendingControlChoice {
+  id: string;
+  control: "pause" | "resume" | "cancel";
+  text: string;
+  candidateTaskIds: string[];
+  projectId: string | null;
+  permLevel?: PermissionLevel;
+  createdAt: number;
+}
+
 export class CommandRouter {
   private readonly runtime: TaskRuntimeEngine;
   private readonly directLlm?: DirectLlmAdapter;
@@ -160,6 +190,8 @@ export class CommandRouter {
   private recentTurnsByScope = new Map<string, Array<{ role: "user" | "assistant"; text: string }>>();
   private scopeEpoch = new Map<string, number>();
   private globalClearEpoch = 0;
+  private inflightCommands = new Map<string, { fingerprint: string; promise: Promise<CommandRouteResult> }>(); // R3 + S4
+  private pendingControlChoices: PendingControlChoice[] = []; // WP-03 (C1)
 
   constructor(runtime: TaskRuntimeEngine, directLlm?: DirectLlmAdapter, brain?: AssistantBrain) {
     this.runtime = runtime;
@@ -248,13 +280,115 @@ export class CommandRouter {
     ].join("\n\n");
   }
 
+  private registerControlDisambiguation(
+    control: "pause" | "resume" | "cancel",
+    cleanText: string,
+    candidates: Task[],
+    projectId: string | null,
+    permLevel?: PermissionLevel
+  ): string {
+    const now = Date.now();
+    // Prune stale entries older than 15 minutes
+    this.pendingControlChoices = this.pendingControlChoices
+      .filter((e) => now - e.createdAt < 15 * 60_000)
+      .slice(-20);
+    const id = `dmb_${now.toString(36)}_${Math.random().toString(16).slice(2, 8)}`;
+    this.pendingControlChoices.push({
+      id,
+      control,
+      text: cleanText,
+      candidateTaskIds: candidates.map((c) => c.id),
+      projectId,
+      permLevel,
+      createdAt: now,
+    });
+    return id;
+  }
+
+  private consumeMatchingControlChoice(
+    input: SubmitCommandInput,
+    cleanText: string,
+    explicitTaskId: string
+  ): { status: "matched"; entry: PendingControlChoice } | { status: "expired" } | { status: "none" } {
+    const now = Date.now();
+    this.pendingControlChoices = this.pendingControlChoices.filter((e) => now - e.createdAt < 15 * 60_000);
+
+    if (input.disambiguationId) {
+      const idx = this.pendingControlChoices.findIndex((e) => e.id === input.disambiguationId);
+      if (idx === -1) return { status: "expired" };
+      const entry = this.pendingControlChoices[idx];
+      if (!entry.candidateTaskIds.includes(explicitTaskId)) return { status: "expired" };
+      this.pendingControlChoices.splice(idx, 1);
+      return { status: "matched", entry };
+    }
+
+    // Legacy selection payload compatibility: match most recent pending control choice for the same text & candidate
+    for (let i = this.pendingControlChoices.length - 1; i >= 0; i -= 1) {
+      const entry = this.pendingControlChoices[i];
+      if (entry.text === cleanText && entry.candidateTaskIds.includes(explicitTaskId)) {
+        this.pendingControlChoices.splice(i, 1);
+        return { status: "matched", entry };
+      }
+    }
+    return { status: "none" };
+  }
+
+  private recordRouteDecisionEvent(
+    input: SubmitCommandInput,
+    result: CommandRouteResult,
+    opts?: { taskId?: string; extraPayload?: Record<string, unknown> }
+  ): void {
+    this.runtime.store.appendEvent({
+      idempotencyKey: input.idempotencyKey,
+      taskId: opts?.taskId,
+      eventType: "route_decision",
+      payload: {
+        action: result.action,
+        requestFingerprint: computeCommandFingerprint(input),
+        ...(opts?.extraPayload ?? {}),
+        cachedRouteResult: result,
+      },
+    });
+  }
+
   async handleCommand(input: SubmitCommandInput): Promise<CommandRouteResult> {
-    // T01: Strict idempotency check before doing any work
-    const existingEvent = this.runtime.store.getEventByIdempotencyKey(input.idempotencyKey);
+    const key = input.idempotencyKey;
+    const fingerprint = computeCommandFingerprint(input);
+
+    // R3 + S4: Check in-flight command FIRST; reject if the same key is reused for a different target/operation!
+    const inflight = this.inflightCommands.get(key);
+    if (inflight) {
+      if (inflight.fingerprint !== fingerprint) {
+        throw new Error(
+          `Idempotency key '${key}' conflicts with an in-flight command targeting a different request or task.`
+        );
+      }
+      return inflight.promise;
+    }
+
+    // T01 + S4: Strict persisted idempotency check with request-fingerprint conflict verification
+    const existingEvent = this.runtime.store.getEventByIdempotencyKey(key);
     if (existingEvent) {
+      const savedFp =
+        typeof existingEvent.payload?.requestFingerprint === "string"
+          ? existingEvent.payload.requestFingerprint
+          : null;
+      if (savedFp && savedFp !== fingerprint) {
+        throw new Error(
+          `Idempotency key '${key}' was already used for a different command or target.`
+        );
+      }
+      // Fallback guard for legacy events without requestFingerprint
+      if (!savedFp && input.taskId && existingEvent.taskId && input.taskId !== existingEvent.taskId) {
+        throw new Error(
+          `Idempotency key '${key}' was already used for task '${existingEvent.taskId}' and cannot target '${input.taskId}'.`
+        );
+      }
       if (existingEvent.eventType === "task_created" && existingEvent.taskId) {
         const task = this.runtime.store.getTask(existingEvent.taskId);
-        if (task) {
+        // WP-04 (B6): Only short-circuit as deduplicated success if the task did not fail at startup;
+        // if it failed without an active run, fall through so same-key retry can recover cleanly!
+        if (task && !(task.status === "failed" && !task.activeRunId)) {
           return {
             action: "task_created",
             deduplicated: true,
@@ -271,14 +405,51 @@ export class CommandRouter {
       }
     }
 
+    const promise = this.handleCommandInternal(input).finally(() => {
+      if (this.inflightCommands.get(key)?.promise === promise) {
+        this.inflightCommands.delete(key);
+      }
+    });
+    this.inflightCommands.set(key, { fingerprint, promise });
+    return promise;
+  }
+
+  private async handleCommandInternal(input: SubmitCommandInput): Promise<CommandRouteResult> {
     const anchors = parseAnchors(input.text);
     const explicitTaskId = input.taskId ?? anchors.taskAnchor;
     const explicitExecutorId = input.executorId ?? anchors.executorAnchor ?? detectExecutorDirective(anchors.cleanText);
-    const anchoredProject = anchors.projectAnchor
-      ? this.runtime.store.findProjectByName(anchors.projectAnchor)
-      : null;
-    const resolvedProject =
-      anchoredProject ?? (input.projectId ? this.runtime.store.getProject(input.projectId) : null);
+
+    // R4: Strictly distinguish "global mode (no project specified)" vs "specified project does not exist (stale/removed)"
+    let resolvedProject: Project | null = null;
+    if (anchors.projectAnchor) {
+      const anchoredProject = this.runtime.store.findProjectByName(anchors.projectAnchor);
+      if (!anchoredProject) {
+        const res: CommandRouteResult = {
+          action: "direct_reply",
+          deduplicated: false,
+          reply: `未找到项目「@${anchors.projectAnchor}」，为避免跨项目误操作，已中止本次请求；请确认项目名称或先添加该项目。`,
+          executorId: "router",
+        };
+        this.recordRouteDecisionEvent(input, res, { extraPayload: { reason: "project_anchor_not_found" } });
+        return res;
+      }
+      resolvedProject = anchoredProject;
+    } else if (input.projectId) {
+      const scopedProject = this.runtime.store.getProject(input.projectId);
+      if (!scopedProject) {
+        const res: CommandRouteResult = {
+          action: "direct_reply",
+          deduplicated: false,
+          reply: `当前指定的项目（${input.projectId}）已移除或不存在，为避免跨项目误操作，已中止本次请求；请刷新并重新选择有效项目。`,
+          executorId: "router",
+        };
+        this.recordRouteDecisionEvent(input, res, {
+          extraPayload: { reason: "stale_project_id", projectId: input.projectId },
+        });
+        return res;
+      }
+      resolvedProject = scopedProject;
+    }
     const scopeKey = resolvedProject?.id ?? "__global__";
     const reqEpoch = this.getScopeEpoch(scopeKey);
 
@@ -286,23 +457,87 @@ export class CommandRouter {
     // U06: Respect forceNewTask so explicit "dispatch as new task" can never loop back into control disambiguation
     const control = input.forceNewTask ? null : detectControlIntent(anchors.cleanText);
     if (control) {
-      const res = await this.executeControl(control, explicitTaskId, resolvedProject?.id, explicitExecutorId, input);
+      const res = await this.executeControl(
+        control,
+        explicitTaskId,
+        resolvedProject?.id,
+        explicitExecutorId,
+        input,
+        anchors.cleanText
+      );
       this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, `control:${res.action}`);
       return res;
     }
 
+    // 1b. WP-03 (C1): Control disambiguation selection preserves original semantic control action (pause/cancel/resume)
+    if (explicitTaskId && !input.forceNewTask) {
+      const matchedChoice = this.consumeMatchingControlChoice(input, anchors.cleanText, explicitTaskId);
+      if (matchedChoice.status === "expired") {
+        const res: CommandRouteResult = {
+          action: "direct_reply",
+          deduplicated: false,
+          reply: "该控制选择卡片已过期或已处理，请重新发起指令。",
+          executorId: "router",
+        };
+        this.recordRouteDecisionEvent(input, res, { extraPayload: { reason: "disambiguation_expired" } });
+        return res;
+      }
+      if (matchedChoice.status === "matched") {
+        const res = await this.executeControl(
+          matchedChoice.entry.control,
+          explicitTaskId,
+          resolvedProject?.id,
+          explicitExecutorId,
+          input,
+          anchors.cleanText,
+          matchedChoice.entry.permLevel
+        );
+        this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, `control:${res.action}`);
+        return res;
+      }
+      if (input.controlAction) {
+        const res = await this.executeControl(
+          input.controlAction,
+          explicitTaskId,
+          resolvedProject?.id,
+          explicitExecutorId,
+          input,
+          anchors.cleanText
+        );
+        this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, `control:${res.action}`);
+        return res;
+      }
+    }
+
     // 2. Explicit task supplement (from context pill, @tsk_xxx, or disambiguation click)
     // U04: Default to `queue` from Super Assistant so active runs are not interrupted and queued items are not silently wiped
+    // M2-04: Reject/disambiguate cross-project target conflicts when scoped to a project
     if (explicitTaskId) {
+      const explicitTask = this.runtime.store.getTask(explicitTaskId);
+      if (explicitTask && resolvedProject && explicitTask.projectId !== resolvedProject.id) {
+        const scopeRec = this.resolveRecentSupplementTarget(resolvedProject.id);
+        const scopeCandidates =
+          scopeRec.kind === "single" ? [scopeRec.task] : scopeRec.kind === "ambiguous" ? scopeRec.candidates : [];
+        const res = this.buildProjectConflictDisambiguation(
+          explicitTask,
+          resolvedProject.id,
+          "supplement",
+          input,
+          scopeCandidates
+        );
+        this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.prompt);
+        return res;
+      }
+      const readOnlyByText = detectReadOnlyConstraint(anchors.cleanText);
       const out = await this.runtime.appendInstruction(explicitTaskId, {
         text: anchors.cleanText,
         mode: "queue",
         executorId: explicitExecutorId,
         modelId: input.modelId,
         reasoningEffort: input.reasoningEffort,
-        permLevelOverride: input.permLevel,
+        permLevelOverride: input.permLevel === "read_only" || readOnlyByText ? "read_only" : input.permLevel,
         approvalPolicy: input.approvalPolicy,
-        addAsConstraint: detectReadOnlyConstraint(anchors.cleanText),
+        addAsConstraint: readOnlyByText,
       });
       const res: CommandRouteResult = {
         action: "task_appended",
@@ -313,43 +548,46 @@ export class CommandRouter {
           ? `已将补充说明排入「${out.task.title}」下一轮执行`
           : `已将补充说明传达给「${out.task.title}」`,
       };
-      this.runtime.store.appendEvent({
-        idempotencyKey: input.idempotencyKey,
+      this.recordRouteDecisionEvent(input, res, {
         taskId: out.task.id,
-        eventType: "route_decision",
-        payload: { action: res.action, text: anchors.cleanText, cachedRouteResult: res },
+        extraPayload: { text: anchors.cleanText },
       });
       this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.message);
       return res;
     }
 
-    // 3. Explicit @deepseek direct Q&A
-    if (explicitExecutorId === "direct-llm" && this.directLlm?.isConfigured()) {
-      const handle = await this.directLlm.startRun({
-        taskId: "direct",
-        runId: "direct",
-        cwd: resolvedProject?.rootPath ?? this.runtime.scratchReadOnlyDir,
-        prompt: anchors.cleanText,
-        modelId: input.modelId,
-        permLevel: "read_only",
-        logFilePath: "",
-        onStream: () => undefined,
-        onPermissionRequest: async () => ({ outcome: "cancelled", reason: "read_only" }),
-      });
-      const out = await handle.done;
-      const res: CommandRouteResult = {
-        action: "direct_reply",
-        deduplicated: false,
-        reply: out.summary || out.errorMessage || "(empty reply)",
-        executorId: this.directLlm.id,
-      };
-      this.runtime.store.appendEvent({
-        idempotencyKey: input.idempotencyKey,
-        eventType: "route_decision",
-        payload: { action: res.action, cachedRouteResult: res },
-      });
-      this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.reply);
-      return res;
+    // 3. Explicit @deepseek direct Q&A (WP-06 E5: strictly enforce enabled + cooldown before calling direct-llm)
+    if (explicitExecutorId === "direct-llm") {
+      const directCfg = this.runtime.store.getExecutorConfig("direct-llm");
+      if (directCfg && !directCfg.enabled) {
+        throw new Error("Executor 'direct-llm' is disabled");
+      }
+      if (directCfg?.cooldownUntil && Date.parse(directCfg.cooldownUntil) > Date.now()) {
+        throw new Error(`Executor 'direct-llm' is in rate-limit cooldown until ${directCfg.cooldownUntil}`);
+      }
+      if (this.directLlm?.isConfigured()) {
+        const handle = await this.directLlm.startRun({
+          taskId: "direct",
+          runId: "direct",
+          cwd: resolvedProject?.rootPath ?? this.runtime.scratchReadOnlyDir,
+          prompt: anchors.cleanText,
+          modelId: input.modelId,
+          permLevel: "read_only",
+          logFilePath: "",
+          onStream: () => undefined,
+          onPermissionRequest: async () => ({ outcome: "cancelled", reason: "read_only" }),
+        });
+        const out = await handle.done;
+        const res: CommandRouteResult = {
+          action: "direct_reply",
+          deduplicated: false,
+          reply: out.summary || out.errorMessage || "(empty reply)",
+          executorId: this.directLlm.id,
+        };
+        this.recordRouteDecisionEvent(input, res);
+        this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.reply);
+        return res;
+      }
     }
 
     // 4. Semantic LLM Brain Routing (only when not forced to create a new task directly and no explicit non-brain executor forced)
@@ -389,25 +627,52 @@ export class CommandRouter {
             reply: decision.reply,
             executorId: decision.providerLabel ?? "assistant-brain",
           };
-          this.runtime.store.appendEvent({
-            idempotencyKey: input.idempotencyKey,
-            eventType: "route_decision",
-            payload: { action: res.action, brain: decision.providerLabel, cachedRouteResult: res },
-          });
+          this.recordRouteDecisionEvent(input, res, { extraPayload: { brain: decision.providerLabel } });
           this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.reply);
           return res;
         }
 
         if (decision.intent === "append_task" && decision.targetTaskId) {
           const target = this.runtime.store.getTask(decision.targetTaskId);
-          if (target && target.status !== "archived" && target.status !== "cancelled") {
+          // S5: Never fall through to auto-matching another task if the brain named a missing/removed targetTaskId!
+          if (!target) {
+            const res: CommandRouteResult = {
+              action: "direct_reply",
+              deduplicated: false,
+              reply: `目标任务（${decision.targetTaskId}）已不存在或已移除，为避免误操作其他任务，已中止本次补充；请确认要操作的具体任务。`,
+              executorId: "router",
+            };
+            this.recordRouteDecisionEvent(input, res, {
+              extraPayload: { reason: "stale_semantic_target", targetTaskId: decision.targetTaskId },
+            });
+            return res;
+          }
+          if (target.status !== "archived" && target.status !== "cancelled") {
+            if (resolvedProject && target.projectId !== resolvedProject.id) {
+              const scopeRec = this.resolveRecentSupplementTarget(resolvedProject.id);
+              const scopeCandidates =
+                scopeRec.kind === "single" ? [scopeRec.task] : scopeRec.kind === "ambiguous" ? scopeRec.candidates : [];
+              const res = this.buildProjectConflictDisambiguation(
+                target,
+                resolvedProject.id,
+                "supplement",
+                input,
+                scopeCandidates
+              );
+              this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.prompt);
+              return res;
+            }
+            const readOnlyRequested =
+              input.permLevel === "read_only" ||
+              decision.permLevel === "read_only" ||
+              detectReadOnlyConstraint(anchors.cleanText);
             const out = await this.runtime.appendInstruction(target.id, {
               text: anchors.cleanText,
               mode: "queue",
               executorId: explicitExecutorId,
               modelId: input.modelId,
               reasoningEffort: input.reasoningEffort,
-              permLevelOverride: input.permLevel ?? decision.permLevel ?? undefined,
+              permLevelOverride: readOnlyRequested ? "read_only" : (input.permLevel ?? decision.permLevel ?? undefined),
               approvalPolicy: input.approvalPolicy,
               addAsConstraint: Boolean(decision.addAsConstraint || detectReadOnlyConstraint(anchors.cleanText)),
             });
@@ -420,16 +685,9 @@ export class CommandRouter {
                 ? `已识别为对「${out.task.title}」的补充说明并排入下一轮`
                 : `已识别为对「${out.task.title}」的补充说明并传达给子代理`,
             };
-            this.runtime.store.appendEvent({
-              idempotencyKey: input.idempotencyKey,
+            this.recordRouteDecisionEvent(input, res, {
               taskId: out.task.id,
-              eventType: "route_decision",
-              payload: {
-                action: res.action,
-                text: anchors.cleanText,
-                brain: decision.providerLabel,
-                cachedRouteResult: res,
-              },
+              extraPayload: { text: anchors.cleanText, brain: decision.providerLabel },
             });
             this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.message);
             return res;
@@ -437,16 +695,70 @@ export class CommandRouter {
         }
 
         if (decision.intent === "control_task" && decision.control) {
-          const validTargetId =
-            decision.targetTaskId && this.runtime.store.getTask(decision.targetTaskId)
-              ? decision.targetTaskId
-              : undefined;
+          // S5: Strictly distinguish "no target specified" vs "targetTaskId specified but does not exist"!
+          // Never erase a missing semantic targetTaskId to `undefined` (which would auto-select another task).
+          const semanticTargetId = decision.targetTaskId?.trim() || undefined;
+          if (semanticTargetId && !this.runtime.store.getTask(semanticTargetId)) {
+            const scopeCandidates = this.runtime.store
+              .listTasks(resolvedProject ? { projectId: resolvedProject.id } : undefined)
+              .filter((t) =>
+                decision.control === "resume"
+                  ? t.status === "paused" || t.status === "rate_limited"
+                  : t.status === "running" || t.status === "needs_input" || t.status === "queued"
+              )
+              .slice(0, 5);
+            const disambiguationId =
+              scopeCandidates.length > 0
+                ? this.registerControlDisambiguation(
+                    decision.control,
+                    anchors.cleanText,
+                    scopeCandidates,
+                    resolvedProject?.id ?? null,
+                    input.permLevel ?? decision.permLevel ?? undefined
+                  )
+                : undefined;
+            const res: CommandRouteResult =
+              scopeCandidates.length > 0
+                ? {
+                    action: "disambiguation_required",
+                    deduplicated: false,
+                    kind: "control",
+                    controlAction: decision.control,
+                    disambiguationId,
+                    allowCreateNew: false,
+                    prompt: `语义识别的目标任务（${semanticTargetId}）已不存在或已移除，为避免误操作其他任务，请明确选择要${
+                      decision.control === "pause" ? "暂停" : decision.control === "resume" ? "恢复" : "取消"
+                    }的任务：`,
+                    candidates: scopeCandidates.map((t) => ({
+                      taskId: t.id,
+                      title: t.title,
+                      status: t.status,
+                      projectId: t.projectId,
+                    })),
+                  }
+                : {
+                    action: "direct_reply",
+                    deduplicated: false,
+                    reply: `语义识别的目标任务（${semanticTargetId}）已不存在或已移除，已中止本次操作。`,
+                    executorId: "router",
+                  };
+            this.recordRouteDecisionEvent(input, res, {
+              extraPayload: {
+                reason: "stale_semantic_control_target",
+                control: decision.control,
+                targetTaskId: semanticTargetId,
+              },
+            });
+            return res;
+          }
           const res = await this.executeControl(
             decision.control,
-            validTargetId,
+            semanticTargetId,
             resolvedProject?.id,
             explicitExecutorId,
-            input
+            input,
+            anchors.cleanText,
+            decision.permLevel ?? undefined
           );
           this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, `control:${res.action}`);
           return res;
@@ -455,7 +767,7 @@ export class CommandRouter {
         if (decision.intent === "disambiguate") {
           const candidates = (decision.candidateTaskIds ?? [])
             .map((id) => this.runtime.store.getTask(id))
-            .filter((t): t is Task => Boolean(t));
+            .filter((t): t is Task => Boolean(t) && (!resolvedProject || t!.projectId === resolvedProject.id));
           if (candidates.length > 0) {
             const res: CommandRouteResult = {
               action: "disambiguation_required",
@@ -470,24 +782,22 @@ export class CommandRouter {
                 projectId: t.projectId,
               })),
             };
-            this.runtime.store.appendEvent({
-              idempotencyKey: input.idempotencyKey,
-              eventType: "route_decision",
-              payload: { action: res.action, brain: decision.providerLabel, cachedRouteResult: res },
-            });
+            this.recordRouteDecisionEvent(input, res, { extraPayload: { brain: decision.providerLabel } });
             this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.prompt);
             return res;
           }
         }
 
         if (decision.intent === "new_task") {
+          // WP-02 (A3): Deterministic user read-only text constraint ALWAYS overrides brain write inference
+          const explicitReadOnly = input.permLevel === "read_only" || detectReadOnlyConstraint(anchors.cleanText);
           return this.dispatchNewSubagent(
             input,
             anchors.cleanText,
             resolvedProject?.id ?? null,
             explicitExecutorId,
             decision.suggestedTitle || deriveReadableTitle(anchors.cleanText),
-            input.permLevel ?? decision.permLevel ?? inferInitialPermLevel(anchors.cleanText),
+            explicitReadOnly ? "read_only" : (input.permLevel ?? decision.permLevel ?? inferInitialPermLevel(anchors.cleanText)),
             scopeKey,
             reqEpoch,
             decision.suggestedExecutorId ?? undefined
@@ -504,11 +814,7 @@ export class CommandRouter {
         reply: this.buildMetaReply(),
         executorId: "assistant-router",
       };
-      this.runtime.store.appendEvent({
-        idempotencyKey: input.idempotencyKey,
-        eventType: "route_decision",
-        payload: { action: res.action, cachedRouteResult: res },
-      });
+      this.recordRouteDecisionEvent(input, res);
       this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.reply);
       return res;
     }
@@ -522,7 +828,10 @@ export class CommandRouter {
           executorId: explicitExecutorId,
           modelId: input.modelId,
           reasoningEffort: input.reasoningEffort,
-          permLevelOverride: input.permLevel,
+          permLevelOverride:
+            input.permLevel === "read_only" || detectReadOnlyConstraint(anchors.cleanText)
+              ? "read_only"
+              : input.permLevel,
           approvalPolicy: input.approvalPolicy,
           addAsConstraint: true,
         });
@@ -535,11 +844,9 @@ export class CommandRouter {
             ? `已自动将补充说明排入子代理「${out.task.title}」下一轮`
             : `已自动将补充说明追加给子代理「${out.task.title}」`,
         };
-        this.runtime.store.appendEvent({
-          idempotencyKey: input.idempotencyKey,
+        this.recordRouteDecisionEvent(input, res, {
           taskId: out.task.id,
-          eventType: "route_decision",
-          payload: { action: res.action, text: anchors.cleanText, autoAttached: true, cachedRouteResult: res },
+          extraPayload: { text: anchors.cleanText, autoAttached: true },
         });
         this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.message);
         return res;
@@ -558,11 +865,7 @@ export class CommandRouter {
             projectId: t.projectId,
           })),
         };
-        this.runtime.store.appendEvent({
-          idempotencyKey: input.idempotencyKey,
-          eventType: "route_decision",
-          payload: { action: res.action, cachedRouteResult: res },
-        });
+        this.recordRouteDecisionEvent(input, res);
         return res;
       }
     }
@@ -606,6 +909,7 @@ export class CommandRouter {
         worktreeWrite: cfg.capabilities.worktreeWrite,
         cooldownUntil: cfg.cooldownUntil,
         configured: cfg.executorId === "direct-llm" ? Boolean(this.directLlm?.isConfigured()) : true,
+        verifiedLevel: cfg.capabilities.verifiedLevel,
       }));
     const decision = selectExecutorByPolicy({
       text: cleanText,
@@ -633,15 +937,18 @@ export class CommandRouter {
     suggestedExecutorId?: string
   ): Promise<CommandRouteResult> {
     const initialConstraints = [...(input.constraints ?? [])];
-    if (detectReadOnlyConstraint(cleanText) && !initialConstraints.includes(cleanText)) {
+    const readOnlyFromText = detectReadOnlyConstraint(cleanText);
+    if (readOnlyFromText && !initialConstraints.includes(cleanText)) {
       initialConstraints.push(cleanText);
     }
+    const finalPermLevel: PermissionLevel | undefined = readOnlyFromText ? "read_only" : permLevel;
 
-    const autoRouted = executorId ? null : this.resolveAutoExecutor(cleanText, projectId, permLevel, suggestedExecutorId);
+    const autoRouted = executorId ? null : this.resolveAutoExecutor(cleanText, projectId, finalPermLevel, suggestedExecutorId);
     const chosenExecutorId = executorId ?? autoRouted?.executorId;
 
     const created = await this.runtime.createAndStartTask({
       idempotencyKey: input.idempotencyKey,
+      requestFingerprint: computeCommandFingerprint(input),
       projectId,
       title,
       goal: cleanText,
@@ -649,7 +956,7 @@ export class CommandRouter {
       executorId: chosenExecutorId,
       modelId: input.modelId,
       reasoningEffort: input.reasoningEffort,
-      permLevel,
+      permLevel: finalPermLevel,
       approvalPolicy: input.approvalPolicy,
     });
 
@@ -683,19 +990,84 @@ export class CommandRouter {
     };
   }
 
+  private buildProjectConflictDisambiguation(
+    conflictTask: Task,
+    scopeProjectId: string,
+    kind: "control" | "supplement",
+    input: SubmitCommandInput,
+    scopeCandidates: Task[] = []
+  ): Extract<CommandRouteResult, { action: "disambiguation_required" }> {
+    const scopeProject = this.runtime.store.getProject(scopeProjectId);
+    const taskProject = conflictTask.projectId ? this.runtime.store.getProject(conflictTask.projectId) : null;
+    const dedup = new Map<string, Task>();
+    for (const c of scopeCandidates) dedup.set(c.id, c);
+    dedup.set(conflictTask.id, conflictTask);
+    const candidates = Array.from(dedup.values()).slice(0, 5);
+    const res: Extract<CommandRouteResult, { action: "disambiguation_required" }> = {
+      action: "disambiguation_required",
+      deduplicated: false,
+      kind,
+      allowCreateNew: kind === "supplement",
+      prompt: `当前位于项目「${scopeProject?.name ?? scopeProjectId}」，但目标任务「${conflictTask.title}」属于项目「${taskProject?.name ?? "未绑定项目"}」。请确认操作目标，避免跨项目误操作：`,
+      candidates: candidates.map((t) => ({
+        taskId: t.id,
+        title: t.title,
+        status: t.status,
+        projectId: t.projectId,
+      })),
+    };
+    this.recordRouteDecisionEvent(input, res, {
+      extraPayload: {
+        reason: "cross_project_target_conflict",
+        scopeProjectId,
+        conflictTaskId: conflictTask.id,
+        conflictTaskProjectId: conflictTask.projectId,
+      },
+    });
+    return res;
+  }
+
   private async executeControl(
     control: "pause" | "resume" | "cancel",
     explicitTaskId: string | undefined,
     projectId: string | undefined,
     explicitExecutorId: string | undefined,
-    input: SubmitCommandInput
+    input: SubmitCommandInput,
+    cleanText: string,
+    semanticPermLevel?: PermissionLevel
   ): Promise<CommandRouteResult> {
     const target = this.resolveControlTarget(control, explicitTaskId, projectId);
+    if (target.kind === "project_conflict") {
+      const res = this.buildProjectConflictDisambiguation(
+        target.task,
+        target.scopeProjectId,
+        "control",
+        input,
+        target.scopeCandidates
+      );
+      const disambiguationId = this.registerControlDisambiguation(
+        control,
+        cleanText,
+        [...target.scopeCandidates, target.task],
+        projectId ?? null,
+        input.permLevel ?? semanticPermLevel
+      );
+      return { ...res, controlAction: control, disambiguationId };
+    }
     if (target.kind === "ambiguous") {
+      const disambiguationId = this.registerControlDisambiguation(
+        control,
+        cleanText,
+        target.candidates,
+        projectId ?? null,
+        input.permLevel ?? semanticPermLevel
+      );
       const res: CommandRouteResult = {
         action: "disambiguation_required",
         deduplicated: false,
         kind: "control",
+        controlAction: control,
+        disambiguationId,
         allowCreateNew: false,
         prompt: `当前有多个任务可${control === "pause" ? "暂停" : control === "resume" ? "恢复" : "取消"}，请选择具体任务：`,
         candidates: target.candidates.map((t) => ({
@@ -705,11 +1077,7 @@ export class CommandRouter {
           projectId: t.projectId,
         })),
       };
-      this.runtime.store.appendEvent({
-        idempotencyKey: input.idempotencyKey,
-        eventType: "route_decision",
-        payload: { action: res.action, cachedRouteResult: res },
-      });
+      this.recordRouteDecisionEvent(input, res);
       return res;
     }
     if (target.kind === "none") {
@@ -726,9 +1094,38 @@ export class CommandRouter {
     } else if (control === "cancel") {
       await this.runtime.cancelTask(target.task.id, "command_router_cancel");
     } else {
+      // WP-04 (B8): Repeated "resume" on an already-running task must NOT implicitly cancel/re-dispatch it
+      if (target.task.status === "running" || target.task.status === "needs_input") {
+        const latestRun = this.runtime.store.listRunsByTask(target.task.id)[0];
+        if (!explicitExecutorId || explicitExecutorId === latestRun?.executorId) {
+          const res: CommandRouteResult = {
+            action: "direct_reply",
+            deduplicated: false,
+            reply: `任务「${target.task.title}」已经在运行中，无需重复继续。`,
+            executorId: "router",
+          };
+          this.recordRouteDecisionEvent(input, res, {
+            taskId: target.task.id,
+            extraPayload: { reason: "already_running_resume_ignored" },
+          });
+          return res;
+        }
+      }
+      // M2-01: Always propagate per-turn permission restriction, reasoning effort, and approval policy on resume
+      const readOnlyRequested =
+        input.permLevel === "read_only" ||
+        semanticPermLevel === "read_only" ||
+        detectReadOnlyConstraint(cleanText);
+      const effectivePermOverride: PermissionLevel | undefined = readOnlyRequested
+        ? "read_only"
+        : (input.permLevel ?? semanticPermLevel);
       await this.runtime.handoffOrResumeTask(target.task.id, {
+        idempotencyKey: `cmd_run:${input.idempotencyKey}`,
         executorId: explicitExecutorId,
         modelId: input.modelId,
+        reasoningEffort: input.reasoningEffort,
+        permLevelOverride: effectivePermOverride,
+        approvalPolicy: input.approvalPolicy,
       });
     }
 
@@ -740,11 +1137,9 @@ export class CommandRouter {
       taskId: updated.id,
       status: updated.status,
     };
-    this.runtime.store.appendEvent({
-      idempotencyKey: input.idempotencyKey,
+    this.recordRouteDecisionEvent(input, res, {
       taskId: updated.id,
-      eventType: "route_decision",
-      payload: { action: res.action, control, cachedRouteResult: res },
+      extraPayload: { control },
     });
     return res;
   }
@@ -771,20 +1166,28 @@ export class CommandRouter {
     control: "pause" | "resume" | "cancel",
     explicitTaskId?: string,
     projectId?: string
-  ): { kind: "single"; task: Task } | { kind: "ambiguous"; candidates: Task[] } | { kind: "none" } {
+  ):
+    | { kind: "single"; task: Task }
+    | { kind: "ambiguous"; candidates: Task[] }
+    | { kind: "project_conflict"; task: Task; scopeProjectId: string; scopeCandidates: Task[] }
+    | { kind: "none" } {
+    const scopeTasks = this.runtime.store.listTasks(projectId ? { projectId } : undefined);
+    const scopeCandidates =
+      control === "resume"
+        ? scopeTasks.filter((t) => t.status === "paused" || t.status === "rate_limited")
+        : scopeTasks.filter((t) => t.status === "running" || t.status === "needs_input" || t.status === "queued");
+
     if (explicitTaskId) {
       const t = this.runtime.store.getTask(explicitTaskId);
-      return t ? { kind: "single", task: t } : { kind: "none" };
+      if (!t) return { kind: "none" };
+      if (projectId && t.projectId !== projectId) {
+        return { kind: "project_conflict", task: t, scopeProjectId: projectId, scopeCandidates: scopeCandidates.slice(0, 4) };
+      }
+      return { kind: "single", task: t };
     }
 
-    const all = this.runtime.store.listTasks(projectId ? { projectId } : undefined);
-    const candidates =
-      control === "resume"
-        ? all.filter((t) => t.status === "paused" || t.status === "rate_limited")
-        : all.filter((t) => t.status === "running" || t.status === "needs_input" || t.status === "queued");
-
-    if (candidates.length === 0) return { kind: "none" };
-    if (candidates.length === 1) return { kind: "single", task: candidates[0] };
-    return { kind: "ambiguous", candidates: candidates.slice(0, 5) };
+    if (scopeCandidates.length === 0) return { kind: "none" };
+    if (scopeCandidates.length === 1) return { kind: "single", task: scopeCandidates[0] };
+    return { kind: "ambiguous", candidates: scopeCandidates.slice(0, 5) };
   }
 }

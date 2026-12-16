@@ -11,6 +11,7 @@ export interface ModelRoutingCandidate {
   worktreeWrite: boolean;
   cooldownUntil?: string | null;
   configured?: boolean;
+  verifiedLevel?: "verified" | "experimental" | "unverified";
 }
 
 export interface ModelRoutingDecision {
@@ -38,7 +39,7 @@ export function classifyTaskForRouting(
   if (CODEX_PRIORITY_PATTERN.test(t)) {
     return {
       category: "backend_debug_test_audit",
-      preferredOrder: ["codex-exec", "agy-acp", "opencode-acp"],
+      preferredOrder: ["codex-exec", "agy-acp"],
       baseReason: "核心后端/排障/测试/审计类任务优先分流至 Codex (GPT)",
     };
   }
@@ -53,7 +54,7 @@ export function classifyTaskForRouting(
 
   return {
     category: "frontend_fullrepo_general",
-    preferredOrder: ["agy-acp", "codex-exec", "opencode-acp"],
+    preferredOrder: ["agy-acp", "codex-exec"],
     baseReason: "全仓分析/文档/前端与常规研发任务优先分流至 AGY (Gemini)",
   };
 }
@@ -65,6 +66,8 @@ function isCandidateReady(
 ): boolean {
   if (!c.enabled) return false;
   if (c.configured === false) return false;
+  // WP-06 (E2): Never auto-select unverified/deferred executors (e.g. opencode-acp)
+  if (c.verifiedLevel === "unverified") return false;
   if (permLevel === "worktree_write" && !c.worktreeWrite) return false;
   if (c.cooldownUntil && Date.parse(c.cooldownUntil) > nowMs) return false;
   return true;
@@ -137,6 +140,8 @@ export function pickHandoffCandidates(input: {
   const nowMs = input.nowMs ?? Date.now();
   return input.executors.filter((ex) => {
     if (!ex.enabled) return false;
+    // WP-06 (E2): Do not offer unverified/deferred adapters as automatic handoff candidates
+    if (ex.capabilities.verifiedLevel === "unverified") return false;
     if (ex.executorId === input.currentExecutorId) return false;
     if (input.permLevel === "worktree_write" && !ex.capabilities.worktreeWrite) return false;
     if (ex.cooldownUntil && Date.parse(ex.cooldownUntil) > nowMs) return false;

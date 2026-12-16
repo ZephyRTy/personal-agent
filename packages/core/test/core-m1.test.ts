@@ -356,10 +356,11 @@ test("M1 Integration Suite: T01, T02, T03, T04, T06, T07 & Disambiguation", asyn
     const replayEvents = replayed.filter((m) => m.type === "event");
     assert.ok(replayEvents.length >= 5, "WS reconnect should replay historical events cleanly");
 
-    // Simulate interrupted run left open before daemon crash -> boot recovery pauses without auto-retrying
+    // Simulate interrupted run with exited PID left open before daemon crash -> boot recovery pauses without auto-retrying
     const crashedTask = store.createTaskWithEvent({ title: "crashed-task", goal: "test crash recovery" }).task;
-    store.startRun(crashedTask.id, { executorId: "mock-coder" });
-    const recovered = runtime.recoverOnBoot();
+    const crashedRun = store.startRun(crashedTask.id, { executorId: "mock-coder" }).run;
+    store.updateRunRuntimeInfo(crashedRun.id, { pid: 999999 });
+    const recovered = runtime.recoverOnBoot(() => false);
     assert.equal(recovered.length, 1);
     assert.equal(store.getTask(crashedTask.id)?.status, "paused");
     assert.equal(store.getTask(crashedTask.id)?.activeRunId, null);

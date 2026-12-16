@@ -1,7 +1,8 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { z } from "zod";
 import {
@@ -11,6 +12,7 @@ import {
   CreateProjectInputSchema,
   HandoffTaskInputSchema,
   MergeTaskInputSchema,
+  RecheckStopInputSchema,
   ResolveApprovalInputSchema,
   SubmitCommandInputSchema,
   UpdateProjectInputSchema,
@@ -58,6 +60,7 @@ function launchIde(ide: "cursor" | "vscode" | "antigravity" | "zed" | "finder", 
 export interface CoreDaemonServerOptions {
   runtime: TaskRuntimeEngine;
   router: CommandRouter;
+  dataDir?: string;
   host?: string;
   port?: number;
   authToken?: string;
@@ -89,6 +92,7 @@ export class CoreDaemonServer {
   public readonly fingerprint: string;
   private readonly host: string;
   private readonly requestedPort: number;
+  private readonly dataDir?: string;
   private readonly runtime: TaskRuntimeEngine;
   private readonly router: CommandRouter;
   private readonly onShutdownRequested?: () => Promise<void> | void;
@@ -98,10 +102,12 @@ export class CoreDaemonServer {
   private unsubEvents: (() => void) | null = null;
   private unsubStreams: (() => void) | null = null;
   private boundPort = 0;
+  private ready = false;
 
   constructor(opts: CoreDaemonServerOptions) {
     this.runtime = opts.runtime;
     this.router = opts.router;
+    this.dataDir = opts.dataDir;
     this.host = opts.host ?? "127.0.0.1";
     this.requestedPort = opts.port ?? 0;
     this.authToken = opts.authToken ?? randomBytes(24).toString("hex");
@@ -121,16 +127,36 @@ export class CoreDaemonServer {
     return `ws://${this.host}:${this.boundPort}/ws`;
   }
 
-  async start(): Promise<void> {
-    this.httpServer = createServer((req, res) => {
+  async start(opts?: {
+    existingHttpServer?: Server;
+    onListeningBeforeReady?: () => void | Promise<void>;
+  }): Promise<void> {
+    this.ready = false;
+    const requestHandler = (req: IncomingMessage, res: ServerResponse) => {
       this.handleHttp(req, res).catch((err) => {
         sendJson(res, 500, { error: err?.message ?? String(err) });
       });
-    });
+    };
+
+    if (opts?.existingHttpServer) {
+      this.httpServer = opts.existingHttpServer;
+      this.httpServer.removeAllListeners("request");
+      this.httpServer.on("request", requestHandler);
+      const addr = this.httpServer.address();
+      this.boundPort = typeof addr === "object" && addr ? addr.port : this.requestedPort;
+    } else {
+      this.httpServer = createServer(requestHandler);
+    }
 
     this.wss = new WebSocketServer({ noServer: true });
 
+    this.httpServer.removeAllListeners("upgrade");
     this.httpServer.on("upgrade", (req, socket, head) => {
+      if (!this.ready) {
+        socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       const url = new URL(req.url ?? "/", `http://${this.host}`);
       if (url.pathname !== "/ws") {
         socket.destroy();
@@ -147,18 +173,22 @@ export class CoreDaemonServer {
         this.clients.add(ws);
         ws.on("close", () => this.clients.delete(ws));
 
-        // T04: Replay missed events after `afterSeq` on reconnect without duplicating tasks
+        // T04 + WP-07 (F1): Paginate ALL missed events after `afterSeq` and report ONLY the last delivered seq
         const afterSeqParam = Number(url.searchParams.get("afterSeq") ?? "0");
-        const afterSeq = Number.isFinite(afterSeqParam) && afterSeqParam >= 0 ? afterSeqParam : 0;
-        const missed = this.runtime.store.listEventsAfterSeq(afterSeq);
-        let lastSeq = afterSeq;
-        for (const ev of missed) {
-          this.sendWs(ws, { type: "event", event: ev });
-          lastSeq = ev.seq;
+        let cursor = Number.isFinite(afterSeqParam) && afterSeqParam >= 0 ? afterSeqParam : 0;
+        const PAGE_SIZE = 500;
+        while (ws.readyState === ws.OPEN) {
+          const page = this.runtime.store.listEventsAfterSeq(cursor, PAGE_SIZE);
+          if (page.length === 0) break;
+          for (const ev of page) {
+            this.sendWs(ws, { type: "event", event: ev });
+            cursor = ev.seq;
+          }
+          if (page.length < PAGE_SIZE) break;
         }
         this.sendWs(ws, {
           type: "replay_complete",
-          lastSeq: Math.max(lastSeq, this.runtime.store.getLatestSeq()),
+          lastSeq: cursor,
         });
       });
     });
@@ -178,14 +208,48 @@ export class CoreDaemonServer {
       });
     });
 
-    await new Promise<void>((resolve, reject) => {
-      this.httpServer!.once("error", reject);
-      this.httpServer!.listen(this.requestedPort, this.host, () => {
-        const addr = this.httpServer!.address();
-        this.boundPort = typeof addr === "object" && addr ? addr.port : this.requestedPort;
-        resolve();
+    if (!opts?.existingHttpServer) {
+      await new Promise<void>((resolve, reject) => {
+        this.httpServer!.once("error", reject);
+        this.httpServer!.listen(this.requestedPort, this.host, () => {
+          const addr = this.httpServer!.address();
+          this.boundPort = typeof addr === "object" && addr ? addr.port : this.requestedPort;
+          resolve();
+        });
       });
-    });
+    }
+
+    try {
+      await opts?.onListeningBeforeReady?.();
+      this.ready = true;
+      // WP-07 (F2): Persist current daemon identity so clients can verify & refresh credentials if daemon restarts on same port
+      if (this.dataDir) {
+        try {
+          mkdirSync(this.dataDir, { recursive: true });
+          writeFileSync(
+            join(this.dataDir, "daemon.json"),
+            JSON.stringify(
+              {
+                pid: process.pid,
+                baseUrl: this.baseUrl,
+                wsUrl: this.wsUrl,
+                authToken: this.authToken,
+                fingerprint: this.fingerprint,
+                startedAt: new Date().toISOString(),
+              },
+              null,
+              2
+            ),
+            { mode: 0o600 }
+          );
+        } catch {
+          // non-fatal for read-only test harnesses
+        }
+      }
+    } catch (err) {
+      await this.stop().catch(() => undefined);
+      throw err;
+    }
   }
 
   private sendWs(ws: WebSocket, msg: WsServerMessage): void {
@@ -226,6 +290,11 @@ export class CoreDaemonServer {
     if (method === "OPTIONS") {
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    if (!this.ready) {
+      sendJson(res, 503, { error: "Core Daemon is starting up; retry shortly." });
       return;
     }
 
@@ -281,7 +350,7 @@ export class CoreDaemonServer {
         return;
       }
       if (method === "DELETE" && projItem) {
-        const deleted = this.runtime.store.deleteProject(projItem[1]);
+        const deleted = this.runtime.deleteProject(projItem[1]);
         sendJson(res, deleted ? 200 : 404, { deleted });
         return;
       }
@@ -403,8 +472,8 @@ export class CoreDaemonServer {
       const taskPolicy = path.match(/^\/api\/tasks\/([^/]+)\/policy$/);
       if (method === "PATCH" && taskPolicy) {
         const body = UpdateTaskPolicyInputSchema.parse(await readJsonBody(req));
-        const task = this.runtime.updateTaskApprovalPolicy(taskPolicy[1], body.approvalPolicy);
-        sendJson(res, 200, { task });
+        const out = await this.runtime.changeTaskApprovalPolicy(taskPolicy[1], body.approvalPolicy, body.applyMode);
+        sendJson(res, 200, out);
         return;
       }
       const taskAllowPatterns = path.match(/^\/api\/tasks\/([^/]+)\/allow-patterns$/);
@@ -468,7 +537,10 @@ export class CoreDaemonServer {
       if (method === "POST" && taskAction) {
         const [, taskId, action] = taskAction;
         if (action === "recheck-stop") {
-          const out = this.runtime.recheckUnconfirmedStop(taskId);
+          const body = RecheckStopInputSchema.parse(await readJsonBody(req));
+          const out = this.runtime.recheckUnconfirmedStop(taskId, undefined, {
+            forceManualConfirm: body.forceManualConfirm === true,
+          });
           sendJson(res, 200, out);
           return;
         }
@@ -523,7 +595,9 @@ export class CoreDaemonServer {
           return;
         }
         if (action === "resume") {
-          const run = await this.runtime.handoffOrResumeTask(taskId, {});
+          const raw = (await readJsonBody(req)) as Record<string, unknown>;
+          const idempotencyKey = typeof raw?.idempotencyKey === "string" ? raw.idempotencyKey : undefined;
+          const run = await this.runtime.handoffOrResumeTask(taskId, { idempotencyKey });
           sendJson(res, 200, { task: this.runtime.store.getTask(taskId), run });
           return;
         }
@@ -595,6 +669,16 @@ export class CoreDaemonServer {
 
       sendJson(res, 404, { error: `Route not found: ${method} ${path}` });
     } catch (err: any) {
+      if (err?.code === "POLICY_REQUIRES_PAUSE") {
+        sendJson(res, 409, {
+          error: err.message,
+          code: err.code,
+          requiresPause: true,
+          currentPolicy: err.currentPolicy,
+          targetPolicy: err.targetPolicy,
+        });
+        return;
+      }
       const status = err?.name === "ZodError" ? 400 : 422;
       sendJson(res, status, { error: err?.message ?? String(err) });
     }

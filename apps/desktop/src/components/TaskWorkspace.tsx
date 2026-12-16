@@ -117,7 +117,9 @@ export function TaskWorkspace({
   const [handoffPreview, setHandoffPreview] = useState<HandoffPreview | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [pendingFullAutoConfirm, setPendingFullAutoConfirm] = useState(false);
+  const [pendingPolicyPauseConfirm, setPendingPolicyPauseConfirm] = useState<ApprovalPolicy | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const handoffKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
   const [rejectReasonByApproval, setRejectReasonByApproval] = useState<Record<string, string>>({});
   const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; badge: string } | null>(null);
@@ -158,25 +160,43 @@ export function TaskWorkspace({
   const activeExecutorId =
     selectedExecutor || detectExecutorDirective(draft) || latestRun?.executorId || project?.defaultExecutorId || "agy-acp";
 
+  // M2-P02 + WP-06 (E3): Always read the latest `rate_limited` event's actual blocked executorId first
+  // so a preflight cooldown on a newly requested executor (e.g. Codex) is never misattributed to an older run (e.g. AGY).
+  const latestRateLimitEvent = useMemo(
+    () =>
+      [...events]
+        .reverse()
+        .find((e) => e.eventType === "task_state_changed" && e.payload?.to === "rate_limited") ?? null,
+    [events]
+  );
+
+  const rateLimitExecutorId = useMemo(() => {
+    if (typeof latestRateLimitEvent?.payload?.executorId === "string") {
+      return latestRateLimitEvent.payload.executorId;
+    }
+    return latestRun?.executorId ?? project?.defaultExecutorId ?? null;
+  }, [latestRateLimitEvent, latestRun?.executorId, project?.defaultExecutorId]);
+
+  const rateLimitBlockedBeforeStart = useMemo(() => {
+    if (runs.length === 0) return true;
+    if (!latestRun) return true;
+    if (rateLimitExecutorId && rateLimitExecutorId !== latestRun.executorId) return true;
+    if (latestRateLimitEvent && Date.parse(latestRateLimitEvent.createdAt) > Date.parse(latestRun.endedAt ?? latestRun.startedAt)) {
+      return true;
+    }
+    return false;
+  }, [runs.length, latestRun, rateLimitExecutorId, latestRateLimitEvent]);
+
   const handoffAlternatives = useMemo(
     () =>
       pickHandoffCandidates({
-        currentExecutorId: latestRun?.executorId ?? null,
+        currentExecutorId: task.status === "rate_limited" ? rateLimitExecutorId : (latestRun?.executorId ?? null),
         permLevel: task.permLevel,
         executors,
         nowMs,
       }),
-    [latestRun?.executorId, task.permLevel, executors, nowMs]
+    [task.status, rateLimitExecutorId, latestRun?.executorId, task.permLevel, executors, nowMs]
   );
-
-  // M2-P02: Track rate-limit cooldown countdown & explain why other executors are unavailable
-  const rateLimitExecutorId = useMemo(() => {
-    if (latestRun?.executorId) return latestRun.executorId;
-    const rlEv = [...events]
-      .reverse()
-      .find((e) => e.eventType === "task_state_changed" && e.payload?.to === "rate_limited");
-    return typeof rlEv?.payload?.executorId === "string" ? rlEv.payload.executorId : project?.defaultExecutorId ?? null;
-  }, [latestRun?.executorId, events, project?.defaultExecutorId]);
 
   const rateLimitExecutorCfg = useMemo(
     () => executors.find((e) => e.executorId === rateLimitExecutorId) ?? null,
@@ -201,6 +221,9 @@ export function TaskWorkspace({
       .filter((ex) => !handoffAlternatives.some((alt) => alt.executorId === ex.executorId))
       .map((ex) => {
         if (!ex.enabled) return `${friendlyExecutorName(ex.executorId)}（已禁用）`;
+        if (ex.capabilities.verifiedLevel === "unverified") {
+          return `${friendlyExecutorName(ex.executorId)}（v0.1 未纳入自动接管）`;
+        }
         if (task.permLevel === "worktree_write" && !ex.capabilities.worktreeWrite) {
           return `${friendlyExecutorName(ex.executorId)}（仅支持只读）`;
         }
@@ -436,12 +459,19 @@ export function TaskWorkspace({
     if (handingOff || isStopUnconfirmed) return;
     setHandingOff(true);
     setNotice(null);
+    // M2-03: Reuse the same idempotencyKey across retries for the same handoff intent; clear on success
+    const sig = `${task.id}:${targetExecutorId}:${forceFreshSession}`;
+    if (!handoffKeyRef.current || handoffKeyRef.current.sig !== sig) {
+      handoffKeyRef.current = { sig, key: `handoff_${task.id}_${targetExecutorId}_${Date.now()}` };
+    }
+    const idempotencyKey = handoffKeyRef.current.key;
     try {
       await client.handoffTask(task.id, {
-        idempotencyKey: `handoff_${task.id}_${targetExecutorId}_${Date.now()}`,
+        idempotencyKey,
         executorId: targetExecutorId,
         forceFreshSession,
       });
+      handoffKeyRef.current = null;
       setHandoffPreviewOpen(false);
       setHandoffPreview(null);
       setNotice({
@@ -474,13 +504,23 @@ export function TaskWorkspace({
     }
   };
 
-  const handleRecheckStop = async () => {
+  const handleRecheckStop = async (forceManualConfirm = false) => {
     setRecheckingStop(true);
     setNotice(null);
     try {
-      const res = await client.recheckTaskStop(task.id);
+      const res = await client.recheckTaskStop(task.id, forceManualConfirm ? { forceManualConfirm: true } : undefined);
       if (res.confirmed) {
-        setNotice({ tone: "sage", text: "已确认上轮进程退出，工作区写锁已释放，现在可以安全继续执行。" });
+        setNotice({
+          tone: "sage",
+          text: forceManualConfirm
+            ? "已按你的人工确认释放写锁，现在可以继续执行。"
+            : "已确认上轮进程退出，工作区写锁已释放，现在可以安全继续执行。",
+        });
+      } else if (res.reason === "pid_unknown") {
+        setNotice({
+          tone: "amber",
+          text: "上轮中断时未记录子进程 PID，无法自动探活确认；请核对本机无残留进程后点击「手动确认解锁」。",
+        });
       } else {
         setNotice({
           tone: "amber",
@@ -495,16 +535,29 @@ export function TaskWorkspace({
     }
   };
 
-  const applyApprovalPolicy = async (nextPolicy: ApprovalPolicy) => {
+  const applyApprovalPolicy = async (
+    nextPolicy: ApprovalPolicy,
+    applyMode: "auto" | "pause_and_apply" = "auto"
+  ) => {
     setNotice(null);
     try {
-      await client.updateTaskPolicy(task.id, nextPolicy);
+      const res = await client.updateTaskPolicy(task.id, nextPolicy, applyMode);
+      const label = friendlyApprovalPolicyLabel(nextPolicy);
+      const text = res.pausedForPolicyChange
+        ? `已暂停当前轮次并确认进程停止，本任务审批方式已切换为「${label}」，点击继续后按新策略启动。`
+        : res.effectiveImmediately
+          ? `已将本任务权限审批方式切换为「${label}」，对后续工具调用生效。`
+          : `已将本任务权限审批方式切换为「${label}」，将在下一轮运行时生效。`;
       setNotice({
         tone: nextPolicy === "full_auto" ? "amber" : "sage",
-        text: `已将本任务权限审批方式切换为「${friendlyApprovalPolicyLabel(nextPolicy)}」，仅对后续工具调用生效。`,
+        text,
       });
       await onRefresh();
     } catch (err: any) {
+      if (err?.status === 409 && err?.payload?.code === "POLICY_REQUIRES_PAUSE") {
+        setPendingPolicyPauseConfirm(nextPolicy);
+        return;
+      }
       setNotice({ tone: "rose", text: err?.message ?? String(err) });
     }
   };
@@ -832,7 +885,9 @@ export function TaskWorkspace({
                 <div className="delivery-bar-text" style={{ flexDirection: "column", alignItems: "flex-start", gap: 3 }}>
                   <span style={{ fontWeight: 600 }}>
                     {recoveryInfo.kind === "stop_unconfirmed"
-                      ? `上次运行中断，正在确认 ${friendlyExecutorName(recoveryInfo.lastExecutorId)} 是否已停止`
+                      ? recoveryInfo.stopUnconfirmedReason === "pid_unknown"
+                        ? `上次运行在记录进程号前中断，无法自动确认 ${friendlyExecutorName(recoveryInfo.lastExecutorId)} 是否已退出（写锁保持中）`
+                        : `上次运行中断，正在确认 ${friendlyExecutorName(recoveryInfo.lastExecutorId)} 是否已停止`
                       : recoveryInfo.kind === "interrupted_resumable"
                         ? "上次后台服务重启导致任务中断，已安全保留现场且未自动重派"
                         : "任务已主动暂停，不会消耗模型配额"}
@@ -862,15 +917,28 @@ export function TaskWorkspace({
                     </button>
                   )}
                   {recoveryInfo.kind === "stop_unconfirmed" ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={recheckingStop}
-                      onClick={() => void handleRecheckStop()}
-                    >
-                      <RefreshCw size={13} aria-hidden="true" />
-                      <span>{recheckingStop ? "检查中…" : "重新检查"}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={recheckingStop}
+                        onClick={() => void handleRecheckStop(false)}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" />
+                        <span>{recheckingStop ? "检查中…" : "重新检查"}</span>
+                      </button>
+                      {recoveryInfo.stopUnconfirmedReason === "pid_unknown" && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={recheckingStop}
+                          title="仅在你确认本机已无残留子进程后使用"
+                          onClick={() => void handleRecheckStop(true)}
+                        >
+                          <span>手动确认解锁</span>
+                        </button>
+                      )}
+                    </>
                   ) : (
                     <button
                       type="button"
@@ -908,8 +976,8 @@ export function TaskWorkspace({
                 <div className="delivery-bar-text" style={{ flexDirection: "column", alignItems: "flex-start", gap: 3 }}>
                   <span style={{ fontWeight: 600 }}>
                     {task.status === "rate_limited"
-                      ? runs.length === 0
-                        ? `${friendlyExecutorName(rateLimitExecutorId)} 处于限流冷却期，本次任务尚未启动`
+                      ? rateLimitBlockedBeforeStart
+                        ? `${friendlyExecutorName(rateLimitExecutorId)} 处于限流冷却期，本轮尚未启动`
                         : `${friendlyExecutorName(rateLimitExecutorId)} 在执行途中触发限流，已安全停止${hasFileChanges ? `并保留 ${changedCount} 个改动文件` : ""}`
                       : `${friendlyExecutorName(latestRun?.executorId)} 上一轮执行失败${hasFileChanges ? `，已保留 ${changedCount} 个改动文件` : ""}`}
                   </span>
@@ -1453,6 +1521,66 @@ export function TaskWorkspace({
           </div>
         </div>
       </footer>
+
+      {/* M2-07: Explicit pause-and-apply confirmation when active run locks native approval policy */}
+      {pendingPolicyPauseConfirm && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setPendingPolicyPauseConfirm(null);
+          }}
+        >
+          <div className="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="policy-pause-title">
+            <div className="modal-header">
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <AlertTriangle size={17} style={{ color: "var(--amber)", flexShrink: 0 }} aria-hidden="true" />
+                <h2 id="policy-pause-title" className="modal-title">
+                  需先暂停当前轮次才能切换审批方式
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭"
+                onClick={() => setPendingPolicyPauseConfirm(null)}
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            </div>
+            <div className="modal-body" style={{ fontSize: "13.5px", color: "var(--ink-secondary)", lineHeight: 1.65 }}>
+              <p style={{ margin: 0 }}>
+                当前运行中的轮次在启动时已锁定底层执行器的原生审批级别，无法在中途热切换至
+                <strong>「{friendlyApprovalPolicyLabel(pendingPolicyPauseConfirm)}」</strong>。
+              </p>
+              <p style={{ margin: 0 }}>
+                点击确认后，系统将立即暂停当前轮次、确认进程安全退出，再切换审批方式；随后你可按新策略点击继续。
+              </p>
+            </div>
+            <div className="modal-footer" style={{ justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn"
+                autoFocus
+                onClick={() => setPendingPolicyPauseConfirm(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  const target = pendingPolicyPauseConfirm;
+                  setPendingPolicyPauseConfirm(null);
+                  void applyApprovalPolicy(target, "pause_and_apply");
+                }}
+              >
+                暂停并应用新策略
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* M2-P04: Explicit secondary confirmation before enabling full_auto */}
       {pendingFullAutoConfirm && (

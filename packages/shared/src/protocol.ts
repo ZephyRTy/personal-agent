@@ -15,6 +15,8 @@ export const SubmitCommandInputSchema = z.object({
   forceNewTask: z.boolean().optional(),
   source: z.enum(["assistant", "task"]).optional(),
   scopeLabel: z.string().optional(),
+  controlAction: z.enum(["pause", "resume", "cancel"]).optional(),
+  disambiguationId: z.string().optional(),
 });
 export type SubmitCommandInput = z.infer<typeof SubmitCommandInputSchema>;
 
@@ -73,6 +75,8 @@ export const CommandRouteResultSchema = z.discriminatedUnion("action", [
     prompt: z.string(),
     candidates: z.array(DisambiguationCandidateSchema),
     kind: z.enum(["supplement", "control"]).optional(),
+    controlAction: z.enum(["pause", "resume", "cancel"]).optional(),
+    disambiguationId: z.string().optional(),
     allowCreateNew: z.boolean().optional(),
   }),
   z.object({
@@ -103,8 +107,14 @@ export type ResolveApprovalInput = z.infer<typeof ResolveApprovalInputSchema>;
 
 export const UpdateTaskPolicyInputSchema = z.object({
   approvalPolicy: ApprovalPolicySchema,
+  applyMode: z.enum(["auto", "pause_and_apply"]).optional(),
 });
 export type UpdateTaskPolicyInput = z.infer<typeof UpdateTaskPolicyInputSchema>;
+
+export const RecheckStopInputSchema = z.object({
+  forceManualConfirm: z.boolean().optional(),
+});
+export type RecheckStopInput = z.infer<typeof RecheckStopInputSchema>;
 
 export const MergeTaskInputSchema = z.object({
   snapshotId: z.string().min(1),
@@ -155,6 +165,7 @@ export const TaskRecoveryInfoSchema = z.object({
   expiredApprovalCount: z.number().int().nonnegative(),
   pendingSupplementCount: z.number().int().nonnegative(),
   unconfirmedPid: z.number().int().nullable(),
+  stopUnconfirmedReason: z.enum(["alive", "pid_unknown"]).nullable().optional(),
 });
 export type TaskRecoveryInfo = z.infer<typeof TaskRecoveryInfoSchema>;
 

@@ -74,7 +74,53 @@ export class HarnessApiClient {
     return this.conn;
   }
 
-  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  private async refreshConnection(): Promise<boolean> {
+    // 1. Electron renderer path: ask main process for the current managed daemon connection
+    if (typeof window !== "undefined") {
+      const bridge = (window as any).harnessDesktop;
+      if (typeof bridge?.getDaemonConnection === "function") {
+        try {
+          const next = (await bridge.getDaemonConnection()) as DaemonConnection | null;
+          if (next?.authToken && next.authToken !== this.conn.authToken) {
+            this.conn = { ...this.conn, ...next };
+            return true;
+          }
+        } catch {
+          // ignore bridge lookup failure
+        }
+      }
+    }
+
+    // 2. Node / local dataDir path: verify updated daemon.json in the same dataDir
+    if (this.conn.dataDir && typeof process !== "undefined" && Boolean((process as any).versions?.node)) {
+      try {
+        const fsName = "node:fs";
+        const pathName = "node:path";
+        const fsMod: any = await import(/* @vite-ignore */ fsName);
+        const pathMod: any = await import(/* @vite-ignore */ pathName);
+        const infoPath = pathMod.join(this.conn.dataDir, "daemon.json");
+        if (fsMod.existsSync(infoPath)) {
+          const parsed = JSON.parse(fsMod.readFileSync(infoPath, "utf8")) as Partial<DaemonConnection>;
+          if (parsed.authToken && parsed.authToken !== this.conn.authToken) {
+            this.conn = {
+              ...this.conn,
+              baseUrl: parsed.baseUrl ?? this.conn.baseUrl,
+              wsUrl: parsed.wsUrl ?? this.conn.wsUrl,
+              authToken: parsed.authToken,
+              pid: parsed.pid ?? this.conn.pid,
+              fingerprint: parsed.fingerprint ?? this.conn.fingerprint,
+            };
+            return true;
+          }
+        }
+      } catch {
+        // ignore fs lookup failure
+      }
+    }
+    return false;
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown, allowAuthRetry = true): Promise<T> {
     const res = await fetch(`${this.conn.baseUrl}${path}`, {
       method,
       headers: {
@@ -83,6 +129,12 @@ export class HarnessApiClient {
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
+    if (res.status === 401 && allowAuthRetry) {
+      const refreshed = await this.refreshConnection();
+      if (refreshed) {
+        return this.request<T>(method, path, body, false);
+      }
+    }
     const data = await res.json();
     if (!res.ok) {
       const err: any = new Error(data?.error ?? `HTTP ${res.status}`);
@@ -121,7 +173,9 @@ export class HarnessApiClient {
       ws.onclose = () => {
         handlers.onConnectionChange(false);
         if (!this.closed) {
-          this.reconnectTimer = window.setTimeout(open, 1500);
+          this.reconnectTimer = window.setTimeout(() => {
+            void this.refreshConnection().finally(() => open());
+          }, 1500);
         }
       };
     };
@@ -221,14 +275,26 @@ export class HarnessApiClient {
   cancelTask(id: string) {
     return this.request<{ task: Task }>("POST", `/api/tasks/${id}/cancel`);
   }
-  updateTaskPolicy(id: string, approvalPolicy: ApprovalPolicy) {
-    return this.request<{ task: Task }>("PATCH", `/api/tasks/${id}/policy`, { approvalPolicy });
+  updateTaskPolicy(
+    id: string,
+    approvalPolicy: ApprovalPolicy,
+    applyMode?: "auto" | "pause_and_apply"
+  ) {
+    return this.request<{
+      task: Task;
+      effectiveImmediately: boolean;
+      appliesToNextRun: boolean;
+      pausedForPolicyChange: boolean;
+    }>("PATCH", `/api/tasks/${id}/policy`, applyMode ? { approvalPolicy, applyMode } : { approvalPolicy });
   }
-  recheckTaskStop(id: string) {
-    return this.request<{ confirmed: boolean; alive: boolean; pid: number | null; task: Task }>(
-      "POST",
-      `/api/tasks/${id}/recheck-stop`
-    );
+  recheckTaskStop(id: string, opts?: { forceManualConfirm?: boolean }) {
+    return this.request<{
+      confirmed: boolean;
+      alive: boolean;
+      pid: number | null;
+      reason?: "alive" | "pid_unknown";
+      task: Task;
+    }>("POST", `/api/tasks/${id}/recheck-stop`, opts ?? {});
   }
   getHandoffPreview(id: string, targetExecutorId?: string) {
     const q = targetExecutorId ? `?executorId=${encodeURIComponent(targetExecutorId)}` : "";

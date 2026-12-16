@@ -505,6 +505,8 @@ export function App() {
       modelId?: string;
       reasoningEffort?: string;
       taskId?: string;
+      controlAction?: "pause" | "resume" | "cancel";
+      disambiguationId?: string;
       permLevel?: "read_only" | "worktree_write";
       approvalPolicy?: ApprovalPolicy;
       forceNewTask?: boolean;

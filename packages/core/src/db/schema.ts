@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS runs (
   reasoning_effort    TEXT,
   external_session_id TEXT,
   pid                 INTEGER,
+  cwd                 TEXT,
+  perm_level          TEXT,
   stop_state          TEXT NOT NULL DEFAULT 'idle',
   stop_evidence_json  TEXT,
   log_file_path       TEXT,
@@ -157,6 +159,7 @@ CREATE TABLE IF NOT EXISTS queued_supplements (
   model_id            TEXT,
   reasoning_effort    TEXT,
   perm_level_override TEXT,
+  approval_policy     TEXT,
   status              TEXT NOT NULL DEFAULT 'pending',
   created_at          TEXT NOT NULL
 );
@@ -199,7 +202,10 @@ export class HarnessDatabase {
     ensureColumn("tasks", "approval_policy", "TEXT NOT NULL DEFAULT 'on_request'");
     ensureColumn("tasks", "reasoning_effort", "TEXT");
     ensureColumn("runs", "reasoning_effort", "TEXT");
+    ensureColumn("runs", "cwd", "TEXT");
+    ensureColumn("runs", "perm_level", "TEXT");
     ensureColumn("queued_supplements", "reasoning_effort", "TEXT");
+    ensureColumn("queued_supplements", "approval_policy", "TEXT");
   }
 
   transaction<T>(fn: () => T): T {

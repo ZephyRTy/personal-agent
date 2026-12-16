@@ -1,0 +1,158 @@
+2026-12-16  Node v24.14.1  32c406a + working tree dbc5efabc6926496
+node docs/audit/m2-batch.mjs (exit 1)
+Selected test output, diagnostics and exit summaries. Absolute paths and stacks omitted.
+>>> desktop
+>>> workspace
+✔ Explicit executor assignments support mixed Chinese and English, aliases and anchors (0.818084ms)
+✔ Mentions, comparisons and negated requests do not select an executor (0.104917ms)
+✔ M2 Model Catalog: parses real AGY models output and Codex model/list cleanly (1.831ms)
+✔ M2 Multi-Model Routing: GPT/Gemini/DS classification, write guards, and cooldown failover (0.515167ms)
+✔ M2 4-Tier Approval Policy & High-Risk Blacklist Guard (1.194666ms)
+✔ F01/T02: selectPermissionOption is strictly fail-closed across shuffled, missing, and empty options (0.850542ms)
+✔ F01/T02: ApprovalLedger rejects duplicate, mismatched, and stale cross-run approvals (0.188792ms)
+✔ B03: narrowPermissionLevel allows narrowing worktree_write -> read_only and rejects widening (0.21675ms)
+✔ CR-08: createLatestRequestGuard deterministically discards out-of-order late responses (51.490542ms)
+✔ M1-04: classifyVerifyCommand strictly separates real execution from help/version/list/dry-run queries (0.585208ms)
+✔ M1-04: formatVerificationLabel strictly enforces harness_exec source and never mislabels custom or self-report as passed tests (0.176375ms)
+ℹ tests 11
+ℹ pass 11
+ℹ fail 0
+ℹ skipped 0
+✔ Explicit Codex audit bypasses the brain and project default, including task follow-ups (39.199167ms)
+✔ AGY resume excludes ACP history from both streaming and the saved answer (616.147584ms)
+✔ M1-01, M1-02, M1-03 & T07 Git Merge Conflict: Delivery & Byte-Exact Fidelity (5392.651167ms)
+✔ M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07 (11241.922583ms)
+✔ CR-04 (Chinese Control Intent), CR-06 (Clear Assistant Cache) & Real Process-Group T03 (1264.828167ms)
+✔ Product Audit Regressions: U01, U02, U03, U04 & U06 (1316.412084ms)
+✔ M1 Integration Suite: T01, T02, T03, T04, T06, T07 & Disambiguation (6643.286792ms)
+✔ Super Assistant Semantic Brain Routing, Codex-style Apply Diff, and Daemon Health Fingerprint (4257.863541ms)
+✔ M2-01: control resume propagates read_only, reasoningEffort, and approvalPolicy across explicit, auto, and semantic paths (502.584ms)
+✔ M2-02: real-path directory write lock covers persisted stop_unconfirmed, symlink aliases, re-registered projects, and releases after exit (140.095083ms)
+✔ M2-03: concurrent identical handoff idempotencyKey coalesces to 1 run, rejects conflicting targets, survives restart, and recovers after failure (892.521917ms)
+✔ M2-04: cross-project explicit and semantic targets require disambiguation while global mode permits explicit targeting (67.833542ms)
+✔ M2-05: missing-PID subprocess run stays stop_unconfirmed across boot, recheck, and cancel; direct-llm confirms exited; live PID refuses manual override (49.236167ms)
+✔ M2-06: CLI port conflict and same-dataDir lock refusal perform zero DB mutation; candidate launcher rejects stable dir/port (641.5065ms)
+✔ M2-07: active policy tightening from full_auto or Codex strict refuses silent in-place claim and supports pause_and_apply (482.269583ms)
+✔ R1: queued supplements persist approvalPolicy, merge to strictest on auto-drain/restart/retry, and never alter active Run 1 (953.483375ms)
+✔ R2: project removal & re-registration (including symlink alias) preserve real-path write lock via persisted runs.cwd (151.922417ms)
+✔ R3: concurrent identical CommandRouter resume (explicit, auto, semantic) coalesces to 1 dispatch with consistent receipts (164.728125ms)
+✔ R4: stale/removed projectId and unknown @project anchor never fall back to global scope, while true global mode still works (34.484625ms)
+✔ R5: overlapping same-key handoffs share startup failure, allow retry after failure, and replay after success (32.971042ms)
+✔ M2-06 Byte-Exact: CLI port conflict fails BEFORE opening SQLite, leaving database file byte-identical (154.678333ms)
+✔ S1: later tightened strict policy is never reverted by earlier queued full_auto across resume, restart, retry, and cross-executor handoff (963.467917ms)
+✔ S2 & S2b: queued read_only instruction is preserved even when explicit resume or semantic brain passes worktree_write (831.458959ms)
+✔ S3: previewHandoffBrief matches actual dispatched effectivePermLevel and approvalPolicy for mixed queued constraints (617.379333ms)
+✔ S4: reusing the same command idempotencyKey for a different task, project, or control action is explicitly rejected (both concurrent and persisted) (855.328333ms)
+✔ S5: missing or deleted semantic targetTaskId never falls back to auto-controlling or auto-appending another task (511.40925ms)
+✔ M2 WP1: Codex app-server duplex protocol (model/list, streaming, approvals, interrupt, resume) (925.385584ms)
+✔ M2 WP2+WP3+Policy: auto_workspace blacklist, allow_for_task isolation, bidirectional AGY<->Codex handoff, and multi-model routing (4333.411584ms)
+✔ M2 S0: Dual-instance CLI isolation, explicit port-conflict failure, and independent shutdown (711.704ms)
+ℹ tests 29
+ℹ pass 29
+ℹ fail 0
+ℹ skipped 0
+>>> prior
+✔ S1: a later strict policy must not be reverted by earlier queued full_auto (439.640458ms)
+ℹ {"preview":"strict","actual":"strict","saved":"strict"}
+✔ S2: queued read-only instruction is preserved when resume supplies task write ceiling (222.940542ms)
+✔ S3: handoff preview agrees with queued restrictions (391.504208ms)
+✔ S4: command key reused for another target must not return the first task's receipt (200.573791ms)
+ℹ {"receiptForA":false,"statusB":"running"}
+✔ S2b: semantic resume cannot widen a queued read-only instruction (225.887833ms)
+ℹ {"action":"control_executed","started":1,"level":"read_only"}
+✔ S5: missing semantic target cannot resume a different task (139.296625ms)
+ℹ {"action":"disambiguation_required","started":0}
+✔ Control: mixed queue restrictions survive SQLite close and reopen (223.046833ms)
+✔ R1: queued strict instruction must not inherit full_auto (353.030542ms)
+✔ R2: removal and re-registration preserve live directory ownership (34.885125ms)
+✔ R3: concurrent assistant resume with identical key dispatches once (20.210416ms)
+ℹ fulfilled / fulfilled
+✔ R4: stale project ID does not become a global resume (19.13875ms)
+✔ R5: overlapping same-key handoffs share startup failure (20.181708ms)
+ℹ fixture start failed / fixture start failed
+ℹ tests 12
+ℹ pass 12
+ℹ fail 0
+ℹ skipped 0
+>>> selection
+✖ C1: candidate selection preserves semantic pause (145.986167ms)
+ℹ {"action":"pause","status":"running","pending":1,"receipt":"task_appended","starts":1}
+✖ C1: candidate selection preserves semantic cancel (162.658ms)
+ℹ {"action":"cancel","status":"running","pending":1,"receipt":"task_appended","starts":1}
+✖ C1: candidate selection preserves semantic resume (376.043417ms)
+ℹ {"action":"resume","status":"running","pending":0,"receipt":"task_appended","starts":2}
+ℹ {"actual":["worktree_write","full_auto",false]}
+✖ C2: task creation rejects same key with altered constraints (146.457084ms)
+ℹ {"status":"fulfilled","duplicate":true,"stored":["保留标题"],"starts":1}
+✔ C3: SQLite reopen, queued restrictions, new policy and retry (391.701916ms)
+✔ C1 control: rule-recognized pause survives selection (201.646375ms)
+ℹ tests 6
+ℹ pass 2
+ℹ fail 4
+ℹ skipped 0
+>>> coverage
+✖ A1 revoked grant stays revoked on duplicate response (28.692ms)
+ℹ {"duplicate":"cancelled","patterns":1,"next":"yes"}
+✖ A2 two approvals remain needs_input until both resolve (19.022708ms)
+✖ B1 ordinary resume repeated concurrently starts once (21.427208ms)
+ℹ {"newRuns":2,"replies":["fulfilled","fulfilled"]}
+✖ B2 paused command must not reopen cancelled task (20.474291ms)
+✖ B3 failed target selection leaves original active (19.055041ms)
+✖ B4 a duplicate handoff with new restrictions is not reported as the same run (225.851792ms)
+✖ B5 fast subsequent command cannot supersede a paused queue without explicit interrupt (268.513792ms)
+✖ D1 unbinding a project with pending work must preserve delivery visibility (264.084916ms)
+ℹ {"seen":false,"exists":true,"project":null}
+✖ D2 review must exclude execution in same directory while verification is live (1240.850125ms)
+ℹ {"results":["fulfilled","fulfilled"],"starts":1}
+✖ D3 isolated Git workspace branch change must block resumed writing (260.863958ms)
+✔ D4 pending changes survive a stale apply (335.351917ms)
+✖ E1 restart event after 200 task events remains visible (37.2445ms)
+✖ E2 cooling subscriptions must not auto-select an unverified writing adapter (22.277875ms)
+ℹ {"picked":["opencode-acp"],"candidates":["opencode-acp"]}
+✖ A3 : explicit read-only text takes precedence over new-task inference (146.601375ms)
+ℹ {"stored":["只分析这个模块，不要改代码"],"level":"worktree_write"}
+✔ A4 : explicit read-only switch takes precedence over semantic inference (88.46825ms)
+✔ B6 : same-key startup failure then retry creates an active run or explicit error (140.645084ms)
+ℹ {"status":"failed","run":false,"attempts":1}
+✔ E3 : preflight cooldown after handoff retains the blocked target in evidence (19.52475ms)
+ℹ {"blocked":"codex-exec","latest":"agy-acp"}
+✖ E4 : running model and executor follow the same family on explicit switch (145.030125ms)
+✔ D5 : nonempty git task cannot complete or be discarded by default (451.484375ms)
+✔ D6 : persistent cancelled task never starts directly (19.030458ms)
+✔ A5 approval matrix: 4 task policies x 4 queue policies x 2 permission modes (7677.311125ms)
+✖ E5 disabled assistant must not receive explicit direct requests (18.064625ms)
+✖ B7 cancelled then paused task does not regain writable execution (21.1145ms)
+✖ B8 repeated resume with different keys while already running does not implicitly cancel (23.337166ms)
+✖ D7 verify with in-flight file change stays unverified (2763.357041ms)
+ℹ {"status":"verified_pass","detected":false,"content":"changed","visible":[]}
+✖ D8 same-size post-review edit must survive apply in isolated Git fixture (2547.966959ms)
+ℹ {"applied":true,"retained":false,"target":"initial"}
+✔ D9 same-size post-review edit must survive merge in isolated Git fixture (2068.53225ms)
+ℹ {"merged":false,"reason":"candidate_changed_since_review","retained":true,"target":"initial"}
+✖ D10 registration as plain folder must not silently write into newly initialized Git root (62.460375ms)
+ℹ tests 28
+ℹ pass 8
+ℹ fail 20
+ℹ skipped 0
+>>> reconnect
+✔ F1 WebSocket replay 3 (25.638584ms)
+ℹ {"expected":3,"received":3,"cursor":3}
+✖ F1 WebSocket replay 501 (57.690125ms)
+ℹ {"expected":501,"received":500,"cursor":501}
+✖ F1 WebSocket replay 1100 (87.030959ms)
+ℹ {"expected":1100,"received":500,"cursor":1100}
+✖ F2 client recovers after core replacement on same port (17.553708ms)
+ℹ new client 200, original client 401
+ℹ tests 4
+ℹ pass 1
+ℹ fail 3
+ℹ skipped 0
+│ (index)   │ Values │
+│ diff      │ 'PASS' │
+│ types     │ 'PASS' │
+│ desktop   │ 'PASS' │
+│ workspace │ 'PASS' │
+│ prior     │ 'PASS' │
+│ selection │ 'FAIL' │
+│ coverage  │ 'FAIL' │
+│ reconnect │ 'FAIL' │

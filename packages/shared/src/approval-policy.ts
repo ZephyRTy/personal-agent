@@ -73,6 +73,25 @@ const SHELL_WRITE_METACHARS = /(?:>>?|<<|\btee\b|\bsed\s+-i\b|\bmv\b|\bcp\b|\brm
  * - Non-Git directories cannot use `auto_workspace` or `full_auto` (capped at `on_request`).
  * - Read-only tasks never gain write privileges regardless of policy.
  */
+export function narrowApprovalPolicy(
+  policies: Array<ApprovalPolicy | null | undefined>
+): ApprovalPolicy | undefined {
+  const rank: Record<ApprovalPolicy, number> = {
+    strict: 0,
+    on_request: 1,
+    auto_workspace: 2,
+    full_auto: 3,
+  };
+  let strictest: ApprovalPolicy | undefined;
+  for (const p of policies) {
+    if (!p) continue;
+    if (!strictest || rank[p] < rank[strictest]) {
+      strictest = p;
+    }
+  }
+  return strictest;
+}
+
 export function resolveEffectiveApprovalPolicy(input: {
   requested?: ApprovalPolicy | null;
   taskPolicy?: ApprovalPolicy | null;

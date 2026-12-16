@@ -25,3 +25,6 @@ build/
 logs/
 *.log
 .candidate-data/
+
+# Local acceptance reports and screenshots
+.acceptance/

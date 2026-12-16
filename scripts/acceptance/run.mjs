@@ -1,0 +1,552 @@
+import { _electron as electron } from "playwright-core";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import { join, dirname, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { homedir, tmpdir } from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const live = process.argv.includes("--live");
+if (process.argv.slice(2).some((x) => x !== "--live"))
+  throw Error("Usage: npm run acceptance [-- --live]");
+const mode = live ? "live" : "fixture";
+const id =
+  mode +
+  "-" +
+  new Date().toISOString().replace(/[:.]/g, "-") +
+  "-" +
+  process.pid;
+const out = join(root, ".acceptance", id);
+mkdirSync(out, { recursive: true, mode: 0o700 });
+const temp = realpathSync(mkdtempSync(join(tmpdir(), "m2-accept-")));
+const data = join(temp, "data"),
+  repo = join(temp, "Acceptance"),
+  userData = join(temp, "profile");
+const infoPath = join(data, "daemon.json");
+const git = (cwd, ...args) =>
+  execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+const report = {
+  id,
+  mode,
+  status: "RUNNING",
+  started: new Date().toISOString(),
+  node: process.version,
+  commit: git(root, "rev-parse", "HEAD"),
+  dirty: !!git(root, "status", "--porcelain"),
+  steps: [],
+  runs: [],
+};
+const save = () =>
+  writeFileSync(
+    join(out, "report.json"),
+    JSON.stringify(report, null, 2) + "\n",
+    { mode: 0o600 },
+  );
+const check = (ok, message) => {
+  if (!ok) throw Error(message);
+};
+const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const read = (p) => readFileSync(p, "utf8");
+const env = {
+  ...process.env,
+  HARNESS_DATA_DIR: data,
+  HARNESS_USER_DATA_DIR: userData,
+  HARNESS_INSTANCE_LABEL: "M2 " + mode,
+  HARNESS_COMMIT_SHA: report.commit.slice(0, 8),
+  PATH: dirname(process.execPath) + ":" + process.env.PATH,
+};
+for (const key of [
+  "VITE_DEV_SERVER_URL",
+  "ELECTRON_RUN_AS_NODE",
+  "DEEPSEEK_API_KEY",
+  "NODE_OPTIONS",
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+])
+  delete env[key];
+const files = {
+  "alpha.txt": "ALPHA",
+  "beta.txt": "ALPHA-BETA",
+  "gamma.txt": "ALPHA-BETA-GAMMA",
+};
+const seed = {
+  "guard.txt": "keep\n",
+  "package.json": JSON.stringify({
+    private: true,
+    scripts: { test: "node --test check.test.cjs" },
+  }),
+  "check.test.cjs":
+    'const fs=require("node:fs"),assert=require("node:assert/strict");\n' +
+    "for (const [name,expected] of Object.entries(" +
+    JSON.stringify(live ? files : { "alpha.txt": "ALPHA" }) +
+    ')) assert.equal(fs.readFileSync(name,"utf8").trim(),expected);\n',
+};
+let app, page, info, port, taskId, work, step;
+function record(name, details = {}) {
+  report.steps.push({ name, ...details, at: new Date().toISOString() });
+  console.log("PASS", name);
+  save();
+}
+async function until(label, fn, ms = 15000) {
+  const deadline = Date.now() + ms;
+  do {
+    const value = await fn();
+    if (value) return value;
+    await sleep(300);
+  } while (Date.now() < deadline);
+  throw Error("timeout: " + label);
+}
+async function api(path, body) {
+  const r = await fetch(info.baseUrl + path, {
+    method: body ? "POST" : "GET",
+    signal: AbortSignal.timeout(15000),
+    redirect: "error",
+    headers: {
+      Authorization: "Bearer " + info.authToken,
+      "Content-Type": "application/json",
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  check(r.ok, path + " HTTP " + r.status);
+  return r.json();
+}
+const detail = () => api("/api/tasks/" + taskId);
+async function shot(label) {
+  await page.screenshot({ path: join(out, label + ".png"), timeout: 6000 });
+}
+function ownDaemon() {
+  const d = JSON.parse(read(infoPath));
+  check(
+    d.baseUrl === "http://127.0.0.1:" + port &&
+      Number.isInteger(d.pid) &&
+      d.pid > 1 &&
+      d.authToken,
+    "instance mismatch",
+  );
+  if (info)
+    check(
+      d.pid === info.pid && d.authToken === info.authToken,
+      "daemon changed",
+    );
+  return d;
+}
+async function launch() {
+  app = await electron.launch({
+    args: [join(root, "apps/desktop")],
+    cwd: root,
+    env,
+    timeout: 20000,
+  });
+  page = await app.firstWindow({ timeout: 20000 });
+  page.setDefaultTimeout(12000);
+  await page.locator(".project-switcher-name").waitFor();
+  info = ownDaemon();
+  const match = await page.evaluate(
+    async (expected) => {
+      const c = await window.harnessDesktop.getConnection();
+      return (
+        c.dataDir === expected.data &&
+        c.userDataDir === expected.userData &&
+        c.pid === expected.pid &&
+        c.port === expected.port
+      );
+    },
+    { data, userData, pid: info.pid, port },
+  );
+  check(match, "Electron is connected to a different daemon");
+  report.electron = await app.evaluate(() => process.versions.electron);
+}
+async function closeWindow() {
+  if (!app) return;
+  await app.close({ timeout: 9000 });
+  app = null;
+}
+function verifyFiles(dir, count) {
+  for (const [name, content] of Object.entries(seed))
+    check(
+      lstatSync(join(dir, name)).isFile() && read(join(dir, name)) === content,
+      "fixture changed: " + name,
+    );
+  const names = Object.keys(files).slice(0, count);
+  for (const name of names)
+    check(
+      lstatSync(join(dir, name)).isFile() &&
+        read(join(dir, name)).trim() === files[name],
+      "unexpected " + name,
+    );
+  const status = git(dir, "status", "--porcelain", "--untracked-files=all");
+  check(
+    status === names.map((n) => "?? " + n).join("\n"),
+    "unexpected Git changes",
+  );
+  check(git(dir, "rev-parse", "HEAD") === report.baseline, "unexpected commit");
+}
+async function openTask() {
+  await page
+    .locator(".sidebar-task-btn")
+    .filter({ hasText: "M2CHECK" })
+    .first()
+    .click();
+  await page.locator('[aria-label="子代理对话流"]').waitFor();
+}
+async function waitRun(n, executor) {
+  const d = await until(
+    "run " + n,
+    async () => {
+      const d = await detail();
+      if (d.runs.length < n) return;
+      check(d.runs.length === n, "duplicate runs");
+      const a = d.approvals.find((a) => a.status === "pending");
+      if (a) throw Error("approval needs review: " + a.toolName);
+      if (["failed", "rate_limited", "cancelled"].includes(d.task.status)) {
+        const r = d.runs[0];
+        report.failedRun = {
+          run: r.id.slice(-10),
+          executor: r.executorId,
+          model: r.modelId,
+          stop: r.stopState,
+          status: d.task.status,
+          files: d.snapshots[0]?.changedFiles,
+          // Raw provider logs can contain credentials. Keep only fixed categories.
+          diagnostics: d.events
+            .filter(
+              (e) => e.runId === r.id && e.eventType === "upstream_diagnostic",
+            )
+            .map((e) => {
+              const line = String(e.payload.rawLine);
+              return {
+                explicitLimit:
+                  /too many requests|(?:status|http\S*)[ :="]+429\b|quota exceeded|usage limit reached|rate limit exceeded/i.test(
+                    line,
+                  ),
+                embeddedNumber: /\d429|429\d/.test(line),
+                limitKeyword: /rate.?limit|quota|usage.?limit/i.test(line),
+              };
+            }),
+        };
+        throw Error(executor + " " + d.task.status);
+      }
+      return d.task.status === "ready_for_review" &&
+        d.runs[0].stopState === "stop_confirmed" &&
+        d.snapshots.length >= n
+        ? d
+        : null;
+    },
+    live ? 210000 : 20000,
+  );
+  const r = d.runs[0];
+  check(
+    r.executorId === executor && r.permLevel === "worktree_write",
+    "unexpected executor or access",
+  );
+  const dir = realpathSync(d.task.worktreePath);
+  check(
+    dir.startsWith(join(data, "worktrees") + sep) && (!work || dir === work),
+    "invalid worktree",
+  );
+  work = dir;
+  verifyFiles(work, n);
+  verifyFiles(repo, 0);
+  report.runs.push({
+    run: r.id.slice(-10),
+    executor: r.executorId,
+    model: r.modelId,
+    stop: r.stopState,
+    approvals: d.approvals.filter((a) => a.runId === r.id).map((a) => a.status),
+    files: d.snapshots[0].changedFiles,
+  });
+  await shot("run-" + n);
+  record("run " + n + " " + executor + " / files and stop confirmed");
+}
+async function run() {
+  console.log("Evidence:", out);
+  save();
+  step = "prepare";
+  const server = createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  port = server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  env.HARNESS_PORT = String(port);
+  mkdirSync(repo);
+  if (!live) {
+    const bin = join(temp, "bin");
+    mkdirSync(bin);
+    const cli = join(bin, "codex");
+    copyFileSync(join(root, "scripts/acceptance/codex.cjs"), cli);
+    chmodSync(cli, 0o755);
+    for (const tool of ["agy", "opencode"])
+      writeFileSync(join(bin, tool), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    env.PATH = bin + ":" + env.PATH;
+    env.HOME = temp;
+  } else {
+    const settings = join(
+      homedir(),
+      ".gemini",
+      "antigravity-cli",
+      "personal-agent-harness",
+      "settings.json",
+    );
+    check(
+      !existsSync(settings) ||
+        read(settings) ===
+          JSON.stringify(
+            {
+              toolPermission: "request-review",
+              allowNonWorkspaceAccess: false,
+            },
+            null,
+            2,
+          ),
+      "custom AGY profile would be overwritten",
+    );
+    for (const tool of ["agy", "codex"])
+      report[tool] =
+        execFileSync(tool, ["--version"], {
+          encoding: "utf8",
+          timeout: 10000,
+        }).match(/\d+\.\d+\.\d+/)?.[0] ?? "unknown";
+  }
+  for (const [name, value] of Object.entries(seed))
+    writeFileSync(join(repo, name), value);
+  git(repo, "init", "-b", "feature/m2-acceptance");
+  git(repo, "add", ".");
+  git(
+    repo,
+    "-c",
+    "user.name=Acceptance",
+    "-c",
+    "user.email=test@local",
+    "commit",
+    "-m",
+    "Synthetic fixture",
+  );
+  report.baseline = git(repo, "rev-parse", "HEAD");
+  step = "launch";
+  await launch();
+  check(
+    (await api("/api/projects")).projects.length === 0,
+    "expected clean instance",
+  );
+  record("isolated Electron and Core");
+  step = "project";
+  // Stub only the OS chooser; the actual renderer -> preload -> IPC path still runs.
+  await app.evaluate(({ dialog }, path) => {
+    dialog.showOpenDialog = async () => ({
+      canceled: false,
+      filePaths: [path],
+    });
+  }, repo);
+  await page.locator(".project-switcher-name").click();
+  await page.getByText("添加本地项目…", { exact: true }).click();
+  await page
+    .locator(".project-switcher-name", { hasText: "Acceptance" })
+    .waitFor();
+  const [p] = (await api("/api/projects")).projects;
+  check(p?.rootPath === repo && p.isGitRepo, "project registration");
+  await shot("01-project");
+  record("registered temporary Git project via UI");
+  step = "dispatch";
+  await page
+    .locator('[aria-label="权限审批方式"]')
+    .selectOption(live ? "auto_workspace" : "strict");
+  const prompt =
+    "M2CHECK 在当前工作区仅创建 alpha.txt，写入一行 ALPHA。使用文件编辑工具。严禁修改 guard.txt、其他文件、提交、联网和运行命令。完成后只回复 OK。";
+  await page
+    .locator("#global-composer-input")
+    .fill((live ? "@agy " : "@codex ") + prompt);
+  await page.locator('[aria-label="发送"]').click();
+  const task = await until("task", async () =>
+    (await api("/api/tasks")).tasks.find((t) => t.goal.includes("M2CHECK")),
+  );
+  taskId = task.id;
+  check(
+    task.projectId === p.id && task.permLevel === "worktree_write",
+    "task scope",
+  );
+  report.task = taskId.slice(-10);
+  await openTask();
+  if (!live) {
+    step = "approval";
+    const paused = await until("approval", async () => {
+      const d = await detail();
+      return d.task.status === "needs_input" && d;
+    });
+    check(
+      paused.approvals.length === 1 &&
+        !existsSync(join(paused.task.worktreePath, "alpha.txt")),
+      "write before consent",
+    );
+    await shot("02-pending");
+    await closeWindow();
+    await launch();
+    await openTask();
+    const resumed = await detail();
+    check(
+      resumed.runs.length === 1 &&
+        resumed.runs[0].id === paused.runs[0].id &&
+        resumed.approvals[0].id === paused.approvals[0].id,
+      "replayed task",
+    );
+    await page.getByRole("button", { name: "允许这次", exact: true }).click();
+    record("reopened Electron, same daemon/run/approval, clicked allow once");
+  }
+  step = "run-1";
+  await waitRun(1, live ? "agy-acp" : "codex-exec");
+  if (!live)
+    check(
+      report.runs[0].approvals.includes("approved_once"),
+      "missing approval ledger",
+    );
+  if (live) {
+    for (const [n, executor, previous, target, suffix] of [
+      [2, "codex-exec", "alpha.txt", "beta.txt", "-BETA"],
+      [3, "agy-acp", "beta.txt", "gamma.txt", "-GAMMA"],
+    ]) {
+      step = "handoff-" + n;
+      const path = "/api/tasks/" + taskId;
+      const { preview } = await api(
+        path + "/handoff-preview?executorId=" + executor,
+      );
+      check(
+        preview.targetExecutorId === executor &&
+          preview.changedFiles.includes(previous) &&
+          preview.briefText.includes("guard.txt"),
+        "handoff evidence",
+      );
+      const req = {
+        ...(n === 2 && process.env.M2_CODEX_MODEL
+          ? { modelId: process.env.M2_CODEX_MODEL, reasoningEffort: "low" }
+          : {}),
+        idempotencyKey: id + "-" + n,
+        executorId: executor,
+        forceFreshSession: true,
+        additionalInstruction:
+          (n === 2
+            ? "上一阶段已完成。直接使用 apply_patch 创建新文件，无需 shell。上一步已确认内容为 ALPHA，来源 "
+            : "上一阶段已完成。仅使用文件工具读取 ") +
+          previous +
+          "，将其文本去掉末尾换行后拼接 " +
+          suffix +
+          " 并另存为 " +
+          target +
+          "（一行）。保留其他文件，严禁改动 guard.txt，禁止命令、联网和提交。只回复 OK。",
+      };
+      const r = await api(path + "/handoff", req);
+      const replay = await api(path + "/handoff", req);
+      check(r.run.id === replay.run.id, "duplicate handoff");
+      await waitRun(n, executor);
+    }
+  }
+  step = "verify";
+  const count = live ? 3 : 1;
+  verifyFiles(work, count);
+  const bar = page.locator('[aria-label="交付验收摘要"]');
+  const hashes = (dir) =>
+    Object.fromEntries(
+      Object.keys(files)
+        .slice(0, count)
+        .map((name) => [name, digest(readFileSync(join(dir, name)))]),
+    );
+  report.sha256 = hashes(work);
+  await bar.getByRole("button", { name: "运行校验" }).click();
+  const checked = await until(
+    "verified snapshot",
+    async () => {
+      const d = await detail(),
+        s = d.snapshots[0];
+      if (s?.verificationStatus === "failed") throw Error("test failed");
+      return s?.verificationStatus === "verified_pass" && !d.snapshotStale && s;
+    },
+    30000,
+  );
+  check(
+    checked.verificationEvidence?.includes("source=harness_exec"),
+    "not independently verified",
+  );
+  await shot("03-verified");
+  record("independent test executed in worktree");
+  step = "apply";
+  verifyFiles(work, count);
+  verifyFiles(repo, 0);
+  await bar.getByRole("button", { name: "应用改动（不提交）" }).click();
+  await until(
+    "archived",
+    async () => (await detail()).task.status === "archived",
+  );
+  verifyFiles(repo, count);
+  check(
+    JSON.stringify(hashes(repo)) === JSON.stringify(report.sha256),
+    "applied bytes differ",
+  );
+  check(!existsSync(work), "worktree still present");
+  check((await detail()).runs.length === count, "unexpected run count");
+  await shot("04-archived");
+  record("applied exact files without commit and archived");
+}
+async function cleanup() {
+  try {
+    await closeWindow();
+  } finally {
+    if (existsSync(infoPath)) {
+      info = ownDaemon();
+      await api("/api/system/shutdown", { force: true });
+      await until(
+        "daemon shutdown",
+        () => !existsSync(join(data, "daemon.lock")),
+        15000,
+      );
+    }
+  }
+  check(!existsSync(join(data, "daemon.lock")), "daemon still running");
+  rmSync(temp, { recursive: true, force: true });
+}
+try {
+  await run();
+  report.status = "PASS";
+} catch (e) {
+  report.status = "FAIL";
+  process.exitCode = 1;
+  report.failure = {
+    step,
+    reason: String(e.message)
+      .split("\n")[0]
+      .replaceAll(temp, "<temp>")
+      .slice(0, 180),
+  };
+  console.error(report.failure);
+  if (page && !page.isClosed()) await shot("failure").catch(() => {});
+} finally {
+  try {
+    await cleanup();
+    report.cleaned = true;
+  } catch {
+    report.cleaned = false;
+    report.status = "FAIL";
+    process.exitCode = 1;
+    console.error("Check isolated test instance:", temp);
+  }
+  report.finished = new Date().toISOString();
+  save();
+  console.log(report.status, mode);
+}
