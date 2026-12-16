@@ -685,3 +685,37 @@ test("M2 S0: Dual-instance CLI isolation, explicit port-conflict failure, and in
   assert.equal(healthA2.ok, true);
   assert.equal(procA.exitCode, null);
 });
+
+test("AGY cancellation with a pending approval drops late replies without a stream error", {timeout:10000}, async () => {
+  const {AcpTransport} = await import("../src/executors/acp-transport.ts");
+  const requested = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const errors:string[] = [];
+  const transport = new AcpTransport({
+    command:process.execPath,
+    args:["-e",`
+      process.on("SIGTERM",()=>setTimeout(()=>process.exit(0),80));
+      process.stdin.resume();
+      console.log(JSON.stringify({id:1,method:"session/request_permission",params:{sessionId:"test",options:[]}}));
+    `],
+    onStderr:message=>errors.push(message),
+    onPermissionRequest: async () => {
+      requested.resolve();
+      await release.promise;
+      return {outcome:"cancelled",reason:"task_cancelled"};
+    },
+  });
+  transport.start();
+  try {
+    await requested.promise;
+    release.resolve();
+    transport.cancel("test");
+    const result = await transport.confirmStop();
+    assert.equal(result.confirmed,true);
+    assert.equal(result.cancelSent,true);
+    assert.deepEqual(errors,[]);
+    await assert.rejects(transport.initialize(),/not running/);
+  } finally {
+    if (!transport.exited) await transport.confirmStop();
+  }
+});

@@ -115,6 +115,17 @@ export class AcpTransport {
       });
     });
 
+    // The peer may exit between a writable check and the asynchronous write.
+    // Reject outstanding calls instead of letting the stream error kill Core.
+    this.child.stdin.on("error", (err) => {
+      for (const req of this.pending.values()) {
+        if (req.timer) clearTimeout(req.timer);
+        req.reject(err);
+      }
+      this.pending.clear();
+      this.opts.onStderr?.("[acp stdin] " + err.message);
+    });
+
     this.child.stderr.on("data", (chunk) => {
       this.opts.onStderr?.(chunk.toString());
     });
@@ -177,6 +188,7 @@ export class AcpTransport {
 
     if (msg.id !== undefined && typeof msg.method === "string") {
       if (msg.method === "session/request_permission") {
+        const owner = this.child;
         const reqId = String(msg.id);
         let outcome: PermissionOutcome;
         if (this.opts.onPermissionRequest) {
@@ -188,6 +200,8 @@ export class AcpTransport {
         } else {
           outcome = selectPermissionOption(msg.params?.options, "reject_once");
         }
+        // Stop releases approval waiters and closes stdin in the same turn.
+        if (this.child !== owner || this.exited || !owner?.stdin.writable) return;
         const wireOutcome =
           outcome.outcome === "selected"
             ? { outcome: "selected", optionId: outcome.optionId }
@@ -210,7 +224,7 @@ export class AcpTransport {
   }
 
   private sendRaw(payload: Record<string, unknown>): void {
-    if (!this.child || this.exited) {
+    if (!this.child?.stdin.writable || this.exited) {
       throw new Error("ACP process is not running");
     }
     this.child.stdin.write(JSON.stringify(payload) + "\n");
