@@ -291,6 +291,58 @@ export class CodexExecAdapter implements ExecutorAdapter {
       });
     };
 
+    // Only silence counts. A pending approval belongs to the user, not to
+    // the model's idle budget. Requests can arrive before turn/start resolves.
+    const idleMs = req.timeoutMs ?? (req.onIdleChange ? 180_000 : 240_000);
+    let timer: NodeJS.Timeout | undefined;
+    let reminder: (() => void) | undefined;
+    let awaiting = 0;
+    let watching = false;
+    let timedOut = false;
+    const clearIdle = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (reminder) {
+        reminder = undefined;
+        req.onIdleChange?.();
+      }
+    };
+    const activity = () => {
+      if (!watching || turnResolved || cancelSent || awaiting) return;
+      if (timer) {
+        timer.refresh();
+        return;
+      }
+      clearIdle();
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (turnResolved || cancelSent || awaiting || !watching) return;
+        if (req.onIdleChange) {
+          const resume = () => { if (reminder === resume) activity(); };
+          reminder = resume;
+          req.onIdleChange(resume);
+          return;
+        }
+        timedOut = true;
+        cancelSent = true;
+        resolveTurnDone({ status: "failed", errorMessage: `Codex app-server idle for ${idleMs}ms` });
+        if (activeThreadId && activeTurnId && !exited) {
+          void rpcRequest("turn/interrupt", { threadId: activeThreadId, turnId: activeTurnId }, 3000)
+            .catch(() => undefined);
+        }
+      }, idleMs);
+    };
+    const permission = async (payload: Parameters<typeof req.onPermissionRequest>[0]) => {
+      awaiting++;
+      clearIdle();
+      try {
+        return await req.onPermissionRequest(payload);
+      } finally {
+        awaiting--;
+        activity();
+      }
+    };
+
     const handleServerRequest = async (msg: any) => {
       const id = msg.id;
       const method = String(msg.method ?? "");
@@ -302,7 +354,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
         const externalRequestId = String(params.approvalId ?? params.itemId ?? id);
         let outcome: PermissionOutcome;
         try {
-          outcome = await req.onPermissionRequest({
+          outcome = await permission({
             externalRequestId,
             toolName: "commandExecution",
             toolSummary: command || reason || "运行命令",
@@ -332,7 +384,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
         const grantRoot = typeof params.grantRoot === "string" ? params.grantRoot : undefined;
         let outcome: PermissionOutcome;
         try {
-          outcome = await req.onPermissionRequest({
+          outcome = await permission({
             externalRequestId: String(params.itemId ?? id),
             toolName: "fileChange",
             toolSummary: reason || (grantRoot ? `修改目录文件 (${grantRoot})` : "修改工作区文件"),
@@ -358,7 +410,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
         }
         let outcome: PermissionOutcome;
         try {
-          outcome = await req.onPermissionRequest({
+          outcome = await permission({
             externalRequestId: String(params.callId ?? id),
             toolName: method,
             toolSummary: String(params.reason ?? params.command ?? method),
@@ -392,9 +444,16 @@ export class CodexExecAdapter implements ExecutorAdapter {
       const method = String(msg.method ?? "");
       const params = (msg.params ?? {}) as Record<string, any>;
 
+      if (activeThreadId && params.threadId && params.threadId !== activeThreadId) return;
+      if (activeTurnId && params.turnId && params.turnId !== activeTurnId) return;
+      if (method === "item/started" || method === "item/completed" || method === "turn/diff/updated" ||
+          (params.delta && ["item/agentMessage/delta", "item/reasoning/textDelta",
+            "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta",
+            "item/fileChange/outputDelta", "command/exec/outputDelta"].includes(method))) {
+        activity();
+      }
+
       if (method === "item/agentMessage/delta") {
-        if (activeThreadId && params.threadId && params.threadId !== activeThreadId) return;
-        if (activeTurnId && params.turnId && params.turnId !== activeTurnId) return;
         const delta = String(params.delta ?? "");
         if (delta) {
           deltaText += delta;
@@ -404,10 +463,8 @@ export class CodexExecAdapter implements ExecutorAdapter {
       }
 
       if (method === "item/completed") {
-        if (activeThreadId && params.threadId && params.threadId !== activeThreadId) return;
         const item = params.item as Record<string, any> | undefined;
         if (item?.type === "agentMessage" && typeof item.text === "string") {
-          if (activeTurnId && params.turnId && params.turnId !== activeTurnId) return;
           if (item.phase === "commentary") {
             sawProgress = true;
             req.onStream({ channel: "progress", data: { text: item.text } });
@@ -442,7 +499,6 @@ export class CodexExecAdapter implements ExecutorAdapter {
       }
 
       if (method === "turn/completed") {
-        if (activeThreadId && params.threadId && params.threadId !== activeThreadId) return;
         const turn = params.turn as Record<string, any> | undefined;
         if (activeTurnId && turn?.id && turn.id !== activeTurnId) return;
         const status = String(turn?.status ?? "completed");
@@ -519,9 +575,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
       });
     });
 
-    const timeoutMs = req.timeoutMs ?? 240_000;
     const done: Promise<ExecutorRunResult> = (async () => {
-      let turnTimer: NodeJS.Timeout | undefined;
       try {
         await rpcRequest("initialize", {
           clientInfo: { name: "personal-agent-harness", title: "Personal Agent Harness", version: "0.1.0" },
@@ -579,18 +633,9 @@ export class CodexExecAdapter implements ExecutorAdapter {
           return { stopReason: "cancelled", summary: "" };
         }
 
-        const timeoutPromise = new Promise<{ status: string; errorMessage?: string }>((resolve) => {
-          turnTimer = setTimeout(() => {
-            cancelSent = true;
-            if (activeThreadId && activeTurnId && !exited) {
-              rpcRequest("turn/interrupt", { threadId: activeThreadId, turnId: activeTurnId }, 3000).catch(() => undefined);
-            }
-            resolve({ status: "failed", errorMessage: `Codex app-server turn timed out after ${timeoutMs}ms` });
-          }, timeoutMs);
-        });
-
-        const outcome = await Promise.race([turnCompletedPromise, timeoutPromise]);
-        if (turnTimer) clearTimeout(turnTimer);
+        watching = true;
+        activity();
+        const outcome = await turnCompletedPromise;
 
         const summary = (finalAnswer || fallbackItemText || (sawProgress ? "" : deltaText)).trim();
         if (sawProgress && !summary && outcome.status === "completed" && !outcome.errorMessage) {
@@ -601,7 +646,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
           !turnCompletedCleanly &&
           (rateLimited || Boolean(outcome.errorMessage && CODEX_RATE_LIMIT_PATTERN.test(outcome.errorMessage)));
         const stopReason: ExecutorRunResult["stopReason"] =
-          cancelSent || outcome.status === "interrupted"
+          timedOut ? "failed" : cancelSent || outcome.status === "interrupted"
             ? "cancelled"
             : turnCompletedCleanly
               ? "completed"
@@ -618,7 +663,6 @@ export class CodexExecAdapter implements ExecutorAdapter {
           usage: { durationMs: Date.now() - startedAt },
         };
       } catch (err: any) {
-        if (turnTimer) clearTimeout(turnTimer);
         const msg = err?.message ?? String(err);
         const isRateLimited = rateLimited || CODEX_RATE_LIMIT_PATTERN.test(msg);
         return {
@@ -627,6 +671,9 @@ export class CodexExecAdapter implements ExecutorAdapter {
           errorMessage: msg,
           usage: { durationMs: Date.now() - startedAt },
         };
+      } finally {
+        watching = false;
+        clearIdle();
       }
     })();
 
@@ -635,6 +682,8 @@ export class CodexExecAdapter implements ExecutorAdapter {
       done,
       requestCancel: () => {
         if (cancelSent) return;
+        watching = false;
+        clearIdle();
         cancelSent = true;
         if (activeThreadId && activeTurnId && !exited) {
           rpcRequest("turn/interrupt", { threadId: activeThreadId, turnId: activeTurnId }, 3000).catch(() => undefined);

@@ -302,7 +302,12 @@ export function TaskWorkspace({
 
     for (const r of runs.slice().reverse()) {
       const isActiveRun = !r.endedAt && r.id === task.activeRunId;
-      const text = r.resultSummary || (isActiveRun ? liveAssistantText || "正在处理你的请求…" : "");
+      const activeText = task.directRoot
+        ? detail.directChanges?.draftCount
+          ? `已保存 ${detail.directChanges.draftCount} 个草稿片段，等待完整交付…`
+          : "正在准备交付，等待完整结果…"
+        : liveAssistantText || "正在处理你的请求…";
+      const text = r.resultSummary || (isActiveRun ? activeText : "");
       if (text || r.errorMessage) {
         items.push({
           id: r.id,
@@ -317,7 +322,7 @@ export function TaskWorkspace({
 
     items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     return items;
-  }, [task, events, runs, liveAssistantText]);
+  }, [task, events, runs, liveAssistantText, detail.directChanges?.draftCount]);
 
   const processSummaries = useMemo(() => {
     return events
@@ -1331,6 +1336,18 @@ export function TaskWorkspace({
                 直接开发 · {task.directRoot} · {task.targetBranch}
               </div>
               {detail.directChanges?.interrupted && <strong>写入中断，请人工核对文件和恢复记录</strong>}
+              {!detail.directChanges?.interrupted && (
+                <div>
+                  {detail.directChanges?.edits.length ? `已写入 ${detail.directChanges.edits.length} 个文件` : "尚未写入文件"}
+                  {task.status === "paused" && !detail.directChanges?.draftCount && " · 暂无可恢复的草稿"}
+                  {!!detail.directChanges?.draftCount && (
+                    <details>
+                      <summary>另有 {detail.directChanges.draftCount} 个未写入的草稿片段，继续时可复用</summary>
+                      {detail.directChanges.draftPaths?.map(path => <div key={path}>{path}</div>)}
+                    </details>
+                  )}
+                </div>
+              )}
               {detail.directChanges?.edits.map((e) => (
                 <details key={e.path}>
                   <summary>{e.path} · 查看本次差异</summary>

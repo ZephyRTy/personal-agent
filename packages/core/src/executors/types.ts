@@ -41,7 +41,7 @@ export interface ExecutorRunRequest {
   logFilePath: string;
   images?:import("@personal-agent/shared").Attachment[];
   directProposal?: boolean;
-  /** For interactive ACP tasks this is the inactivity reminder interval. */
+  /** For interactive ACP and Codex app-server tasks this is the inactivity reminder interval. */
   timeoutMs?: number;
   supplementIds?:string[];
   // Only a structured upstream acknowledgement may call this. Text is not evidence.

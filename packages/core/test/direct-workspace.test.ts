@@ -477,3 +477,193 @@ for (const mode of ["direct", "isolated"] as const)
     await rt.handoffOrResumeTask(task.id, { additionalInstruction: "继续修复" });
     assert.equal(await status(), "failed");
   });
+
+const batch = (...parts: object[]) =>
+  [...parts, { summary: "已修改", apply: parts.length }].map((p) => JSON.stringify(p)).join("\n");
+const part = { path: "page", before: "user", after: "agent" };
+
+test("DIR-02 large file, explicit restart reuse, replay and undo", (t) => {
+  const { root, page, file } = fixture(t);
+  const middle = "x".repeat(67000);
+  writeFileSync(page, "user" + middle + "last");
+  direct.baseline(file, direct.identity(root));
+  const stream = direct.createDraftStream(file, "first");
+  const row = JSON.stringify(part);
+  assert.equal(stream.push(row.slice(0, 5)), 0);
+  assert.equal(stream.push(row.slice(5) + "\n" + row + "\n" + '{"path":'), 1);
+  const [draft] = direct.loadJournal(file).drafts!;
+  assert.equal(readFileSync(page, "utf8"), "user" + middle + "last");
+  const resumed = direct.createDraftStream(file, "second");
+  assert.ok(resumed.prompt.includes(draft.id));
+  const raw = batch(
+    { reuse: draft.id },
+    { path: "page", before: "last", after: "end" },
+    { path: "new.test.ts", content: "test" },
+  );
+  const expected = "agent" + middle + "end";
+  const started = performance.now();
+  assert.equal(direct.deliverWithEvidence(file, raw, "second").changed, true);
+  t.diagnostic(
+    JSON.stringify({
+      ms: performance.now() - started,
+      incremental: Buffer.byteLength(raw) + Buffer.byteLength(row),
+      full: Buffer.byteLength(change(expected)),
+    }),
+  );
+  assert.equal(direct.deliverWithEvidence(file, raw, "second").changed, false);
+  assert.throws(() => direct.deliverWithEvidence(file, batch(part), "second"));
+  assert.equal(direct.loadJournal(file).history?.length, 1);
+  assert.equal(direct.loadJournal(file).history?.[0].protocol, "incremental");
+  assert.equal(readFileSync(page, "utf8"), expected);
+  assert.equal(readFileSync(join(root, "new.test.ts"), "utf8"), "test");
+  direct.undo(file);
+  assert.equal(readFileSync(page, "utf8"), "user" + middle + "last");
+  assert.ok(!existsSync(join(root, "new.test.ts")));
+});
+
+test("DIR-02 reject incomplete, ambiguous, mixed, overlapping and stale changes", (t) => {
+  const { root, page, file } = fixture(t);
+  direct.baseline(file, direct.identity(root));
+  const stream = direct.createDraftStream(file, "one");
+  stream.push(JSON.stringify(part) + "\n");
+  for (const raw of [
+    batch(part).slice(0, -2),
+    batch(part).replace('"apply":1', '"apply":2'),
+    batch(part, { ...part, before: "ser" }),
+    batch({ ...part, path: "note", before: "i" }),
+    batch(part, { path: "../escape", content: "bad" }),
+    batch(part) + "\n" + change("overwrite"),
+    batch({ reuse: "0000000000000000" }),
+    batch({ path: "page", content: "overwrite" }),
+  ])
+    assert.throws(() => direct.deliver(file, raw));
+  assert.equal(readFileSync(page, "utf8"), "user");
+  writeFileSync(page, "user changed");
+  assert.throws(() => direct.deliver(file, batch({ reuse: direct.loadJournal(file).drafts![0].id })), /冲突/);
+  assert.equal(readFileSync(page, "utf8"), "user changed");
+  direct.deliver(file, batch({ path: "other", content: "test" }));
+  assert.equal(readFileSync(page, "utf8"), "user changed");
+});
+
+test("DIR-02 second rename staging fails, roll back only this batch", (t) => {
+  const { root, page, file } = fixture(t);
+  // Name fits on disk, but the atomic replacement's temporary suffix exceeds NAME_MAX.
+  const path = "a".repeat(230);
+  writeFileSync(join(root, path), "user");
+  direct.baseline(file, direct.identity(root));
+  direct.deliver(file, change("prior", "note"));
+  assert.throws(() => direct.deliver(file, batch(part, { ...part, path })), /已恢复/);
+  assert.equal(readFileSync(page, "utf8"), "user");
+  assert.equal(readFileSync(join(root, "note"), "utf8"), "prior");
+  assert.equal(direct.loadJournal(file).pending, undefined);
+  assert.equal(direct.loadJournal(file).history?.length, 1);
+});
+
+test("DIR-01 interrupted proposal stays private, tools coalesce, resume uses saved fragment", async (t) => {
+  const { root, temp, page } = fixture(t);
+  const store = new HarnessStore(join(temp, "db"));
+  t.after(() => store.close());
+  const registry = new ExecutorRegistry();
+  const mock = new AgyAcpAdapter();
+  const secret = "private-source-marker";
+  const row = JSON.stringify({ ...part, after: secret });
+  let attempt = 0;
+  mock.startRun = async (req) => {
+    let summary: string;
+    if (++attempt === 1) {
+      for (let i = 0; i < 73; i++) {
+        for (const channel of ["tool_call", "tool_update", "tool_update"] as const)
+          req.onStream({ channel, data: { toolCallId: String(i), title: secret } });
+      }
+      for (const channel of ["progress", "terminal", "thought"] as const)
+        req.onStream({ channel, data: { text: secret } });
+      summary = row + '\n{"summary":"' + secret;
+      for (const text of [summary.slice(0, 13), summary.slice(13)])
+        req.onStream({ channel: "text", data: { text } });
+    } else {
+      const id = req.prompt.match(/"id":"([a-f0-9]{16})","change"/)?.[1];
+      assert.ok(id);
+      summary = batch({ reuse: id });
+    }
+    return {
+      done: Promise.resolve({ stopReason: "completed" as const, summary }),
+      requestCancel() {},
+      confirmStop: async () => ({
+        confirmed: true,
+        method: "already_exited" as const,
+        cancelSent: false,
+        confirmedAt: new Date().toISOString(),
+      }),
+    };
+  };
+  registry.register(mock);
+  const rt = new TaskRuntimeEngine({ dataDir: temp, store, registry });
+  const publicEvents: unknown[] = [];
+  rt.onStreamDelta((e) => publicEvents.push(e));
+  const project = rt.registerProject({
+    name: "p",
+    rootPath: root,
+    scopePartition: "personal",
+    defaultExecutorId: mock.id,
+  });
+  rt.updateProject(project.id, { directAuthorized: true, postVerify: false });
+  const { task } = await rt.createAndStartTask({
+    projectId: project.id,
+    title: "修复",
+    goal: "修复页面",
+    deliveryMode: "direct",
+  });
+  const status = async () => {
+    for (let i = 0; i < 100 && store.getTask(task.id)?.activeRunId; i++) await wait(20);
+    return store.getTask(task.id)?.status;
+  };
+  assert.equal(await status(), "paused");
+  const events = store.listEventsByTask(task.id);
+  assert.equal(events.filter((e) => e.eventType === "run_progress").length, 75);
+  assert.equal(rt.directChanges(task.id)?.draftCount, 1);
+  assert.ok(
+    !JSON.stringify([
+      publicEvents,
+      events,
+      store.listRunsByTask(task.id),
+      rt.directChanges(task.id),
+    ]).includes(secret),
+  );
+  assert.equal(readFileSync(page, "utf8"), "user");
+  await rt.handoffOrResumeTask(task.id, {});
+  assert.equal(await status(), "ready_for_review");
+  assert.equal(rt.directChanges(task.id)?.draftCount, 0);
+  assert.equal(readFileSync(page, "utf8"), secret);
+});
+
+test("DIR-02 revoke during generation blocks subsequent drafts and writes", async (t) => {
+  const { root, temp, page } = fixture(t);
+  const store = new HarnessStore(join(temp, "db"));
+  t.after(() => store.close());
+  const registry = new ExecutorRegistry();
+  const mock = new AgyAcpAdapter();
+  registry.register(mock);
+  const rt = new TaskRuntimeEngine({ dataDir: temp, store, registry });
+  const project = rt.registerProject({
+    name: "p", rootPath: root, scopePartition: "personal", defaultExecutorId: mock.id, directAuthorized: true,
+  });
+  mock.startRun = async (req) => {
+    const summary = batch(part);
+    rt.updateProject(project.id, { directAuthorized: false });
+    req.onStream({ channel: "text", data: { text: summary } });
+    return {
+      done: Promise.resolve({ stopReason: "completed" as const, summary }),
+      requestCancel() {},
+      confirmStop: async () => ({
+        confirmed: true, method: "already_exited" as const, cancelSent: false, confirmedAt: new Date().toISOString(),
+      }),
+    };
+  };
+  const { task } = await rt.createAndStartTask({
+    projectId: project.id, title: "修复", goal: "修复页面", deliveryMode: "direct",
+  });
+  for (let i = 0; i < 100 && store.getTask(task.id)?.activeRunId; i++) await wait(20);
+  assert.equal(store.getTask(task.id)?.status, "paused");
+  assert.equal(rt.directChanges(task.id)?.draftCount, 0);
+  assert.equal(readFileSync(page, "utf8"), "user");
+});

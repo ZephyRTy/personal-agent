@@ -54,16 +54,14 @@ try {
   const mock = new AgyAcpAdapter();
   mock.startRun = async (req) => {
     const content = "<h1>preview</h1>";
-    const proposal = req.permLevel === "read_only";
+    const proposal = req.directProposal;
     if (!proposal) writeFileSync(join(req.cwd, "index.html"), content);
     return {
       done: Promise.resolve({
         stopReason: "completed",
         summary: proposal
-          ? JSON.stringify({
-              summary: "ok",
-              files: [{ path: "index.html", content }],
-            })
+          ? [JSON.stringify({ path: "index.html", before: "original", after: "preview" }),
+             JSON.stringify({ summary: "ok", apply: 1 })].join("\n")
           : "ok",
       }),
       requestCancel() {},

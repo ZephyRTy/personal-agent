@@ -11,6 +11,13 @@ import {
   mkdirSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import {
+  draftLine,
+  draftPrompt,
+  materialize,
+  parseBatch,
+  type Draft,
+} from "./incremental.ts";
 import { z } from "zod";
 
 const git = (cwd: string, ...args: string[]) =>
@@ -37,26 +44,102 @@ export function identity(root: string) {
 type Identity = ReturnType<typeof identity>;
 type Edit = { path: string; before: string | null; after: string };
 type Journal = {
-  history?: { kind: "write" | "undo"; edits: Edit[] }[];
+  history?: {
+    kind: "write" | "undo";
+    protocol?: "incremental" | "legacy";
+    runId?: string;
+    edits: Edit[];
+  }[];
   verification?: string;
   base: Identity;
   files: Record<string, string>;
   edits: Edit[];
   pending?: Edit[];
+  drafts?: Draft[];
+  applied?: { runId: string; digest: string; summary: string }[];
 };
-const proposal = z.object({
-  summary: z.string(),
-  files: z
-    .array(
-      z.object({
-        path: z.string().min(1),
-        content: z.string().max(512000),
-      }),
-    )
-    .max(64),
-});
-export const editProtocol =
-  '\n直接开发：本任务可写。可搜索和查看当前仓库。所有文件修改均由宿主写入并记录撤销信息，禁止绕过宿主自行写文件或执行 Git 变更。可以运行常规构建、测试和类型检查，宿主写入后的验证以实际落盘文件为准。最终答复仅返回 JSON {"summary":"说明","files":[{"path":"已有目录下的相对路径","content":"完整 UTF-8 文件内容"}]}。不能删除文件。无需修改则 files 为空。';
+const proposal = z
+  .object({
+    summary: z.string(),
+    files: z
+      .array(
+        z
+          .object({
+            path: z.string().min(1),
+            content: z.string().max(512000),
+          })
+          .strict(),
+      )
+      .max(64),
+  })
+  .strict();
+
+function baseFor(state: Journal, path: string) {
+  const old = state.edits.find((e) => e.path === path);
+  if (old) return digest(old.after);
+  if (!Object.hasOwn(state.files, path)) return null;
+  if (state.files[path] === "blocked") throw Error("不支持该文件");
+  return state.files[path];
+}
+
+export function createDraftStream(
+  file: string,
+  runId: string,
+  canSave: () => boolean = () => true,
+) {
+  const state = loadJournal(file);
+  const checked = new Set<string>();
+  let buffer = "";
+  let overflow = false;
+  return {
+    prompt: draftPrompt(state.drafts ?? []),
+    resetLine() {
+      buffer = "";
+      overflow = false;
+    },
+    push(chunk: string) {
+      let saved = 0;
+      const lines = chunk.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        if (!overflow) buffer += lines[i];
+        if (buffer.length > 2_000_000) {
+          overflow = true;
+          buffer = "";
+        }
+        if (i === lines.length - 1) break;
+        const line = buffer.trim();
+        buffer = "";
+        overflow = false;
+        if (!line.startsWith("{")) continue;
+        let draft;
+        try {
+          draft = draftLine(line, runId, (path) => baseFor(state, path));
+        } catch {
+          continue;
+        }
+        if (!draft || !canSave()) continue;
+        const current = loadJournal(file);
+        const drafts = (current.drafts ??= []);
+        if (
+          current.pending ||
+          current.applied?.some((a) => a.runId === runId) ||
+          drafts.some((d) => d.id === draft.id)
+        )
+          continue;
+        if (!checked.has(draft.change.path)) {
+          safe(current.base.root, draft.change.path);
+          checked.add(draft.change.path);
+        }
+        drafts.push(draft);
+        if (drafts.length > 128 || JSON.stringify(drafts).length > 2_100_000)
+          throw Error("草稿容量已满");
+        persist(file, current);
+        saved = drafts.length;
+      }
+      return saved;
+    },
+  };
+}
 
 function safe(root: string, path: string) {
   const parts = path.split("/");
@@ -166,18 +249,68 @@ function write(
 export function deliver(file: string, raw: string) {
   return deliverWithEvidence(file, raw).summary;
 }
-export function deliverWithEvidence(file: string, raw: string) {
+export function deliverWithEvidence(file: string, raw: string, runId?: string) {
   const state = loadJournal(file);
   check(state);
   if (raw.length > 2_000_000) throw Error("变更过大，请拆分任务");
-  const result = proposal.parse(
-    JSON.parse(raw.trim().replace(/^\x60{3}(json)?\s*|\s*\x60{3}$/gi, "")),
-  );
   const root = state.base.root;
+  const body = raw
+    .trim()
+    .replace(/^\x60{3}(jsonl|ndjson|json)?\s*|\s*\x60{3}$/gi, "");
+  const replay = runId && state.applied?.find((a) => a.runId === runId);
+  if (replay) {
+    if (replay.digest !== digest(body))
+      throw Error("本轮已写入，不能重复提交不同内容");
+    return { summary: replay.summary, changed: false };
+  }
+  let protocol: "legacy" | "incremental" = "incremental";
+  let result: z.infer<typeof proposal>;
+  try {
+    let legacy;
+    try {
+      legacy = proposal.safeParse(JSON.parse(body));
+    } catch {
+      /* multiple JSON lines */
+    }
+    if (legacy?.success) {
+      protocol = "legacy";
+      result = legacy.data;
+    } else {
+      const { summary, batch } = parseBatch(
+        body,
+        state.drafts ?? [],
+        runId ?? "local",
+        (path) => baseFor(state, path),
+      );
+      result = {
+        summary,
+        files: materialize(batch, (path) => read(root, path)),
+      };
+    }
+  } catch (err) {
+    if (runId && body.includes("\n")) {
+      // Some executors only provide a final answer, without streaming every line.
+      try {
+        createDraftStream(file, runId).push(body + "\n");
+      } catch {
+        /* keep the original conflict */
+      }
+    }
+    if (err instanceof SyntaxError)
+      throw Error("交付格式无效或内容被截断，未写入文件。请继续提交完整修改。");
+    throw err;
+  }
+  if (!result.summary.trim() || result.files.length > 64)
+    throw Error("交付说明为空或文件过多");
   const seen = new Set<string>();
   const edits: Edit[] = [];
   for (const { path, content } of result.files) {
     const key = path.normalize().toLowerCase();
+    if (
+      Buffer.byteLength(content) > 2 << 20 ||
+      Buffer.from(content).toString() !== content
+    )
+      throw Error("文件过大或编码无效");
     if (seen.has(key) || content.includes("\0"))
       throw Error("重复路径或非法内容");
     seen.add(key);
@@ -194,19 +327,40 @@ export function deliverWithEvidence(file: string, raw: string) {
     if (before !== content) edits.push({ path, before, after: content });
   }
   if (!edits.length) return { summary: result.summary, changed: false };
+  const initial = loadJournal(file);
   delete state.verification;
   state.pending = edits;
-  (state.history ??= []).push({ kind: "write", edits });
   persist(file, state);
-  for (const edit of edits) {
-    write(root, edit.path, edit.before, edit.after);
-    const old = state.edits.find((e) => e.path === edit.path);
-    if (old) old.after = edit.after;
-    else state.edits.push({ ...edit });
+  const written: Edit[] = [];
+  try {
+    for (const edit of edits) {
+      write(root, edit.path, edit.before, edit.after);
+      written.push(edit);
+      const old = state.edits.find((e) => e.path === edit.path);
+      if (old) old.after = edit.after;
+      else state.edits.push({ ...edit });
+    }
+    delete state.pending;
+    delete state.drafts;
+    (state.history ??= []).push({ kind: "write", protocol, runId, edits });
+    if (runId)
+      (state.applied ??= []).push({
+        runId,
+        digest: digest(body),
+        summary: result.summary,
+      });
+    persist(file, state);
+  } catch (err) {
+    try {
+      for (const e of written.reverse()) write(root, e.path, e.after, e.before);
+      for (const e of edits) if (read(root, e.path) !== e.before) throw Error();
+      persist(file, initial);
+    } catch {
+      throw Error("写入中断，无法确认完全回滚，请人工核对恢复记录");
+    }
+    throw Error("写入失败，已恢复本批次原文", { cause: err });
   }
-  delete state.pending;
-  persist(file, state);
-  return { summary: result.summary, changed: edits.length > 0 };
+  return { summary: result.summary, changed: true };
 }
 export function undo(file: string) {
   const state = loadJournal(file);
@@ -221,6 +375,7 @@ export function undo(file: string) {
   for (const e of state.edits)
     write(state.base.root, e.path, e.after, e.before);
   state.edits = [];
+  delete state.drafts;
   delete state.pending;
   persist(file, state);
 }

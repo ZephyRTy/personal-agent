@@ -182,11 +182,13 @@ export class TaskRuntimeEngine {
   }
   directChanges(id: string) {
     if (!this.store.getTask(id)?.directRoot || !existsSync(this.directFile(id))) return;
-    const { edits, pending, verification } = direct.loadJournal(this.directFile(id));
+    const { edits, pending, verification, drafts = [] } = direct.loadJournal(this.directFile(id));
     const status = this.checkSummary(this.store.getTask(id)!);
     return {
       edits: pending ? [...edits, ...pending] : edits,
       interrupted: !!pending,
+      draftCount: drafts.length,
+      draftPaths: [...new Set(drafts.map(d => d.change.path))],
       verification:
         status === "已失效"
           ? "stale"
@@ -1097,6 +1099,7 @@ export class TaskRuntimeEngine {
       turnInstruction?: string;
       prompt: string;
       resumeSessionId?: string | null;
+      recoverCodexProposal?: boolean;
       permLevelOverride?: PermissionLevel;
       approvalPolicy?: ApprovalPolicy;
       idempotencyKey?: string;
@@ -1278,20 +1281,36 @@ export class TaskRuntimeEngine {
     };
     this.activeRuns.set(taskId, ctx);
 
+    const directRunAuthorized = () => {
+      const live = this.store.getTask(taskId);
+      const current = this.store.getProject(task.projectId!);
+      return current?.directAuthorized && current.rootPath === cwd &&
+        live?.activeRunId === run.id && live.leaseVersion === run.leaseVersion &&
+        this.activeRuns.get(taskId) === ctx && live.status === "running" && !ctx.stopRequested;
+    };
     let handle: ExecutorRunHandle;
     try {
+      const drafts = isDirect
+        ? direct.createDraftStream(this.directFile(taskId), run.id, () => !!directRunAuthorized())
+        : undefined;
+      const toolsSeen = new Set<string>();
+      const progress = (text: string) => this.store.publish({
+        taskId, runId: run.id, eventType: "run_progress", payload: { text, lease: run.leaseVersion },
+      });
+      let draftWarning = false;
       handle = await adapter.startRun({
         taskId,
         runId: run.id,
         cwd,
         directProposal: isDirect,
         images,
-        prompt: isDirect ? prompt+direct.editProtocol : prompt,
+        prompt: drafts ? prompt + drafts.prompt : prompt,
         modelId: resolvedWire.wireModelId,
         reasoningEffort: resolvedWire.wireEffort,
         permLevel: effectivePermLevel,
         approvalPolicy: effectiveApprovalPolicy,
-        resumeSessionId: isDirect ? undefined : opts.resumeSessionId,
+        resumeSessionId: isDirect && !(opts.recoverCodexProposal && adapter.id === "codex-exec")
+          ? undefined : opts.resumeSessionId,
         logFilePath,
         supplementIds: opts.fileQueueIds,
         onAdopted: (ids, reference) => this.store.recordAdoption(run.id, ids, reference),
@@ -1301,6 +1320,31 @@ export class TaskRuntimeEngine {
         },
         onStream: (ev) => {
           if (ctx.stopRequested || this.activeRuns.get(taskId) !== ctx) return;
+          if (drafts) {
+            // Proposal bytes and tool payloads never enter chat or the public delta stream.
+            if (ev.channel === "progress" || ev.channel === "tool_call") drafts.resetLine();
+            if (ev.channel === "text" && !deniedWrite) {
+              try {
+                const saved = drafts.push(String(ev.data.text ?? ""));
+                if (saved) progress(`已保存 ${saved} 个修改片段，尚未写入`);
+              } catch {
+                if (!draftWarning) progress("部分草稿无法保存，最终交付仍需完整校验");
+                draftWarning = true;
+              }
+            } else if (ev.channel === "tool_call" || ev.channel === "tool_update") {
+              const item = ev.data.item as {id?:string;type?:string} | undefined;
+              const kind = String(item?.type ?? ev.data.kind ?? ev.data.toolName ?? ev.data.type ?? "");
+              const id = String(ev.data.toolCallId ?? ev.data.itemId ?? item?.id ?? ev.data.id ?? kind);
+              if (!toolsSeen.has(id)) {
+                toolsSeen.add(id);
+                progress(/read|search|list/i.test(kind) ? "正在查阅项目文件" : "正在检查项目和修改范围");
+              }
+            } else if (ev.channel === "progress" && !toolsSeen.has("progress")) {
+              toolsSeen.add("progress");
+              progress("正在整理修改方案");
+            }
+            return;
+          }
           if (ev.channel === "tool_call" || ev.channel === "tool_update") {
             this.store.publish({
               taskId,
@@ -1525,13 +1569,14 @@ export class TaskRuntimeEngine {
         const candidate = analysis && reviewer && !rejected.length && !deniedWrite &&
           result.stopReason === "completed" ? result.reviewCandidate : undefined;
         const original = result.summary.trim() || candidate || "";
-        let answer = original;
+        let answer = isDirect ? "" : original;
         let writeBlocked = false;
         if (isDirect && stopEvidence.confirmed && result.stopReason === "completed" && !deniedWrite && !rejected.length) {
           try {
-            if (!this.store.getProject(task.projectId!)?.directAuthorized) throw Error("直接开发授权已撤销");
-            const applied = direct.deliverWithEvidence(this.directFile(taskId), original);
-            answer = applied.summary;
+            if (!directRunAuthorized()) throw Error("直接开发授权已撤销或本轮已失效，未写入文件");
+            const applied = direct.deliverWithEvidence(this.directFile(taskId), original, run.id);
+            answer = requiresEdit && !applied.changed
+              ? "本轮未写入修改，不能进入验收。" : applied.summary;
             changed = applied.changed;
           } catch (err) {
             writeBlocked = true;
@@ -1588,10 +1633,10 @@ export class TaskRuntimeEngine {
         } else {
           delivery.status = "complete";
         }
-        if (analysis && stopEvidence.confirmed && original && !deniedWrite) {
+        if (analysis && stopEvidence.confirmed && (isDirect ? answer && !writeBlocked : original) && !deniedWrite) {
           // Only archive the emitted text. Never resolve arbitrary paths in model output.
           try {
-            const content = original;
+            const content = isDirect ? answer : original;
             if (Buffer.byteLength(content) > 1024 * 1024) throw new Error("报告超过 1 MiB");
             const file = writeArtifactAtomic(join(this.artifactsDir, taskId, run.id + ".md"), content);
             delivery.artifactId = this.store.createArtifact({
@@ -2272,9 +2317,16 @@ export class TaskRuntimeEngine {
           }
         }
       }
+      // A legacy Codex timeout interrupted a read-only proposal before delivery.
+      // Keep the full handoff brief even if thread/resume falls back to a fresh thread.
+      const recoverProposal = !!freshTask.directRoot && freshTask.status === "paused" &&
+        prevRun?.executorId === "codex-exec" && prevRun.cwd === freshTask.directRoot &&
+        prevRun.stopState === "stop_confirmed" && prevRun.leaseVersion === freshTask.leaseVersion &&
+        /^Codex app-server turn timed out after \d+ms$/.test(prevRun.errorMessage ?? "") &&
+        !resolvedInstruction && !resolvedModelOverride && !opts.attachments?.length;
       const canResumeNative =
         !drifted &&
-        !freshTask.directRoot &&
+        (!freshTask.directRoot || recoverProposal) &&
         !opts.forceFreshSession &&
         !opts.approvalPolicy &&
         !workspaceChanged &&
@@ -2283,14 +2335,15 @@ export class TaskRuntimeEngine {
         prevRun?.executorId === targetExecutorId &&
         adapter.capabilities.sessionResume;
 
-      const prompt = canResumeNative
+      const prompt = canResumeNative && !recoverProposal
         ? [...this.contextLines(task), resolvedInstruction ?? "Continue the task from where you left off."].join(
             "\n\n",
           )
         : this.buildHandoffBrief(this.store.getTask(taskId)!, resolvedInstruction, drifted ? null : prevRun) +
-          (drifted ? "\n工作区已发生变化。重新读取当前磁盘文件，禁止依据旧结果作答。" : "");
+          (drifted ? "\n工作区已发生变化。重新读取当前磁盘文件，禁止依据旧结果作答。" : "") +
+          (recoverProposal ? "\n请重新读取当前磁盘文件，保留已有修改，重新验证。过期审批不代表授权。" : "");
 
-      if (!canResumeNative) {
+      if (!canResumeNative || recoverProposal) {
         const briefWrite = writeArtifactAtomic(
           join(this.artifactsDir, taskId, `handoff_brief_${Date.now()}.md`),
           prompt
@@ -2321,10 +2374,11 @@ export class TaskRuntimeEngine {
         turnInstruction: resolvedInstruction,
         attachments:opts.attachments,
         executorId: targetExecutorId,
-        modelId: resolvedModelOverride,
+        modelId: recoverProposal && canResumeNative ? prevRun?.modelId : resolvedModelOverride,
         reasoningEffort: resolvedEffortOverride,
         prompt,
         resumeSessionId: canResumeNative ? prevRun!.externalSessionId : null,
+        recoverCodexProposal: recoverProposal && canResumeNative,
         permLevelOverride: finalPermLevel,
         approvalPolicy: auth.effectiveApprovalPolicy,
         idempotencyKey: key,
