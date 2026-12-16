@@ -548,6 +548,7 @@ export function App() {
             scopeLabel,
             status: "pending",
             requestMeta: {
+              taskId: payload.taskId,
               referenceRunId: payload.referenceRunId,
               projectId: payload.projectId,
               forceNewTask: payload.forceNewTask,

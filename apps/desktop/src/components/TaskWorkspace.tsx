@@ -358,7 +358,9 @@ export function TaskWorkspace({
       const out=await client.appendTask(task.id,{...body,supplementId:retry.current.id});
       retry.current=null;
       uploads.reset();
-      if (out.queued) {
+      if (out.progressReply) {
+        setNotice({ tone: "sage", text: out.progressReply });
+      } else if (out.queued) {
         setNotice({ tone: "sage", text: out.task.status==="paused"?"已排队，恢复任务后执行。":"已排入下一轮，当前步骤完成后会自动按你的补充继续推进。" });
       } else if ((out.supersededQueuedCount ?? 0) > 0) {
         setNotice({

@@ -164,6 +164,9 @@ function write(
   }
 }
 export function deliver(file: string, raw: string) {
+  return deliverWithEvidence(file, raw).summary;
+}
+export function deliverWithEvidence(file: string, raw: string) {
   const state = loadJournal(file);
   check(state);
   if (raw.length > 2_000_000) throw Error("变更过大，请拆分任务");
@@ -190,6 +193,7 @@ export function deliver(file: string, raw: string) {
       throw Error("检测到外部编辑，停止写入 " + path);
     if (before !== content) edits.push({ path, before, after: content });
   }
+  if (!edits.length) return { summary: result.summary, changed: false };
   delete state.verification;
   state.pending = edits;
   (state.history ??= []).push({ kind: "write", edits });
@@ -202,7 +206,7 @@ export function deliver(file: string, raw: string) {
   }
   delete state.pending;
   persist(file, state);
-  return result.summary;
+  return { summary: result.summary, changed: edits.length > 0 };
 }
 export function undo(file: string) {
   const state = loadJournal(file);

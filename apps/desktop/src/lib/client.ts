@@ -343,6 +343,7 @@ export class HarnessApiClient {
   }
   appendTask(id: string, body: AppendTaskInput) {
     return this.request<{
+      progressReply?: string;
       task: Task;
       run: Run | null;
       queued: boolean;

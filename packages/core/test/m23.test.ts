@@ -207,3 +207,132 @@ for (const owner of ["baseline", "kernel", "rollback"])
       assert.equal(events[0].payload.owner, owner === "kernel" ? "kernel" : "baseline");
       assert.equal(events[0].payload.diverged, false);
     });
+
+test("P0 任务详情与主脑的进度追问不会打断、排队或改写需求", async (t) => {
+  const { rt, store, id, gate, starts, requests, stops } = await fixture(t);
+  gate.resolve();
+  requests[0].onStream({ channel: "progress", data: { text: "复验图片路由" } });
+  const before = store.coordination(id);
+  const router = new CommandRouter(rt);
+  for (const text of ["你现在在干嘛", "现在在做什么？", "进度怎么样"]) {
+    const result = await rt.appendInstruction(id, {
+      ...queue,
+      addAsConstraint: false,
+      mode: "interrupt",
+      text,
+      supplementId: text,
+    });
+    assert.match(result.progressReply, /复验图片路由/);
+    const reply = await router.handleCommand({ taskId: id, source: "assistant", text, idempotencyKey: text });
+    assert.equal(reply.action, "direct_reply");
+    assert.match(reply.reply, /复验图片路由/);
+  }
+  assert.deepEqual(store.coordination(id), before);
+  assert.equal(starts.length, 1);
+  assert.equal(stops(), 0);
+  await rt.pauseTask(id);
+  const out = await rt.appendInstruction(id, { ...queue, addAsConstraint: false, text: "你在干什么" });
+  assert.match(out.progressReply, /暂停/);
+  assert.equal(store.receipts(id).length, 0);
+  await rt.appendInstruction(id, { ...queue, text: "汇报进度，然后修复图片路由" });
+  assert.equal(store.receipts(id).length, 1);
+  await rt.handoffOrResumeTask(id, { forceFreshSession: true });
+  assert.match(starts.at(-1), /复验图片路由/);
+  assert.match(starts.at(-1), /然后修复图片路由/);
+});
+
+test("P0 重派绑定同项目原需求和验收反馈，取消的旧任务不作为完成结果", async (t) => {
+  const { rt, store, id, gate, starts } = await fixture(t);
+  gate.resolve();
+  const projectId = store.getTask(id).projectId;
+  await rt.cancelTask(id);
+  const old = await rt.createAndStartTask({ projectId, title: "分流问题", goal: "分流说明与实际模型不一致" });
+  await rt.appendInstruction(old.task.id, {
+    ...queue,
+    mode: "interrupt",
+    text: "验收发现图片回归，请补齐幂等测试",
+  });
+  await rt.cancelTask(old.task.id);
+  const router = new CommandRouter(rt);
+  const result = await router.handleCommand({
+    projectId,
+    source: "assistant",
+    text: "重新派发子任务完成分流bug的后续修复",
+    permLevel: "worktree_write",
+    idempotencyKey: "redispatch",
+  });
+  assert.equal(result.action, "task_created");
+  assert.match(store.getTask(result.task.id).dispatchContext.excerpt, /验收发现图片回归/);
+  assert.match(starts.at(-1), /分流说明与实际模型不一致/);
+  assert.doesNotMatch(starts.at(-1), /sample/);
+  assert.equal(store.getTask(old.task.id).status, "cancelled");
+});
+
+test("P0 多个分流任务须选择来源，跨项目及过期确认不得派发", async (t) => {
+  const { rt, store, id, gate, starts, base } = await fixture(t);
+  gate.resolve();
+  const projectId = store.getTask(id).projectId;
+  await rt.cancelTask(id);
+  const original = await rt.createAndStartTask({
+    projectId,
+    title: "分流问题",
+    goal: "分流说明不符",
+    autoStart: false,
+  });
+  await rt.createAndStartTask({ projectId, title: "分流回归", goal: "分流模型不符", autoStart: false });
+  const other = rt.registerProject({
+    rootPath: mkdtempSync(join(base, "repo-")),
+    name: "other",
+    scopePartition: "work",
+    defaultExecutorId: "agy-acp",
+  });
+  await rt.createAndStartTask({ projectId: other.id, title: "分流", goal: "其他项目", autoStart: false });
+  const router = new CommandRouter(rt);
+  const command = {
+    projectId,
+    text: "重新派发子任务完成分流bug的后续修复",
+    source: "assistant",
+    idempotencyKey: "choose",
+    permLevel: "worktree_write",
+  };
+  const preview = await router.handleCommand(command);
+  assert.equal(preview.action, "context_preview");
+  assert.equal(preview.sources.length, 2);
+  const contextSelection = preview.sources.find((s) => s.sourceId === "task:" + original.task.id);
+  assert.ok(contextSelection);
+  store.recordTaskSupplement(original.task.id, {
+    text: "补测图片",
+    mode: "interrupt",
+    queued: false,
+    addAsConstraint: false,
+  });
+  await assert.rejects(router.handleCommand({ ...command, contextSelection }), /失效/);
+  assert.equal(starts.length, 1);
+  const next = { ...command, idempotencyKey: "confirm", taskId: original.task.id, permLevel: undefined };
+  const selected = await router.handleCommand(next);
+  assert.equal(selected.action, "context_preview");
+  const res = await router.handleCommand({ ...next, contextSelection: selected.sources[0] });
+  assert.equal(res.action, "task_created");
+  assert.match(starts.at(-1), /补测图片/);
+  assert.doesNotMatch(starts.at(-1), /其他项目|分流模型不符/);
+});
+
+test("P0 暂停后跨会话恢复保留已送达补充及进度，忽略工具噪声", async (t) => {
+  const { rt, store, id, gate, requests, starts } = await fixture(t);
+  gate.resolve();
+  await rt.appendInstruction(id, { ...queue, addAsConstraint: false, text: "保留中文搜索" });
+  await rt.handoffOrResumeTask(id, {});
+  requests.at(-1).onStream({ channel: "progress", data: { text: "已定位搜索入口 token=sensitive" } });
+  for (let i = 0; i < 210; i++)
+    store.appendEvent({
+      taskId: id,
+      eventType: "run_progress",
+      payload: { text: "噪声", channel: "tool_update" },
+    });
+  await rt.pauseTask(id);
+  await rt.handoffOrResumeTask(id, { forceFreshSession: true });
+  assert.match(starts.at(-1), /已定位搜索入口/);
+  assert.match(starts.at(-1), /保留中文搜索/);
+  assert.doesNotMatch(starts.at(-1), /噪声|sensitive/);
+  assert.equal(store.listPendingSupplements(id).length, 0);
+});

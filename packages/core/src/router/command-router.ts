@@ -523,18 +523,24 @@ export class CommandRouter {
     const reqEpoch = this.getScopeEpoch(scopeKey);
 
     const text = anchors.cleanText;
+    const redispatch = input.source === "assistant" && !independentRequest(text) && !input.referenceRunId &&
+      /^(?:请|帮我|麻烦|你|给我|再|把|将|现在|先|\s)*(?:重新派发|重新分派|重派|重新派个|重新派一个|重新指派)/.test(text) &&
+      !detectControlIntent(text);
+    let attachmentExecutor: string | undefined;
     if(input.attachments?.length) {
       if(forbidsDispatch(input.text)||input.constraints?.some(forbidsDispatch)||input.controlAction||detectControlIntent(text))
         throw Error("附件需要派发给执行器，请单独发送控制或不派发指令。");
       if(input.projectId && resolvedProject?.id!==input.projectId) throw Error("请切换到目标项目后再发送附件");
       checkFiles(input.attachments,explicitExecutorId);
-      if(!explicitTaskId){
+      if(!explicitTaskId || redispatch){
         const chosen=explicitExecutorId ?? (resolvedProject?.autoRouteEnabled===false?resolvedProject.defaultExecutorId:undefined) ?? ["agy-acp","codex-exec"].find(id=>{
           const config=this.runtime.store.getExecutorConfig(id);
           return config?.enabled && this.runtime.registry.get(id) && (!config.cooldownUntil || Date.parse(config.cooldownUntil)<=Date.now());
         });
         if(!chosen)throw Error("请启用 AGY 或 Codex 后再发送附件");
-        return this.dispatchNewSubagent(input,text,resolvedProject?.id??null,chosen,deriveReadableTitle(text),scopeKey,reqEpoch);
+        if (!redispatch)
+          return this.dispatchNewSubagent(input,text,resolvedProject?.id??null,chosen,deriveReadableTitle(text),scopeKey,reqEpoch);
+        attachmentExecutor = chosen;
       }
     }
     if (
@@ -577,10 +583,10 @@ export class CommandRouter {
       return res;
     }
     const manualPreview = /(?:先|让我|我要|请)(?:看|确认|预览)(?:一下)?派发内容/.test(text);
-    const references = referencesHistory(text) || (!independentRequest(text) && requestsResult.test(text));
+    const references = redispatch || referencesHistory(text) || (!independentRequest(text) && requestsResult.test(text));
     const explanation = /怎么|为什么|如何|是什么|什么意思|区别|建议|[?？]$/.test(text) &&
       !/^(?:请|帮我|麻烦).{0,4}(?:修改|修复|实现|开发)/.test(text);
-    const conversational = input.source === "assistant" && !explicitDispatch && !explicitTaskId &&
+    const conversational = input.source === "assistant" && !redispatch && !explicitDispatch && !explicitTaskId &&
       !input.forceNewTask && !input.contextSelection && !input.referenceRunId && !manualPreview &&
       !detectControlIntent(text) && references &&
       (explanation || !/(?:实现|开发|修复|改动|修改|写入|保存|生成文件|出.{0,5}分析文档|执行一下|实施一下)/.test(text.replace(/(?:整改|修复|开发|实施)方案/g, "")));
@@ -630,7 +636,7 @@ export class CommandRouter {
     // 1. Explicit control intent fast-path (pause / resume / cancel) — scoped to active project when provided
     // U06: Respect forceNewTask so explicit "dispatch as new task" can never loop back into control disambiguation
     const control = input.forceNewTask ? null : detectControlIntent(anchors.cleanText);
-    if ((input.contextSelection || input.referenceRunId) && (input.source !== "assistant" || control || explicitTaskId || input.controlAction)) {
+    if ((input.contextSelection || input.referenceRunId) && (input.source !== "assistant" || control || (explicitTaskId && !redispatch) || input.controlAction)) {
       throw new Error("无效的上下文确认请求，请重新派发。");
     }
     if (control) {
@@ -689,7 +695,7 @@ export class CommandRouter {
     // 2. Explicit task supplement (from context pill, @tsk_xxx, or disambiguation click)
     // U04: Default to `queue` from Super Assistant so active runs are not interrupted and queued items are not silently wiped
     // M2-04: Reject/disambiguate cross-project target conflicts when scoped to a project
-    if (explicitTaskId) {
+    if (explicitTaskId && !redispatch) {
       const explicitTask = this.runtime.store.getTask(explicitTaskId);
       if (explicitTask && resolvedProject && explicitTask.projectId !== resolvedProject.id) {
         const scopeRec = this.resolveRecentSupplementTarget(resolvedProject.id);
@@ -774,7 +780,10 @@ export class CommandRouter {
         ...group[0], id: JSON.stringify(group.map(m => m.id)),
         inputText: group.slice().reverse().map(m => m.inputText).join("\n"),
       }] : messages;
-      const preview = buildContextPreview(useResult ? results : grouped, anchors.cleanText,
+      // Re-dispatch inherits user-authored requirements only, never a cancelled
+      // executor's answer. Resolve against the project, not the recent chat window.
+      const prior = redispatch && resolvedProject ? this.redispatchSources(resolvedProject.id, text, explicitTaskId) : [];
+      const preview = buildContextPreview(redispatch ? prior : useResult ? results : grouped, anchors.cleanText,
         this.previewSecret, binding);
       const trace = (stage:string) => {
         const idempotencyKey = this.previewKey(input.idempotencyKey,stage);
@@ -796,12 +805,12 @@ export class CommandRouter {
         } as const;
         const candidates = preview.sources.filter(s => !s.warning && s.excerpt.trim());
         const single = candidates.length === 1 ? candidates[0] : undefined;
-        const needsWrite = /写入|开发|实现|修改|修复|(?:生成|出|写).{0,5}文档/.test(text);
+        const needsWrite = redispatch || /写入|开发|实现|修改|修复|(?:生成|出|写).{0,5}文档/.test(text);
         const authorized = single && (!needsWrite || input.permLevel === "worktree_write");
-        if (!manualPreview && single && authorized && single.excerpt.length <= CONTEXT_LIMIT &&
+        if (!manualPreview && !prior[0]?.requiresChoice && single && authorized && single.excerpt.length <= CONTEXT_LIMIT &&
             (explicitDispatch || input.forceNewTask || input.referenceRunId || /实现|开发|修复|修改|执行|实施/.test(text))) {
           selection = {sourceId: single.sourceId, digest: single.digest, excerpt: single.excerpt};
-        } else if (!manualPreview && !input.referenceRunId && !needsWrite) {
+        } else if (!redispatch && !manualPreview && !input.referenceRunId && !needsWrite) {
           return {action: "direct_reply", deduplicated: false, executorId: "router", reply:
             candidates.length > 1 ? "你想处理哪一项？请说明主题或直接贴出内容。\n" +
               candidates.slice(0, 4).map(s => "• " + s.original.slice(0, 50)).join("\n") :
@@ -823,9 +832,9 @@ export class CommandRouter {
       };
       const title = deriveReadableTitle(anchors.cleanText + " · " + context.excerpt);
       return this.dispatchNewSubagent(input, source.objective, resolvedProject?.id ?? null,
-        explicitExecutorId, title, scopeKey, reqEpoch, undefined, context);
+        attachmentExecutor ?? explicitExecutorId, title, scopeKey, reqEpoch, undefined, context);
     };
-    if (input.contextSelection || input.referenceRunId || (input.source === "assistant" && (manualPreview || references))) {
+    if (redispatch || input.contextSelection || input.referenceRunId || (input.source === "assistant" && (manualPreview || references))) {
       return resolveContext();
     }
 
@@ -1218,6 +1227,23 @@ export class CommandRouter {
       reason: decision.reason,
       category: decision.category,
     };
+  }
+
+  private redispatchSources(projectId: string, text: string, taskId?: string) {
+    const topic = text.toLowerCase()
+      .replace(/重新派发|重新分派|重派|重新派个|重新派一个|重新指派|子任务|子代理|任务|完成|继续|后续|修复|整改|之前|刚才|上次|那个|这个|问题|bug|帮我|麻烦|请|把|的|[\s，。！、]/g, "");
+    const tasks = this.runtime.store.listTasks({projectId}).filter(t => !taskId || taskId === t.id);
+    const matched = tasks.filter(t => taskId || (t.title + " " + t.goal).toLowerCase().includes(topic));
+    // A request without a unique topic requires an explicit choice, even
+    // when there is only one unrelated task in scope.
+    return (matched.length ? matched : tasks).slice(0, 20).map(t => {
+      const feedback = this.runtime.store.taskFeedback(t.id)
+        .map(e => e.text).filter(s => s && !progressQuery(s));
+      const inputText = [...new Set([t.goal, t.dispatchContext?.excerpt, ...t.constraints, ...feedback])]
+        .filter(Boolean).join("\n");
+      return {id:"task:"+t.id, projectId, createdAt:t.updatedAt, inputText,
+        requiresChoice: (!topic && !taskId) || matched.length !== 1};
+    });
   }
 
   private async dispatchNewSubagent(

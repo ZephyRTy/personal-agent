@@ -421,3 +421,59 @@ for (const action of ["cancel", "pause", "revoke"])
     if (action !== "revoke")
       assert.equal(store.getTask(task.id)?.status, action === "pause" ? "paused" : "cancelled");
   });
+
+for (const mode of ["direct", "isolated"] as const)
+  test("P0 " + mode + " 空交付和无变化的重试不能进入验收", async (t) => {
+    const { root, temp } = fixture(t);
+    const store = new HarnessStore(join(temp, "db"));
+    t.after(() => store.close());
+    const registry = new ExecutorRegistry(),
+      mock = new AgyAcpAdapter();
+    let write = false;
+    mock.startRun = async (req) => {
+      if (write && mode === "isolated") writeFileSync(join(req.cwd, "page"), "fixed");
+      return {
+        done: Promise.resolve({
+          stopReason: "completed" as const,
+          summary:
+            mode === "direct"
+              ? JSON.stringify({ summary: "完成", files: write ? [{ path: "page", content: "fixed" }] : [] })
+              : "完成",
+        }),
+        requestCancel() {},
+        confirmStop: async () => ({
+          confirmed: true,
+          method: "already_exited" as const,
+          cancelSent: false,
+          confirmedAt: new Date().toISOString(),
+        }),
+      };
+    };
+    registry.register(mock);
+    const rt = new TaskRuntimeEngine({ dataDir: temp, store, registry });
+    const p = rt.registerProject({
+      name: "p",
+      rootPath: root,
+      scopePartition: "personal",
+      defaultExecutorId: mock.id,
+    });
+    rt.updateProject(p.id, { directAuthorized: true, postVerify: false });
+    const { task } = await rt.createAndStartTask({
+      projectId: p.id,
+      title: "修复",
+      goal: "重新派发子任务完成分流bug的后续修复",
+      deliveryMode: mode,
+    });
+    const status = async () => {
+      for (let i = 0; i < 100 && store.getTask(task.id)?.activeRunId; i++) await wait(20);
+      return store.getTask(task.id)?.status;
+    };
+    assert.equal(await status(), "failed");
+    assert.equal(store.listRunsByTask(task.id)[0].delivery?.status, "partial");
+    assert.equal(store.verificationHistory(task.id).length, 0);
+    write = true;
+    await rt.handoffOrResumeTask(task.id, {});
+    assert.equal(await status(), "ready_for_review");
+    await rt.handoffOrResumeTask(task.id, { additionalInstruction: "继续修复" });
+    assert.equal(await status(), "failed");
+  });

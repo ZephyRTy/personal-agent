@@ -101,6 +101,11 @@ class DeterministicMockAdapter implements ExecutorAdapter {
         return { stopReason: "completed", summary: "done" };
       }
 
+      if (req.prompt.includes("JWT 过期时间改成 7 天")) {
+        writeFileSync(join(req.cwd, "src/auth.ts"), "export const ttlDays = 7;\n");
+      } else if (req.prompt.includes("帮我重构登录鉴权") && !req.prompt.includes("不改代码")) {
+        writeFileSync(join(req.cwd, "src/auth.ts"), "export const ttlDays = 1;\n");
+      }
       // Standard file writer (match Goal line so truncated Task Title never shadows content)
       const m = req.prompt.match(/Goal:\s*WRITE:([^=\s]+)=([^\n]+)/) ?? req.prompt.match(/WRITE:([^=\s]+)=([^\n]+)/);
       if (m) {

@@ -34,6 +34,7 @@ export interface GlobalFeedEntry {
   result?: CommandRouteResult;
   error?: string;
   requestMeta?: {
+    taskId?: string;
     referenceRunId?: string;
     forceNewTask?: boolean;
     projectId?: string;
@@ -403,6 +404,7 @@ export function GlobalAssistantView({
                       <ContextPreview direct={entry.requestMeta?.deliveryMode==="direct"} preview={r} onCancel={() => onCancelPreview(entry.id)} onConfirm={contextSelection =>
                         onSubmitAssistant({
                           ...entry.requestMeta,
+                          attachments: entry.attachments,
                           text:entry.inputText, scopeLabel:entry.scopeLabel,
                           previewKey:entry.id, contextSelection,
                         })

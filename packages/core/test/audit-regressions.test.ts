@@ -1409,8 +1409,11 @@ test("Product Audit Regressions: U01, U02, U03, U04 & U06", async (t) => {
 
   // Finish initial run of runTask1 -> auto-drains queued supplements and MUST respect write access + codex-exec!
   const beforeDrainCount = observedRuns.length;
+  // A writable turn must make a real change before queued work can drain.
+  writeFileSync(join(runTask1.task.worktreePath!, "src/unaccepted.ts"), "export const login = 1;\n");
   activeRunResolvers.get(runTask1.run!.id)?.();
-  await new Promise((r) => setTimeout(r, 80));
+  for (let i = 0; i < 100 && observedRuns.length === beforeDrainCount; i++)
+    await new Promise((r) => setTimeout(r, 20));
   assert.ok(observedRuns.length > beforeDrainCount, "Queued supplements should auto-start next run");
   const drainedRun = observedRuns[observedRuns.length - 1];
   assert.equal(drainedRun.taskId, runTask1.task.id);
@@ -1418,6 +1421,7 @@ test("Product Audit Regressions: U01, U02, U03, U04 & U06", async (t) => {
   assert.equal(drainedRun.executorId, "codex-exec", "U01: explicit executorId MUST survive disambiguation & drain");
 
   // Finish remaining runs
+  writeFileSync(join(runTask1.task.worktreePath!, "src/unaccepted.ts"), "export const login = 2;\n");
   for (const resolve of activeRunResolvers.values()) resolve();
   await waitForStatus(store, runTask1.task.id, ["ready_for_review"]);
   await waitForStatus(store, runTask2.task.id, ["ready_for_review"]);

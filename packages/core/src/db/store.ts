@@ -319,6 +319,39 @@ export class HarnessStore {
     return rows.map(mapEvent);
   }
 
+  // Read user requirements independently of the rolling tool-event window.
+  taskFeedback(taskId: string) {
+    return this.db.prepare(`
+      SELECT e.seq, json_extract(e.payload_json,'$.text') AS text
+      FROM events e LEFT JOIN queued_supplements q
+        ON q.task_id=e.task_id AND q.id=json_extract(e.payload_json,'$.supplementId')
+      WHERE e.task_id=? AND e.event_type='task_supplemented'
+        AND (q.status IS NULL OR q.status='consumed')
+      ORDER BY e.seq`).all(taskId) as {seq:number; text:string}[];
+  }
+
+  interruptedContext(taskId: string) {
+    const boundary = this.db.prepare(`
+      SELECT MAX(seq) AS latest,
+        MAX(CASE WHEN json_extract(payload_json,'$.to')='ready_for_review' THEN seq END) AS completed
+      FROM events WHERE task_id=? AND (event_type='run_finished' OR
+        (event_type='task_state_changed' AND json_extract(payload_json,'$.reason')='daemon_restart_recovery'))
+    `).get(taskId) as { latest: number | null; completed: number | null };
+    if (boundary.latest === boundary.completed) return null;
+    const since = boundary.completed ?? 0;
+    const progress = this.db.prepare(`
+      SELECT json_extract(payload_json,'$.text') AS text FROM events
+      WHERE task_id=? AND seq>? AND event_type='run_progress'
+        AND json_extract(payload_json,'$.channel') IS NULL
+        AND json_type(payload_json,'$.text')='text'
+      ORDER BY seq DESC LIMIT 3
+    `).all(taskId, since) as {text:string}[];
+    return {
+      feedback: this.taskFeedback(taskId).filter(e => e.seq > since).map(e => e.text),
+      progress: progress.reverse().map(e => e.text),
+    };
+  }
+
   latestActivity(taskId: string, runId: string) {
     const row = this.db
       .prepare(
