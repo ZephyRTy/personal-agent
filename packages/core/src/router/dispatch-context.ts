@@ -67,29 +67,19 @@ function pickItems(text: string, original: string) {
 export function buildContextPreview(
   messages: (Pick<AssistantMessageRecord, 'id' | 'createdAt' | 'projectId' | 'inputText'> & { result?: AssistantMessageRecord['result'] })[],
   text: string,
-  readOnly: boolean,
   secret: Buffer,
   binding: string,
-  restricts: (text: string) => boolean,
 ): Preview {
   const planning =
     !(messages.some(m => !m.result) && resultWrite.test(text)) && planOnly.test(text) && !/实施并|并实现|并开发|并修改/.test(text);
   const objective = planning
     ? text +
-      "。请针对引用的问题逐项给出建议和验收方法。仅在回复中交付，不修改文件、不提交、不推送。"
+      "。请针对引用的问题逐项给出建议和验收方法。"
     : text;
   const sources = messages.map((m) => {
     const original = m.inputText.trim();
     const { excerpt, warning } = pickItems(text, original);
-    const permLevel: PermissionLevel =
-      readOnly ||
-      planning ||
-      (m.result ? restricts(original) : !resultWrite.test(text)) ||
-      (m.result?.action === "task_created" &&
-        m.result.task.permLevel === "read_only") ||
-      (m.result && !/实现|开发|修复|改动|修改|编写|写入|implement|fix/i.test(text))
-        ? "read_only"
-        : "worktree_write";
+    const permLevel: PermissionLevel = "worktree_write";
     const digest = createHmac("sha256", secret)
       .update(
         JSON.stringify([

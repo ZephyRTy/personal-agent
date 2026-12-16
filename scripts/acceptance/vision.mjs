@@ -54,7 +54,7 @@ console.log(
   run.errorMessage?.slice(0, 160),
 );
 assert.equal(run.stopState, "stop_confirmed");
-assert.equal(run.permLevel, "read_only");
+assert.equal(run.permLevel, "worktree_write");
 assert.equal(run.resultSummary?.match(/\d{5}/g)?.join(""), answer);
 console.log("PASS image-only evidence", id);
 store.close();

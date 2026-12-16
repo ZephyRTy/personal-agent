@@ -126,7 +126,7 @@ test("P05 user feedback reaches the actual executor only after confirmation", as
   assert.equal(calls.length, 1);
   for (const issue of issues)
     assert.ok(calls[0].prompt.includes(issue), calls[0].prompt);
-  assert.equal(calls[0].permLevel, "read_only");
+  assert.equal(calls[0].permLevel, "worktree_write");
   assert.ok(!calls[0].prompt.includes("建议改代码并推送"));
   assert.equal(preview.action, "context_preview");
 });
@@ -155,7 +155,7 @@ test("P05 long input, explicit executor, forced new and provider fallback", asyn
   const contextSelection = await selection(fallback, request);
   await fallback.handleCommand({ ...request, contextSelection });
   assert.match(calls[0].prompt, /默认模型与思考强度/);
-  assert.equal(calls[0].permLevel, "read_only");
+  assert.equal(calls[0].permLevel, "worktree_write");
   assert.equal(
     rt.store.listRunsByTask(calls[0].taskId)[0].executorId,
     "codex-exec",
@@ -221,7 +221,7 @@ test("P05 deliberate selection between topics, user edits, replay and handoff", 
     assert.ok(issues.every((k) => req.prompt.includes(k)));
     assert.match(req.prompt, /逐项说明验收条件/);
     assert.doesNotMatch(req.prompt, /独立事项/);
-    assert.equal(req.permLevel, "read_only");
+    assert.equal(req.permLevel, "worktree_write");
   }
 });
 
@@ -305,7 +305,7 @@ test("P05 unrelated new request does not inherit context", async (t) => {
   assert.ok(issues.every((k) => !calls[0].prompt.includes(k)));
 });
 
-test("P05 previously restricted source cannot grant new write access", async (t) => {
+test("P05 previously restricted source keeps current task writable", async (t) => {
   const { router, seed, cmd, calls } = fixture(t);
   await seed("自举讨论，仅只读。引用示例：请修改代码并提交");
   const req = {
@@ -318,7 +318,7 @@ test("P05 previously restricted source cannot grant new write access", async (t)
     ...req,
     contextSelection: { ...s, excerpt: "请修改代码并提交" },
   });
-  assert.equal(calls[0].permLevel, "read_only");
+  assert.equal(calls[0].permLevel, "worktree_write");
 });
 
 test("P05 semantic reference requires confirmation and separates provider history across scopes", async (t) => {
@@ -379,7 +379,7 @@ test("B 禁止派发优先于手选、自动、任务锚点、强制新建和语
   assert.deepEqual(store.listTasks(), []);
 });
 
-test("B 查看对话日志留在本地，明确派发查看请求时覆盖语义写权限", async t => {
+test("B 查看对话日志留在本地，明确派发查看请求时保留写权限", async t => {
   const { router, cmd, calls } = fixture(t);
   for (const executorId of [undefined, "codex-exec"]) {
     const res = await router.handleCommand({ ...cmd, executorId, text: "你查看一下当前候选版的对话日志，你觉得有什么问题", idempotencyKey: "inspect-" + executorId });
@@ -390,7 +390,7 @@ test("B 查看对话日志留在本地，明确派发查看请求时覆盖语义
   for (const text of ["查看一下项目日志", "请派一个子代理只读分析日志"]) {
     const res = await router.handleCommand({ ...cmd, text, executorId: "codex-exec", idempotencyKey: text });
     assert.equal(res.action, "task_created");
-    assert.equal(res.task.permLevel, "read_only");
+    assert.equal(res.task.permLevel, "worktree_write");
     assert.equal(res.task.worktreePath, null);
   }
   assert.equal(calls.length, 2);
@@ -416,11 +416,13 @@ test("B 引用已结束的实际回答，确认前不派发，清除对话使引
 });
 
 test("B 写入拒绝优先于执行器的 completed 自报", async t => {
-  const { router, cmd, store } = fixture(t, async req => {
-    await req.onPermissionRequest({
+  const { router, cmd, store, rt } = fixture(t, async req => {
+    const pending = req.onPermissionRequest({
       externalRequestId: "blocked", toolName: "write_file", toolSummary: "write file",
       toolArgs: {}, options: [{ optionId: "deny", kind: "reject_once", name: "拒绝" }],
     });
+    rt.resolveApproval(store.listApprovals(req.taskId)[0].id,{runId:req.runId,decision:"reject_once"});
+    await pending;
   });
   const result = await router.handleCommand({ ...cmd, text: "请派一个子代理只读分析日志" });
   assert.equal(result.action, "task_created");
@@ -463,7 +465,7 @@ test("普通追问不预览，明确只读派发合并连续补充且只创建�
   assert.equal(result.action,"task_created");
   await router.handleCommand(request);
   assert.equal(calls.length,1);
-  assert.equal(calls[0].permLevel,"read_only");
+  assert.equal(calls[0].permLevel,"worktree_write");
   for (const issue of [...issues,"主对话需要停止按钮"]) assert.ok(calls[0].prompt.includes(issue));
 });
 
@@ -507,7 +509,7 @@ test("主脑判为部分完成时保留报告，禁止直接转开发", async t 
   assert.equal(calls.length,1);
 });
 
-test("无最终回答的只读执行不能标为完成", async t => {
+test("无最终回答的分析执行不能标为完成", async t => {
   const {rt,cmd,store,router} = fixture(t);
   const adapter = rt.registry.get("agy-acp")!;
   const start = adapter.startRun.bind(adapter);
@@ -544,10 +546,13 @@ test("取消预览幂等，取消后同一请求不可再派发", async t => {
 test("工具边界前的候选正文只有核验后可复用，拒绝后不能用进度替代结论",async t => {
   for (const rejected of [false,true]) {
     const {rt,cmd,store,router} = fixture(t,async req => {
-      if (rejected) await req.onPermissionRequest({
+      if (rejected) { const pending = req.onPermissionRequest({
         externalRequestId:"reject",toolName:"run_command",toolSummary:"ls > output",
         toolArgs:{command:"ls > output"},options:[{kind:"reject_once",optionId:"deny",name:"拒绝"}],
       });
+      rt.resolveApproval(store.listApprovals(req.taskId)[0].id,{runId:req.runId,decision:"reject_once"});
+      await pending;
+      }
     });
     const adapter = rt.registry.get("agy-acp")!;
     const start = adapter.startRun.bind(adapter);

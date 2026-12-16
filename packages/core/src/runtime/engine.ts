@@ -10,7 +10,6 @@ import {
   detectExecutorDirective,
   evaluateApprovalByPolicy,
   narrowApprovalPolicy,
-  narrowPermissionLevel,
   resolveEffectiveApprovalPolicy,
   WRITE_TOOL_NAME_PATTERN,
   resolveWireModelAndEffort,
@@ -128,6 +127,16 @@ export function detectReadOnlyConstraint(text: string): boolean {
   return /(不要改代码|先别改代码|别改代码|不改代码|别动代码|不要修改|别修改|不修改文件|先出方案|只出方案|支出方案|先给方案|只给方案|只分析|只看代码|只做分析|只读|don't modify|do not modify|no code changes|read[\s-]?only)/.test(
     t
   );
+}
+
+export function isAnalysisRequest(text: string): boolean {
+  if (detectReadOnlyConstraint(text)) return true;
+  const t = text.trim().toLowerCase();
+  const analysis = /(查看|查阅|检查|看一下|解释|总结|分析|看下|看看|梳理|评估|调研|拆解需求|评审|审计|审查|复核|出方案|规划方案|\baudit\b)/.test(t);
+  const hasWriteIntent = /(修改|修复|实现|编写|新增|重构|写一个|开发|(?:出|写|生成|保存).{0,6}文档|改一下|补齐|加一个|删除|fix|implement|refactor|write:)/.test(
+    t
+  );
+  return analysis && !hasWriteIntent;
 }
 
 
@@ -469,9 +478,8 @@ export class TaskRuntimeEngine {
 
   /**
    * S1 + S2 + S3: Single source of truth for effective next-run permission level and approval policy.
-   * Shared by BOTH `previewHandoffBrief` and `handoffOrResumeTask` so preview and dispatch never diverge,
-   * queued `read_only` / `strict` restrictions are never widened, and old queued `full_auto` never reverts
-   * a later tightened task policy.
+   * Shared by BOTH `previewHandoffBrief` and `handoffOrResumeTask` so preview and dispatch never diverge.
+   * Queued approval policies still apply independently of workspace permissions.
    */
   private resolveNextRunAuthorization(
     task: Task,
@@ -487,10 +495,7 @@ export class TaskRuntimeEngine {
     effectiveApprovalPolicy: ApprovalPolicy;
     shouldTightenTaskPolicy: boolean;
   } {
-    const basePerm = narrowPermissionLevel(task.permLevel, opts.permLevelOverride);
-    const queuedRequiresReadOnly =
-      opts.willConsumePending && pending.some((p) => p.permLevelOverride === "read_only");
-    const effectivePermLevel: PermissionLevel = queuedRequiresReadOnly ? "read_only" : basePerm;
+    const effectivePermLevel = "worktree_write";
 
     const queuedPolicies = opts.willConsumePending ? pending.map((p) => p.approvalPolicy) : [];
     const mergedPolicy = opts.approvalPolicy
@@ -626,7 +631,7 @@ export class TaskRuntimeEngine {
       if (activeCtx.permLevel !== "worktree_write") continue;
       if (canonicalizeDirPath(activeCtx.cwd) === targetReal) {
         throw new Error(
-          `目录写互斥冲突（不支持多任务并发写入）：任务 ${activeCtx.taskId} 正在写入同一真实目录，请等待其完成或切换为只读分析。`
+          `目录写互斥冲突（不支持多任务并发写入）：任务 ${activeCtx.taskId} 正在写入同一真实目录，请等待其完成。`
         );
       }
     }
@@ -642,7 +647,7 @@ export class TaskRuntimeEngine {
       if (!otherCwd) continue;
       if (canonicalizeDirPath(otherCwd) === targetReal) {
         throw new Error(
-          `目录写互斥冲突（不支持多任务并发写入）：任务 ${persisted.taskId}（run ${persisted.id}, stop_state='${persisted.stopState}'）在同一真实目录存在尚未确认停止的写入运行，请先确认其进程退出后再派发可写任务（或改用只读分析）。`
+          `目录写互斥冲突（不支持多任务并发写入）：任务 ${persisted.taskId}（run ${persisted.id}, stop_state='${persisted.stopState}'）在同一真实目录存在尚未确认停止的写入运行，请先确认其进程退出后再派发可写任务。`
         );
       }
     }
@@ -694,9 +699,7 @@ export class TaskRuntimeEngine {
 
   registerProject(input: CreateProjectInput): Project {
     const gitInfo = inspectGitRepo(input.rootPath);
-    // U03: Non-Git directories cannot use worktree isolation, so default to read_only unless explicitly opted in
-    const resolvedDefaultPerm: PermissionLevel =
-      input.defaultPermLevel ?? (gitInfo.isGitRepo ? "worktree_write" : "read_only");
+    const resolvedDefaultPerm = "worktree_write";
     const resolvedApprovalPolicy = resolveEffectiveApprovalPolicy({
       requested: input.defaultApprovalPolicy ?? (gitInfo.isGitRepo ? "on_request" : "strict"),
       isGitRepo: gitInfo.isGitRepo,
@@ -722,7 +725,7 @@ export class TaskRuntimeEngine {
         );
       }
     }
-    return this.store.updateProject(projectId, patch);
+    return this.store.updateProject(projectId, { ...patch, defaultPermLevel: "worktree_write" });
   }
 
   updateTaskApprovalPolicy(taskId: string, policy: ApprovalPolicy): Task {
@@ -899,8 +902,8 @@ export class TaskRuntimeEngine {
     autoStart?: boolean;
   }): Promise<{ deduplicated: boolean; task: Task; run: Run | null }> {
     const project = input.projectId ? this.store.getProject(input.projectId) : null;
-    const permLevel =
-      input.permLevel ?? project?.defaultPermLevel ?? (project?.isGitRepo ? "worktree_write" : "read_only");
+    if (!project) throw Error("未绑定本地项目目录，请先选择具体项目。");
+    const permLevel = "worktree_write";
     const executorId = input.executorId ?? project?.defaultExecutorId ?? "agy-acp";
     const approvalPolicy = resolveEffectiveApprovalPolicy({
       requested: input.approvalPolicy,
@@ -917,7 +920,7 @@ export class TaskRuntimeEngine {
       if(input.attachments.some(f=>f.mime!=="text/plain")&&catalog?.models.find(m=>selected?m.id===selected:m.isDefault)?.acceptsImages===false)
         throw Error("所选模型不支持图片，请切换支持视觉输入的模型");
     }
-    const useDirect = permLevel==="worktree_write" && (input.deliveryMode ?? project?.defaultDeliveryMode)==="direct";
+    const useDirect = (input.deliveryMode ?? project?.defaultDeliveryMode)==="direct";
     if (useDirect && (!project?.directAuthorized || !project.isGitRepo || !["agy-acp","codex-exec"].includes(executorId)))
       throw Error("直接开发需要项目明确授权并使用 AGY 或 Codex");
     const binding=useDirect ? direct.identity(project!.rootPath) : undefined;
@@ -965,7 +968,7 @@ export class TaskRuntimeEngine {
     let task = created.task;
 
     // F03: Provision isolated Git Worktree when writing to a Git repo
-    if (!task.directRoot && project && project.isGitRepo && permLevel === "worktree_write") {
+    if (!task.directRoot && project && project.isGitRepo) {
       const wt = this.worktrees.createWorktree(project.rootPath, project.id, task.id);
       task = this.store.assignWorktree(task.id, wt);
     }
@@ -1016,6 +1019,7 @@ export class TaskRuntimeEngine {
       reasoningEffort?: string | null;
       attachments?:Attachment[];
       fileQueueIds?:string[];
+      turnInstruction?: string;
       prompt: string;
       resumeSessionId?: string | null;
       permLevelOverride?: PermissionLevel;
@@ -1024,7 +1028,7 @@ export class TaskRuntimeEngine {
       requestFingerprint?: string;
     }
   ): Promise<Run> {
-    const task = this.store.getTask(taskId);
+    let task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     const adapter = this.registry.get(opts.executorId);
     if (!adapter) throw new Error(`Unknown executor: ${opts.executorId}`);
@@ -1032,10 +1036,9 @@ export class TaskRuntimeEngine {
     // CR-02: Never dispatch while an active or unconfirmed-stop run exists
     this.assertNoUnconfirmedRun(taskId, "dispatch");
 
-    // B03: Task permission acts as strict ceiling; individual runs can narrow (e.g. read_only review step)
-    const effectivePermLevel = narrowPermissionLevel(task.permLevel, opts.permLevelOverride);
+    const effectivePermLevel = "worktree_write";
 
-    if (effectivePermLevel === "worktree_write" && !adapter.capabilities.worktreeWrite) {
+    if (!adapter.capabilities.worktreeWrite) {
       throw new Error(
         `Executor '${adapter.id}' does not declare worktreeWrite capability (cannot run writable step on task ${taskId})`
       );
@@ -1043,9 +1046,20 @@ export class TaskRuntimeEngine {
 
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
 
+    // Upgrade legacy analysis tasks only on their next dispatch, preserving historical runs.
+    if (task.permLevel === "read_only") {
+      if (!project || ["archived","cancelled"].includes(task.status)) throw Error("任务缺少可用的项目工作区");
+      const binding = project.isGitRepo && project.defaultDeliveryMode === "direct" && project.directAuthorized
+        ? direct.identity(project.rootPath) : undefined;
+      if (project.isGitRepo && !binding && !task.worktreePath) {
+        this.store.assignWorktree(task.id, this.worktrees.createWorktree(project.rootPath, project.id, task.id));
+      }
+      task = this.store.upgradeTaskWorkspace(taskId, binding);
+    }
+
     // CR-01 + WP-05 (D3): Hard Fail-Closed Isolation Guard — Git writable tasks MUST hold a valid isolated worktree
     // on its assigned task branch, and NEVER fall back to mutating the user's main project root directory!
-    const isDirect=!!task.directRoot && effectivePermLevel==="worktree_write";
+    const isDirect=!!task.directRoot;
     if (task.directRoot) {
       if (!project?.isGitRepo || project.rootPath!==task.directRoot || ["archived","cancelled"].includes(task.status))
         throw Error("直接开发工作区不可用");
@@ -1056,7 +1070,7 @@ export class TaskRuntimeEngine {
         this.assertNoDirectoryWriteConflict(task.directRoot,taskId);
         direct.baseline(this.directFile(taskId),base);
       }
-    } else if (project?.isGitRepo && effectivePermLevel === "worktree_write") {
+    } else if (project?.isGitRepo) {
       if (!task.worktreePath || !existsSync(task.worktreePath)) {
         throw new Error(
           `Refusing writable dispatch on task ${taskId}: Git project task has no valid isolated worktree (archived or cleaned tasks cannot write directly to main repo root)`
@@ -1074,7 +1088,7 @@ export class TaskRuntimeEngine {
 
     // WP-05 (D10): Re-inspect plain directories before writable dispatch — if the directory was initialized
     // as a Git repository after registration, refuse silently writing directly into the Git repo root!
-    if (project && !project.isGitRepo && effectivePermLevel === "worktree_write") {
+    if (project && !project.isGitRepo) {
       const liveGit = inspectGitRepo(project.rootPath);
       if (liveGit.isGitRepo) {
         throw new Error(
@@ -1084,18 +1098,16 @@ export class TaskRuntimeEngine {
     }
 
     // U03 / U09: Never allow writable execution without a bound project (never fall back to process.cwd()!)
-    if (!project && !task.worktreePath && effectivePermLevel === "worktree_write") {
+    if (!project && !task.worktreePath) {
       throw new Error(
         `未绑定本地项目目录，拒绝执行可写任务（task ${taskId}）。请先选择具体项目后再派发代码改动任务。`
       );
     }
 
-    const cwd = task.worktreePath ?? project?.rootPath ?? this.scratchReadOnlyDir;
+    const cwd = task.worktreePath ?? project!.rootPath;
 
     // U03 / PRD F3.2 / M2-02: Real-path directory write mutual exclusion (memory + SQLite persisted unconfirmed runs)
-    if (effectivePermLevel === "worktree_write") {
-      this.assertNoDirectoryWriteConflict(cwd, taskId);
-    }
+    this.assertNoDirectoryWriteConflict(cwd, taskId);
 
     const execCfg = this.store.getExecutorConfig(adapter.id);
     if (execCfg && !execCfg.enabled) {
@@ -1378,11 +1390,12 @@ export class TaskRuntimeEngine {
         const delivery: NonNullable<Run["delivery"]> = {
           status: "unverified", upstream: result.upstreamReason ?? result.stopReason, reviewed: false,
         };
-        const readOnly = effectivePermLevel === "read_only";
+        // Review answer delivery independently of write access.
+        const analysis = isAnalysisRequest(opts.turnInstruction ?? task.goal);
         const reviewer = this.reviewAnswer;
         // A terminal tool notification can follow AGY's answer. Only the reviewer may
         // promote this candidate. A denied operation or missing final answer stays blocked.
-        const candidate = readOnly && reviewer && !rejected.length && !deniedWrite &&
+        const candidate = analysis && reviewer && !rejected.length && !deniedWrite &&
           result.stopReason === "completed" ? result.reviewCandidate : undefined;
         const original = result.summary.trim() || candidate || "";
         let answer = original;
@@ -1407,7 +1420,7 @@ export class TaskRuntimeEngine {
             "操作被拒后未取得完整结论，请检查任务详情。";
         } else if (result.stopReason !== "completed" || !stopEvidence.confirmed || !answer) {
           delivery.reason = result.errorMessage || "未收到可核验的最终答复。";
-        } else if (readOnly && reviewer) {
+        } else if (analysis && reviewer) {
           ctx.reviewController = new AbortController();
           const signal = AbortSignal.any([ctx.reviewController.signal, AbortSignal.timeout(45000)]);
           // Generated titles may truncate the question, and initial prompts can repeat
@@ -1427,15 +1440,15 @@ export class TaskRuntimeEngine {
             if (!review.complete) delivery.reason = "仅部分完成，仍有内容待核实。";
             answer = review.answer;
           }
-        } else if (readOnly && rejected.length) {
+        } else if (analysis && rejected.length) {
           delivery.status = "blocked";
           delivery.reason = "操作被拒，尚未核实是否已取得完整结论。";
-        } else if (readOnly) {
+        } else if (analysis) {
           delivery.reason = "未配置主脑核验，请在任务详情查看原始回答。";
         } else {
           delivery.status = "complete";
         }
-        if (readOnly && stopEvidence.confirmed && original && !deniedWrite) {
+        if (analysis && stopEvidence.confirmed && original && !deniedWrite) {
           // Only archive the emitted text. Never resolve arbitrary paths in model output.
           try {
             const content = original;
@@ -1458,7 +1471,7 @@ export class TaskRuntimeEngine {
 
         // Embedded runtimes without a brain retain the existing review queue, but
         // "unverified" is never projected as an answer or accepted as a result source.
-        const incomplete = readOnly && delivery.status !== "complete" &&
+        const incomplete = analysis && delivery.status !== "complete" &&
           (Boolean(reviewer) || !answer || rejected.length > 0);
         let nextStatus: TaskStatus;
         if (!stopEvidence.confirmed) {
@@ -1724,25 +1737,22 @@ export class TaskRuntimeEngine {
       const target=opts.executorId ?? detectExecutorDirective(opts.text) ?? this.store.listRunsByTask(taskId)[0]?.executorId;
       checkFiles(combine(this.store.taskFiles(taskId,"all"),opts.attachments),target);
     }
-    const inferredReadOnly = detectReadOnlyConstraint(opts.text);
     const executorId = opts.executorId ?? detectExecutorDirective(opts.text);
-    const effectivePermOverride = opts.permLevelOverride ?? (inferredReadOnly ? "read_only" : undefined);
-    // Validate permission ceiling before mutating state (B03)
-    narrowPermissionLevel(task.permLevel, effectivePermOverride);
+    const effectivePermOverride: PermissionLevel = "worktree_write";
 
     const isRunning = this.activeRuns.has(taskId);
     const existingPending = this.store.listPendingSupplements(taskId);
     // WP-03 (B5): In `queue` mode, preserve existing queued instructions & constraints when running OR paused with pending queue
     const shouldQueue =
       opts.mode === "queue" && (isRunning || (task.status === "paused" && existingPending.length > 0));
-    const addAsConstraint = Boolean(opts.addAsConstraint || inferredReadOnly);
+    const addAsConstraint = Boolean(opts.addAsConstraint || detectReadOnlyConstraint(opts.text));
 
     this.store.recordTaskSupplement(taskId, {
       text: opts.text,
       mode: opts.mode,
       queued: shouldQueue,
       addAsConstraint,
-      permLevelOverride: effectivePermOverride ?? null,
+      permLevelOverride: effectivePermOverride,
       executorId: executorId ?? null,
     });
 
@@ -1913,8 +1923,6 @@ export class TaskRuntimeEngine {
         throw new Error(`Cannot handoff/resume task ${taskId} while independent verification is running`);
       }
 
-      // Validate permission ceiling before stopping or dispatching (B03)
-      narrowPermissionLevel(task.permLevel, opts.permLevelOverride);
 
       // WP-04 (B3): Preflight target executor existence, enabled status, cooldown, capability, and concurrency
       // BEFORE pausing the active run so an invalid/unavailable target leaves the original run untouched!
@@ -2008,11 +2016,11 @@ export class TaskRuntimeEngine {
 
       // B03 + R1 + S1 + S2: Re-evaluate session reuse when permission scope narrows, policy changes, or fresh session requested.
       const finalPermLevel = auth.effectivePermLevel;
-      const permissionNarrowed = finalPermLevel !== freshTask.permLevel;
-      const policyChanged = auth.effectiveApprovalPolicy !== freshTask.approvalPolicy;
+      const workspaceChanged = finalPermLevel !== freshTask.permLevel || prevRun?.permLevel !== finalPermLevel;
+      const policyChanged = auth.effectiveApprovalPolicy !== task.approvalPolicy || auth.effectiveApprovalPolicy !== freshTask.approvalPolicy;
       const canResumeNative =
-        !opts.forceFreshSession &&
-        !permissionNarrowed &&
+        !opts.forceFreshSession && !opts.approvalPolicy &&
+        !workspaceChanged &&
         !policyChanged &&
         Boolean(prevRun?.externalSessionId) &&
         prevRun?.executorId === targetExecutorId &&
@@ -2040,13 +2048,14 @@ export class TaskRuntimeEngine {
             toExecutor: targetExecutorId,
             effectivePermLevel: finalPermLevel,
             effectiveApprovalPolicy: auth.effectiveApprovalPolicy,
-            forceFreshSession: Boolean(opts.forceFreshSession || permissionNarrowed || policyChanged),
+            forceFreshSession: Boolean(opts.forceFreshSession || opts.approvalPolicy || workspaceChanged || policyChanged),
           },
         });
       }
 
       const run = await this.dispatchRun(taskId, {
         fileQueueIds: pendingIdsToConsume,
+        turnInstruction: resolvedInstruction,
         attachments:opts.attachments,
         executorId: targetExecutorId,
         modelId: resolvedModelOverride,
@@ -2580,7 +2589,7 @@ export class TaskRuntimeEngine {
       }
     }
     if (task.constraints.length > 0) {
-      lines.push("Constraints (MUST preserve):\n" + task.constraints.map((c) => `- ${c}`).join("\n"));
+      lines.push("Constraints (preserve unless the user explicitly revises them in the latest instruction):\n" + task.constraints.map((c) => `- ${c}`).join("\n"));
     }
     if (task.completedItems.length > 0) {
       lines.push("Completed Items:\n" + task.completedItems.map((c) => `- ${c}`).join("\n"));

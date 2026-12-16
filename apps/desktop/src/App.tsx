@@ -76,7 +76,6 @@ export function App() {
 
   const [assistantFeed, setAssistantFeed] = useState<GlobalFeedEntry[]>([]);
   const [assistantDraftByScope, setAssistantDraftByScope] = useState<Record<string, string>>({});
-  const [assistantReadOnlyByScope, setAssistantReadOnlyByScope] = useState<Record<string, boolean>>({});
   const [assistantExecutorByScope, setAssistantExecutorByScope] = useState<Record<string, string>>({});
   const [assistantModelByScope, setAssistantModelByScope] = useState<Record<string, string>>({});
   const [assistantEffortByScope, setAssistantEffortByScope] = useState<Record<string, string>>({});
@@ -341,7 +340,6 @@ export function App() {
     }
 
     const name = picked.split("/").filter(Boolean).pop() ?? "project";
-    // U03: Do not force worktree_write on unknown directories; Core defaults Git -> worktree_write, non-Git -> read_only
     const created = await client.createProject({
       name,
       rootPath: picked,
@@ -365,7 +363,7 @@ export function App() {
           }
         : {
             tone: "amber",
-            text: `已添加普通目录「${created.project.name}」（非 Git 仓库）：默认仅只读分析，不会改动原目录文件；如需直接修改原目录，可在「设置」中显式开启。`,
+            text: `已添加普通目录「${created.project.name}」（非 Git 仓库）：任务将直接在该目录内工作，同一时间仅允许一个任务写入。`,
           }
     );
     await refreshAll(client, null);
@@ -685,10 +683,6 @@ export function App() {
             draft={assistantDraftByScope[assistantScopeKey] ?? ""}
             onChangeDraft={(val) =>
               setAssistantDraftByScope((prev) => ({ ...prev, [assistantScopeKey]: val }))
-            }
-            readOnlyMode={assistantReadOnlyByScope[assistantScopeKey] ?? false}
-            onChangeReadOnlyMode={(val) =>
-              setAssistantReadOnlyByScope((prev) => ({ ...prev, [assistantScopeKey]: val }))
             }
             executorId={assistantExecutorByScope[assistantScopeKey] ?? ""}
             modelId={assistantModelByScope[assistantScopeKey] ?? ""}

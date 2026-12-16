@@ -124,7 +124,6 @@ export function KanbanBoardView({
                                 {friendlyStatusLabel(t.status, t.latestResult?.delivery)}
                               </span>
                               {hint && <span>· {hint}</span>}
-                              {t.permLevel === "read_only" && <span>· 只读分析</span>}
                               {t.targetBranch && <span className="kanban-card-meta-branch">· {t.targetBranch}</span>}
                             </div>
                           </button>

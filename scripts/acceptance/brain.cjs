@@ -18,7 +18,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
   if (params.prompt.some(p=>p.type==="image")) {
     if (!params.prompt.some(p=>p.mimeType==="image/png" && p.data.startsWith("iVBOR"))) process.exit(8);
     send({method:"session/update",params:{sessionId:"fixture",update:{
-      sessionUpdate:"agent_message_chunk",content:{text:"[FINAL]\nVISION_OK"}
+      sessionUpdate:"agent_message_chunk",content:{text:text.includes("由宿主写入") ? JSON.stringify({summary:"VISION_OK",files:[]}) : "[FINAL]\nVISION_OK"}
     }}});
     return send({id,result:{stopReason:"end_turn"}});
   }

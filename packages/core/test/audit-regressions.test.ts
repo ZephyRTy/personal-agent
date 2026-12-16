@@ -120,7 +120,7 @@ test("Explicit Codex audit bypasses the brain and project default, including tas
   const result = await router.handleCommand({ idempotencyKey: "audit", text, projectId: project.id });
   assert.equal(result.action, "task_created");
   assert.equal(result.task.goal, text);
-  assert.equal(result.task.permLevel, "read_only");
+  assert.equal(result.task.permLevel, "worktree_write");
   assert.equal(store.getRun(result.runId!)?.executorId, "codex-exec");
   const taskId = result.task.id;
   await waitForStatus(store, taskId, ["ready_for_review"]);
@@ -1292,7 +1292,7 @@ test("Product Audit Regressions: U01, U02, U03, U04 & U06", async (t) => {
     rmSync(baseDir, { recursive: true, force: true });
   });
 
-  // --- U03: Plain directory defaults to read_only; Git repo defaults to worktree_write ---
+  // --- U03: Plain directory defaults to worktree_write; Git repo defaults to worktree_write ---
   const gitProj = runtime.registerProject({
     name: "git-app",
     rootPath: gitRepoDir,
@@ -1308,7 +1308,7 @@ test("Product Audit Regressions: U01, U02, U03, U04 & U06", async (t) => {
   assert.equal(gitProj.isGitRepo, true);
   assert.equal(gitProj.defaultPermLevel, "worktree_write");
   assert.equal(plainProj.isGitRepo, false);
-  assert.equal(plainProj.defaultPermLevel, "read_only", "U03: non-Git directory MUST default to read_only");
+  assert.equal(plainProj.defaultPermLevel, "worktree_write", "U03: non-Git directory MUST default to worktree_write");
 
   // U03: Unbound project MUST refuse writable task and never fall back to process.cwd()
   await assert.rejects(
@@ -1321,15 +1321,12 @@ test("Product Audit Regressions: U01, U02, U03, U04 & U06", async (t) => {
       }),
     /未绑定本地项目/
   );
-  const unboundReadOnly = await runtime.createAndStartTask({
+  await assert.rejects(() => runtime.createAndStartTask({
     projectId: null,
     title: "unbound-ro",
     goal: "read only question",
     permLevel: "read_only",
-  });
-  assert.notEqual(observedRuns[observedRuns.length - 1].cwd, process.cwd(), "Must never fall back to process.cwd()");
-  activeRunResolvers.get(unboundReadOnly.run!.id)?.();
-  await waitForStatus(store, unboundReadOnly.task.id, ["ready_for_review"]);
+  }), /未绑定本地项目/);
 
   // U03: Non-Git explicit direct-write MUST enforce directory-level write mutex
   const updatedPlain = runtime.updateProject(plainProj.id, { defaultPermLevel: "worktree_write" })!;
@@ -1350,17 +1347,14 @@ test("Product Audit Regressions: U01, U02, U03, U04 & U06", async (t) => {
       }),
     /不支持多任务并发写入/
   );
-  // Read-only task on same non-Git directory CAN still run concurrently
-  const plainRo = await runtime.createAndStartTask({
+  await assert.rejects(() => runtime.createAndStartTask({
     projectId: plainProj.id,
     title: "plain-ro",
     goal: "read while writing",
     permLevel: "read_only",
-  });
+  }), /目录写互斥冲突/);
   activeRunResolvers.get(plainWrite1.run!.id)?.();
-  activeRunResolvers.get(plainRo.run!.id)?.();
   await waitForStatus(store, plainWrite1.task.id, ["ready_for_review"]);
-  await waitForStatus(store, plainRo.task.id, ["ready_for_review"]);
 
   // --- U06: Recommended pause phrase & control disambiguation contract ---
   assert.equal(detectControlIntent("先暂停当前进行中的子代理"), "pause");
@@ -1399,7 +1393,7 @@ test("Product Audit Regressions: U01, U02, U03, U04 & U06", async (t) => {
   assert.equal(runtime.getQueuedSupplements(runTask1.task.id).length, 1);
 
   const runsBeforeAppend = store.listRunsByTask(runTask1.task.id).length;
-  // --- U01: Preserving read_only + explicit executor across disambiguation selection ---
+  // --- U01: Preserving write access + explicit executor across disambiguation selection ---
   const u01Selected = await router.handleCommand({
     idempotencyKey: "u01-selected-ro",
     projectId: gitProj.id,
@@ -1413,14 +1407,14 @@ test("Product Audit Regressions: U01, U02, U03, U04 & U06", async (t) => {
   assert.equal(store.listRunsByTask(runTask1.task.id).length, runsBeforeAppend);
   assert.equal(runtime.getQueuedSupplements(runTask1.task.id).length, 2, "Existing queued supplement must be preserved");
 
-  // Finish initial run of runTask1 -> auto-drains queued supplements and MUST respect read_only + codex-exec!
+  // Finish initial run of runTask1 -> auto-drains queued supplements and MUST respect write access + codex-exec!
   const beforeDrainCount = observedRuns.length;
   activeRunResolvers.get(runTask1.run!.id)?.();
   await new Promise((r) => setTimeout(r, 80));
   assert.ok(observedRuns.length > beforeDrainCount, "Queued supplements should auto-start next run");
   const drainedRun = observedRuns[observedRuns.length - 1];
   assert.equal(drainedRun.taskId, runTask1.task.id);
-  assert.equal(drainedRun.permLevel, "read_only", "U01: read_only MUST survive disambiguation & queued drain");
+  assert.equal(drainedRun.permLevel, "worktree_write", "U01: worktree_write MUST survive disambiguation & queued drain");
   assert.equal(drainedRun.executorId, "codex-exec", "U01: explicit executorId MUST survive disambiguation & drain");
 
   // Finish remaining runs

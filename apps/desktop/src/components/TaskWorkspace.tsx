@@ -25,7 +25,6 @@ import {
   Pause,
   Play,
   RefreshCw,
-  ShieldCheck,
   Terminal,
   Trash2,
   X,
@@ -110,7 +109,6 @@ export function TaskWorkspace({
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [selectedEffort, setSelectedEffort] = useState<string>(task.reasoningEffort ?? "");
   const [appendMode, setAppendMode] = useState<"interrupt" | "queue">("queue");
-  const [readOnlyFollowUp, setReadOnlyFollowUp] = useState(false);
   const [sending, setSending] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
   const [recheckingStop, setRecheckingStop] = useState(false);
@@ -313,7 +311,7 @@ export function TaskWorkspace({
 
   const uploads=useFiles(task.id,sending);
   const handleSendSupplement = async () => {
-    const trimmed = draft.trim() || (uploads.files.length ? "请只读分析所附文件并描述主要内容。" : "");
+    const trimmed = draft.trim() || (uploads.files.length ? "请分析所附文件并描述主要内容。" : "");
     if (!trimmed || uploads.loading || sending || dispatchBlocked) return;
     const effectiveMode = isRunning ? appendMode : "interrupt";
     // Optimistically clear draft and append bubble into the thread immediately
@@ -326,14 +324,13 @@ export function TaskWorkspace({
     setNotice(null);
     try {
       const out = await client.appendTask(task.id, {
+        addAsConstraint: false,
         attachments:uploads.files.length?uploads.files:undefined,
         text: trimmed,
         mode: effectiveMode,
         executorId: selectedExecutor || undefined,
         modelId: selectedModel || undefined,
         reasoningEffort: selectedEffort || undefined,
-        permLevelOverride: readOnlyFollowUp ? "read_only" : undefined,
-        addAsConstraint: readOnlyFollowUp,
       });
       uploads.reset();
       if (out.queued) {
@@ -837,9 +834,6 @@ export function TaskWorkspace({
               )}
               <span className="meta-sep">·</span>
               <span className={`pill ${statusTone(task.status)}`}>{friendlyStatusLabel(task.status, latestRun?.delivery)}</span>
-              {task.permLevel === "read_only" ? (
-                <span className="pill amber">只读分析</span>
-              ) : (
                 <select
                   aria-label="本任务审批方式"
                   className="agent-select"
@@ -867,7 +861,6 @@ export function TaskWorkspace({
                     );
                   })}
                 </select>
-              )}
             </div>
 
             {task.constraints.length > 0 && (
@@ -1094,9 +1087,7 @@ export function TaskWorkspace({
                       <div style={{ fontWeight: 600 }}>
                         即将交接给 {friendlyExecutorName(handoffPreview.targetExecutorId)}
                         {handoffPreview.targetModelId ? ` (${handoffPreview.targetModelId})` : ""} · 权限：
-                        {handoffPreview.effectivePermLevel === "read_only"
-                          ? "只读分析"
-                          : `可写（${friendlyApprovalPolicyLabel(handoffPreview.approvalPolicy)}）`}
+                        可写（{friendlyApprovalPolicyLabel(handoffPreview.approvalPolicy)}）
                       </div>
                       <div>目标：{handoffPreview.goal}</div>
                       {handoffPreview.constraints.length > 0 && (
@@ -1203,7 +1194,7 @@ export function TaskWorkspace({
             <section className="delivery-bar neutral" aria-label="无代码改动收尾">
               <div className="delivery-bar-text">
                 <CheckCircle2 size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
-                <span>{task.status === "answered" ? "只读分析完成，可在主对话引用结果创建新任务。" : "本轮未产生代码文件改动，确认结果无误后可直接归档，或继续补充指令"}</span>
+                <span>{task.status === "answered" ? "分析完成，可继续补充修改要求。" : "本轮未产生代码文件改动，确认结果无误后可直接归档，或继续补充指令"}</span>
               </div>
               <div className="delivery-bar-actions">
                 <button
@@ -1549,15 +1540,6 @@ export function TaskWorkspace({
                 </div>
               )}
 
-              <button
-                type="button"
-                className={`chip-toggle ${readOnlyFollowUp ? "active" : ""}`}
-                aria-pressed={readOnlyFollowUp}
-                onClick={() => setReadOnlyFollowUp((v) => !v)}
-              >
-                <ShieldCheck size={12} aria-hidden="true" />
-                <span>仅分析不改代码</span>
-              </button>
             </div>
 
             <div className="composer-tools">

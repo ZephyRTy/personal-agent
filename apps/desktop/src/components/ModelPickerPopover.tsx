@@ -164,7 +164,7 @@ export function ModelPickerPopover({
 
           {!executorId && allowAuto ? (
             <div style={{ fontSize: "12px", color: "var(--ink-muted)", lineHeight: 1.55 }}>
-              按任务类型自动分流：后端排障/测试/审计 → Codex，全仓/前端/常规 → AGY，纯只读文案 → DeepSeek（可在设置页管理默认模型）。
+              按任务类型自动分流：后端排障/测试/审计 → Codex，全仓/前端/常规 → AGY（可在设置页管理默认模型）。
             </div>
           ) : (
             <>

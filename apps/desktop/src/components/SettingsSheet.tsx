@@ -130,7 +130,7 @@ export function SettingsSheet({
               <div>
                 <div style={{ fontWeight: 600, fontSize: "14px" }}>已添加的本地项目</div>
                 <div style={{ fontSize: "12.5px", color: "var(--ink-muted)", marginBlockStart: 2 }}>
-                  Git 项目默认隔离开发，可授权直接写入当前目录；非 Git 目录默认只读且串行互斥。审批方式采用「项目默认 + 单任务覆盖」两级控制。
+                  Git 项目默认隔离开发，可授权直接写入当前目录；非 Git 目录直接写入且串行互斥。审批方式采用「项目默认 + 单任务覆盖」两级控制。
                 </div>
               </div>
               <button
@@ -204,26 +204,6 @@ export function SettingsSheet({
                         <option value="direct">授权写入原目录 · 默认直接开发</option>
                         <option value="isolated">授权写入原目录 · 默认隔离开发</option>
                       </select>}
-                      <select
-                        aria-label={`${p.name} 默认写入权限`}
-                        className="agent-select"
-                        value={p.defaultPermLevel}
-                        onChange={async (e) => {
-                          setProjectError(null);
-                          const nextPerm = e.target.value as "read_only" | "worktree_write";
-                          try {
-                            await client.updateProject(p.id, { defaultPermLevel: nextPerm });
-                            await onChanged();
-                          } catch (err: any) {
-                            setProjectError(err?.message ?? String(err));
-                          }
-                        }}
-                      >
-                        <option value="read_only">默认只读分析</option>
-                        <option value="worktree_write">
-                          {p.isGitRepo ? (p.directAuthorized ? "按开发模式写入" : "独立分支可写") : "直接写入原目录（串行）"}
-                        </option>
-                      </select>
                       <select
                         aria-label={`${p.name} 默认审批方式`}
                         className="agent-select"

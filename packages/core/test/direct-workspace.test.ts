@@ -183,3 +183,51 @@ test("direct: interrupted journal blocks redelivery and undo", (t) => {
   assert.throws(() => direct.undo(file), /中断/);
   assert.equal(readFileSync(page, "utf8"), "user");
 });
+
+for (const mode of ["direct", "isolated"] as const) {
+  test(`legacy analysis upgrades on next instruction in ${mode} mode`, async t => {
+    const { root, temp, page } = fixture(t);
+    const store = new HarnessStore(join(temp, "db"));
+    const registry = new ExecutorRegistry();
+    const mock = new AgyAcpAdapter();
+    registry.register(mock);
+    const rt = new TaskRuntimeEngine({ dataDir: temp, store, registry });
+    t.after(async () => { await rt.shutdownAll(); store.close(); });
+    const project = rt.registerProject({
+      rootPath: root, name: "legacy", scopePartition: "personal", defaultExecutorId: mock.id,
+    });
+    if (mode === "direct") rt.updateProject(project.id, { directAuthorized: true, defaultDeliveryMode: mode });
+    const { task } = store.createTaskWithEvent({
+      projectId: project.id, title: "分析", goal: "查看代码", permLevel: "read_only",
+    });
+    const old = store.startRun(task.id, {executorId: mock.id, permLevel: "read_only"}).run;
+    store.updateRunRuntimeInfo(old.id, {externalSessionId:"legacy-session"});
+    store.confirmRunStopped(old.id, {
+      nextTaskStatus: "ready_for_review", resultSummary: "分析完成",
+      stopEvidence: {confirmed:true,method:"already_exited",cancelSent:false,confirmedAt:new Date().toISOString()},
+    });
+    mock.startRun = async req => {
+      assert.ok(!req.resumeSessionId);
+      assert.equal(req.directProposal, mode === "direct");
+      if (mode === "isolated") {
+        assert.notEqual(req.cwd, root);
+        assert.equal(req.permLevel, "worktree_write");
+        writeFileSync(join(req.cwd, "page"), "updated");
+      }
+      return {
+        requestCancel() {},
+        done: Promise.resolve({stopReason:"completed" as const, summary: mode === "direct" ? change("updated") : "ok"}),
+        confirmStop: async () => ({confirmed:true,method:"already_exited" as const,cancelSent:false,confirmedAt:new Date().toISOString()}),
+      };
+    };
+    assert.equal(rt.previewHandoffBrief(task.id).effectivePermLevel, "worktree_write");
+    await rt.appendInstruction(task.id, {text:"现在修改 page", mode:"queue", addAsConstraint:false});
+    for (let i=0; i<60 && store.getTask(task.id)?.activeRunId; i++) await wait(50);
+    const updated = store.getTask(task.id)!;
+    assert.equal(updated.status, "ready_for_review");
+    assert.equal(updated.permLevel, "worktree_write");
+    assert.equal(store.getRun(old.id)?.permLevel, "read_only");
+    assert.equal(readFileSync(page,"utf8"),mode === "direct" ? "updated" : "user");
+    if (mode === "isolated") assert.equal(readFileSync(join(updated.worktreePath!, "page"),"utf8"),"updated");
+  });
+}

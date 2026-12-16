@@ -66,6 +66,7 @@ test("attachments: queue, handoff, idempotency, isolation and restart", async (t
   const rt = new TaskRuntimeEngine({ dataDir: root, store, registry });
   const router = new CommandRouter(rt);
   const input = {
+    projectId: rt.registerProject({name:"attachments",rootPath:root,scopePartition:"work",defaultExecutorId:"agy-acp"}).id,
     text: "请分析图片",
     attachments: [image],
     idempotencyKey: "image-1",
@@ -81,7 +82,7 @@ test("attachments: queue, handoff, idempotency, isolation and restart", async (t
   const result = await router.handleCommand(input);
   assert.equal(result.action, "task_created");
   const id = result.task.id;
-  assert.equal(calls[0].permLevel, "read_only");
+  assert.equal(calls[0].permLevel, "worktree_write");
   assert.deepEqual(calls[0].images, [image]);
   await assert.rejects(router.handleCommand({ ...input, attachments: [note] }));
   await rt.appendInstruction(id, {

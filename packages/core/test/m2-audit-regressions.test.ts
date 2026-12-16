@@ -129,7 +129,7 @@ function makeMockAdapter(
   };
 }
 
-test("M2-01: control resume propagates read_only, reasoningEffort, and approvalPolicy across explicit, auto, and semantic paths", async () => {
+test("M2-01: control resume keeps write access, reasoningEffort, and approvalPolicy across explicit, auto, and semantic paths", async () => {
   const base = mkdtempSync(join(tmpdir(), "m2-01-"));
   const plainDir = join(base, "plain");
   const gitDir = join(base, "repo");
@@ -182,10 +182,10 @@ test("M2-01: control resume propagates read_only, reasoningEffort, and approvalP
     });
     assert.equal(resExplicit.action, "control_executed");
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].permLevel, "read_only");
+    assert.equal(calls[0].permLevel, "worktree_write");
     assert.equal(calls[0].reasoningEffort, "high");
     assert.equal(calls[0].approvalPolicy, "strict");
-    assert.equal(calls[0].resumeSessionId, null, "Narrowed read_only resume MUST NOT reuse writable session");
+    assert.equal(calls[0].resumeSessionId, null, "Policy change must not reuse the previous session");
 
     await rt.pauseTask(plainTask.id);
 
@@ -210,7 +210,7 @@ test("M2-01: control resume propagates read_only, reasoningEffort, and approvalP
     assert.equal(resAuto.action, "control_executed");
     assert.equal(calls.length, 2);
     assert.equal(calls[1].taskId, gitTask.id);
-    assert.equal(calls[1].permLevel, "read_only");
+    assert.equal(calls[1].permLevel, "worktree_write");
     assert.equal(calls[1].reasoningEffort, "medium");
 
     await rt.pauseTask(gitTask.id);
@@ -224,7 +224,7 @@ test("M2-01: control resume propagates read_only, reasoningEffort, and approvalP
     });
     assert.equal(resSemantic.action, "control_executed");
     assert.equal(calls.length, 3);
-    assert.equal(calls[2].permLevel, "read_only");
+    assert.equal(calls[2].permLevel, "worktree_write");
   } finally {
     await rt.shutdownAll();
     store.close();
@@ -296,17 +296,14 @@ test("M2-02: real-path directory write lock covers persisted stop_unconfirmed, s
     );
     assert.equal(calls.length, 0);
 
-    // 3. Read-only task in the same directory IS allowed
-    const roRes = await rt.createAndStartTask({
+    await assert.rejects(() => rt.createAndStartTask({
       projectId: projA.id,
       title: "Reader C",
       goal: "Reader C",
       permLevel: "read_only",
       autoStart: true,
-    });
-    assert.equal(roRes.task.status, "running");
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].permLevel, "read_only");
+    }), /目录写互斥冲突/);
+    assert.equal(calls.length, 0);
 
     // 4. Writable task in a DIFFERENT directory IS allowed
     const otherRes = await rt.createAndStartTask({
@@ -317,10 +314,9 @@ test("M2-02: real-path directory write lock covers persisted stop_unconfirmed, s
       autoStart: true,
     });
     assert.equal(otherRes.task.status, "running");
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 1);
 
     // 5. Terminate orphan process group, recheck -> lock released -> same-dir writer now succeeds!
-    await rt.pauseTask(roRes.task.id);
     process.kill(-sleeper.pid!, "SIGKILL");
     const deadline = Date.now() + 3000;
     while (isProcessGroupAlive(sleeper.pid!) && Date.now() < deadline) {
@@ -337,7 +333,7 @@ test("M2-02: real-path directory write lock covers persisted stop_unconfirmed, s
       autoStart: true,
     });
     assert.equal(writerAfterExit.task.status, "running");
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 2);
   } finally {
     if (sleeper.pid && isProcessGroupAlive(sleeper.pid)) {
       try {
@@ -1328,7 +1324,7 @@ test("S1: later tightened strict policy is never reverted by earlier queued full
   }
 });
 
-test("S2 & S2b: queued read_only instruction is preserved even when explicit resume or semantic brain passes worktree_write", async () => {
+test("S2 & S2b: queued analysis remains writable on explicit and semantic resume", async () => {
   const base = mkdtempSync(join(tmpdir(), "m2-s2-"));
   const repoDir = join(base, "repo");
   initGitRepo(repoDir);
@@ -1362,7 +1358,7 @@ test("S2 & S2b: queued read_only instruction is preserved even when explicit res
       defaultExecutorId: "agy-acp",
     });
 
-    // 1. Explicit resume supplying worktree_write cannot widen queued read_only supplement
+    // 1. Explicit resume supplying worktree_write keeps queued analysis writable
     const { task: t1 } = await rt.createAndStartTask({
       projectId: proj.id,
       title: "S2 Explicit",
@@ -1386,10 +1382,10 @@ test("S2 & S2b: queued read_only instruction is preserved even when explicit res
       permLevel: "worktree_write",
     });
     assert.equal(calls.length, 2);
-    assert.equal(calls[1].permLevel, "read_only");
+    assert.equal(calls[1].permLevel, "worktree_write");
     await rt.pauseTask(t1.id);
 
-    // 2. Semantic resume supplying worktree_write cannot widen queued read_only supplement (even on different executor)
+    // 2. Semantic resume supplying worktree_write keeps queued analysis writable (even on different executor)
     const { task: t2 } = await rt.createAndStartTask({
       projectId: proj.id,
       title: "S2b Semantic",
@@ -1415,7 +1411,7 @@ test("S2 & S2b: queued read_only instruction is preserved even when explicit res
     assert.equal(semRes.action, "control_executed");
     assert.equal(calls.length, 4);
     assert.equal(calls[3].executorId, "codex-exec");
-    assert.equal(calls[3].permLevel, "read_only");
+    assert.equal(calls[3].permLevel, "worktree_write");
   } finally {
     await rt.shutdownAll();
     store.close();
@@ -1464,7 +1460,7 @@ test("S3: previewHandoffBrief matches actual dispatched effectivePermLevel and a
     const preview = rt.previewHandoffBrief(task.id);
     await rt.handoffOrResumeTask(task.id, {});
     assert.equal(calls.length, 2);
-    assert.deepEqual([calls[1].permLevel, calls[1].approvalPolicy], ["read_only", "strict"]);
+    assert.deepEqual([calls[1].permLevel, calls[1].approvalPolicy], ["worktree_write", "strict"]);
     assert.deepEqual([preview.effectivePermLevel, preview.approvalPolicy], [calls[1].permLevel, calls[1].approvalPolicy]);
   } finally {
     await rt.shutdownAll();

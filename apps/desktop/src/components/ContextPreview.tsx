@@ -59,7 +59,7 @@ export function ContextPreview({
           </details>
           <div>
             <span className="pill">
-              {source.permLevel === "read_only" ? "只读分析" : direct ? "直接写入项目目录" : "允许工作树写入"}
+              {direct ? "直接写入项目目录" : "允许工作树写入"}
             </span>{" "}
             {source.objective}
           </div>

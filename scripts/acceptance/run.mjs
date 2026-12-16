@@ -362,8 +362,8 @@ async function checkContext(project) {
   check(
     task.dispatchContext?.sourceId === first.id &&
       task.dispatchContext.excerpt === feedback &&
-      task.permLevel === "read_only" &&
-      !task.worktreePath,
+      task.permLevel === "worktree_write" &&
+      Boolean(task.worktreePath),
     "scope or permission mismatch",
   );
   const d = await until(
@@ -408,7 +408,7 @@ async function checkContext(project) {
   check(
     d.runs.length === 1 &&
       r.executorId === "codex-exec" &&
-      r.permLevel === "read_only" &&
+      r.permLevel === "worktree_write" &&
       coverage.every(Boolean),
     "plan missing issues",
   );
@@ -432,7 +432,7 @@ async function checkContext(project) {
       permLevel:"read_only",forceNewTask:true,
       text:"请派一个子代理只读分析这份样例。记录中目录来源是 fallback，目录只有 ALPHA，默认模型为 BETA。解释目录来源和默认值是否匹配。只依据题面，不要调用工具、读写文件或联网。",
     });
-    check(created.action === "task_created","AGY read-only dispatch failed");
+    check(created.action === "task_created","AGY writable dispatch failed");
     const analysis = await until("AGY final answer",async () => {
       const detail = await api("/api/tasks/" + created.task.id);
       return detail.runs[0]?.endedAt && detail.runs[0];
@@ -445,7 +445,7 @@ async function checkContext(project) {
     check(analysis.delivery?.status === "complete" && analysis.delivery?.reviewed &&
       /BETA/i.test(analysis.resultSummary) && /ALPHA/i.test(analysis.resultSummary) &&
       !analysis.resultSummary.includes("[FINAL]"), "AGY answer not verified");
-    record("AGY read-only response reviewed and archived");
+    record("AGY writable response reviewed and archived");
   } else {
     await send("根据刚才的结论出一个分析文档");
     await card.getByLabel("引用来源").selectOption("run:" + r.id);
@@ -477,7 +477,7 @@ async function checkContext(project) {
     },
     "PATCH",
   );
-  record("P05 preview, cancel, confirm, read-only four-issue plan");
+  record("P05 preview, cancel, confirm, writable four-issue plan");
 }
 
 async function run() {
@@ -832,7 +832,7 @@ async function run() {
       const d=await api("/api/tasks/"+vision.id);
       return d.runs[0]?.resultSummary?.includes("VISION_OK") && d;
     });
-    check(visualResult.attachments.length===2 && visualResult.task.permLevel==="read_only","files or permission mismatch");
+    check(visualResult.attachments.length===2 && visualResult.task.permLevel==="worktree_write","files or permission mismatch");
     check(!JSON.stringify(visualResult.events).includes(image.data),"raw image in event");
     await page.locator(".sidebar-task-btn").filter({hasText:"VISIONCHECK"}).first().click();
     await page.getByRole("button",{name:"预览 notes.txt"}).click();

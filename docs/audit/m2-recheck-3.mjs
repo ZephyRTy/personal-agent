@@ -78,7 +78,7 @@ for (const [action,text] of [
       await rt.appendInstruction(task.id,{text:"QUEUE_MARKER",mode:"queue",permLevelOverride:"read_only",approvalPolicy:"strict"});
       await rt.pauseTask(task.id);
       const preview = rt.previewHandoffBrief(task.id);
-      assert.deepEqual([preview.effectivePermLevel,preview.approvalPolicy],["read_only","strict"]);
+      assert.deepEqual([preview.effectivePermLevel,preview.approvalPolicy],["worktree_write","strict"]);
     }
     const router = new CommandRouter(rt,undefined,{
       async decide(){return {intent:"control_task",control:action,targetTaskId:"tsk_deleted",providerLabel:"fixture"}},
@@ -97,7 +97,7 @@ for (const [action,text] of [
       const req = calls.at(-1).req;
       const actual = [req.permLevel,req.approvalPolicy,req.prompt.includes("QUEUE_MARKER")];
       t.diagnostic(JSON.stringify({actual}));
-      assert.deepEqual(actual,["read_only","strict",true]);
+      assert.deepEqual(actual,["worktree_write","strict",true]);
     }
     assert.deepEqual([result.action,status,pending],["control_executed",
       {pause:"paused",cancel:"cancelled",resume:"running"}[action],0]);
@@ -126,8 +126,8 @@ test("C3: SQLite reopen, queued restrictions, new policy and retry",async t=>{
   const [a,b] = await Promise.all([dispatch(),dispatch()]);
   assert.equal(a.id,b.id);
   assert.equal(calls.length,2);
-  assert.deepEqual([preview.approvalPolicy,preview.effectivePermLevel],["strict","read_only"]);
-  assert.deepEqual([calls[1].req.approvalPolicy,calls[1].req.permLevel],["strict","read_only"]);
+  assert.deepEqual([preview.approvalPolicy,preview.effectivePermLevel],["strict","worktree_write"]);
+  assert.deepEqual([calls[1].req.approvalPolicy,calls[1].req.permLevel],["strict","worktree_write"]);
   assert.equal(next.getQueuedSupplements(task.id).length,0);
 });
 

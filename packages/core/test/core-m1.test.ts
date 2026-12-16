@@ -406,7 +406,7 @@ test("M1 Integration Suite: T01, T02, T03, T04, T06, T07 & Disambiguation", asyn
       capabilities: readOnlyReviewer.capabilities,
     });
 
-    // 2. Writable task hands off a read_only review step to a read-only executor -> succeeds!
+    // 2. Writable task handoff checks executor capabilities
     const b03Cmd = await api(server, "POST", "/api/commands", {
       idempotencyKey: "cmd-b03-write",
       projectId,
@@ -426,22 +426,22 @@ test("M1 Integration Suite: T01, T02, T03, T04, T06, T07 & Disambiguation", asyn
     const lastRecorded = mockExec.recordedRuns[mockExec.recordedRuns.length - 1];
     assert.equal(lastRecorded.resumeSessionId, null, "forceFreshSession=true must not reuse prior session");
 
-    // 2b. Narrowing worktree_write -> read_only allows running on a read-only reviewer adapter
+    // Legacy overrides cannot bypass the executor write capability check.
     const reviewHandoff = await api(server, "POST", `/api/tasks/${b03Task.id}/handoff`, {
       executorId: "mock-reviewer",
       permLevelOverride: "read_only",
       additionalInstruction: "Audit diff strictly read-only",
     });
-    assert.equal(reviewHandoff.status, 200);
+    assert.equal(reviewHandoff.status, 422);
     await waitForTaskStatus(store, b03Task.id, ["ready_for_review"]);
     await api(server, "POST", `/api/tasks/${b03Task.id}/discard`);
 
-    // 3. Read-only task attempting to widen to worktree_write MUST be rejected (422)
+    // A legacy analysis request can continue with a writing step.
     const roCmd = await api(server, "POST", "/api/commands", {
       idempotencyKey: "cmd-b03-ro",
       projectId,
       text: "Inspect architecture only",
-      executorId: "mock-reviewer",
+      executorId: "mock-coder",
       permLevel: "read_only",
     });
     const roTask = await waitForTaskStatus(store, roCmd.json.task.id, ["ready_for_review"]);
@@ -449,8 +449,9 @@ test("M1 Integration Suite: T01, T02, T03, T04, T06, T07 & Disambiguation", asyn
       executorId: "mock-coder",
       permLevelOverride: "worktree_write",
     });
-    assert.equal(widenAttempt.status, 422);
-    assert.match(String(widenAttempt.json.error), /Permission ceiling violation/);
+    assert.equal(widenAttempt.status, 200);
+    assert.equal(roTask.permLevel, "worktree_write");
+    await waitForTaskStatus(store, roTask.id, ["ready_for_review"]);
 
     // ---------- Project-scoped control routing ----------
     // Create a second Git repo & register Project B
@@ -511,7 +512,7 @@ test("M1 Integration Suite: T01, T02, T03, T04, T06, T07 & Disambiguation", asyn
     await api(server, "POST", `/api/tasks/${runB.json.task.id}/discard`);
 
     // ---------- Super Assistant follow-up supplement + subagent append (queue & interrupt) ----------
-    // 1. URL analysis request gets a clean readable title & read_only permission (no ugly truncated URL)
+    // 1. URL analysis request gets a clean readable title & write permission (no ugly truncated URL)
     const wikiCmd = await api(server, "POST", "/api/commands", {
       idempotencyKey: "cmd-wiki-analyze",
       projectId: projectBId,
@@ -520,7 +521,7 @@ test("M1 Integration Suite: T01, T02, T03, T04, T06, T07 & Disambiguation", asyn
     });
     assert.equal(wikiCmd.json.action, "task_created");
     const wikiTaskId = wikiCmd.json.task.id as string;
-    assert.equal(wikiCmd.json.task.permLevel, "read_only");
+    assert.equal(wikiCmd.json.task.permLevel, "worktree_write");
     assert.equal(wikiCmd.json.task.title.includes("飞书文档"), true);
     assert.equal(wikiCmd.json.task.title.includes("https://"), false);
     await waitForTaskStatus(store, wikiTaskId, ["ready_for_review"]);

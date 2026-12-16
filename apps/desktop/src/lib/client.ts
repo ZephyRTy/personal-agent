@@ -47,7 +47,7 @@ export interface DaemonConnection {
 
 function displayTask(task: Task, delivery = task.latestResult?.delivery): Task {
   if (task.activeRunId && task.status === "cancelled") return { ...task, status: "paused" };
-  return task.status === "ready_for_review" && task.permLevel === "read_only" && !task.activeRunId && delivery?.status === "complete"
+  return task.status === "ready_for_review" && !task.directRoot && !task.worktreePath && delivery?.reviewed && !task.activeRunId && delivery?.status === "complete"
     ? { ...task, status: "answered" } : task;
 }
 

@@ -11,7 +11,7 @@ import {
   type Task,
 } from "@personal-agent/shared";
 import { DirectLlmAdapter } from "../executors/direct-llm.ts";
-import { detectReadOnlyConstraint, TaskRuntimeEngine } from "../runtime/engine.ts";
+import { detectReadOnlyConstraint, isAnalysisRequest, TaskRuntimeEngine } from "../runtime/engine.ts";
 import type { AssistantBrain, BrainProviderPref } from "./assistant-brain.ts";
 
 import { createHash, randomBytes } from "node:crypto";
@@ -150,17 +150,6 @@ export function deriveReadableTitle(raw: string): string {
 
 function forbidsDispatch(text: string) {
   return /(?:不要|不需要|无需|别|禁止|不得|不允许|先不|暂不|不用)\s*(?:再|去|自动|帮我|给我|实际|直接|进行|继续)*\s*(?:派发|下发|分派|调度|(?:分配|创建|新建|启动|开启|调用|派|开|执行|运行|交给|使用).{0,10}(?:任务|子代理|子智能体|agent|codex|agy))|(?:仅|只)在(?:当前)?对话|(?:do not|don't|never)\s+(?:dispatch|delegate|spawn|create a task)/i.test(text);
-}
-
-function inferInitialPermLevel(text: string): PermissionLevel | undefined {
-  if (detectReadOnlyConstraint(text)) return "read_only";
-  const t = text.trim().toLowerCase();
-  const isAnalysisRequest = /(查看|查阅|检查|看一下|解释|总结|分析|看下|看看|梳理|评估|调研|拆解需求|评审|审计|审查|复核|出方案|\baudit\b)/.test(t);
-  const hasWriteIntent = /(修改|修复|实现|编写|新增|重构|写一个|开发|(?:出|写|生成|保存).{0,6}文档|改一下|补齐|加一个|删除|fix|implement|refactor|write:)/.test(
-    t
-  );
-  if (isAnalysisRequest && !hasWriteIntent) return "read_only";
-  return undefined;
 }
 
 import {fileId,checkFiles} from "../runtime/attachments.ts";
@@ -536,9 +525,7 @@ export class CommandRouter {
           return config?.enabled && this.runtime.registry.get(id) && (!config.cooldownUntil || Date.parse(config.cooldownUntil)<=Date.now());
         });
         if(!chosen)throw Error("请启用 AGY 或 Codex 后再发送附件");
-        const write=/(修改|修复|实现|编写|新增|重构|写一个|开发|改一下|还原|做一个|创建|更新|调整|保存|fix|implement|edit|create|write)/i.test(text);
-        const permission=input.permLevel ?? (write && resolvedProject ? resolvedProject.defaultPermLevel : "read_only");
-        return this.dispatchNewSubagent(input,text,resolvedProject?.id??null,chosen,deriveReadableTitle(text),permission,scopeKey,reqEpoch);
+        return this.dispatchNewSubagent(input,text,resolvedProject?.id??null,chosen,deriveReadableTitle(text),scopeKey,reqEpoch);
       }
     }
     const manualPreview = /(?:先|让我|我要|请)(?:看|确认|预览)(?:一下)?派发内容/.test(text);
@@ -553,7 +540,7 @@ export class CommandRouter {
     const inspectHistory = input.source === "assistant" && !explicitDispatch && !explicitTaskId &&
       !input.forceNewTask && !input.contextSelection && !input.referenceRunId &&
       /(?:查看|看下|看一下|看看|检查|分析).{0,24}(?:对话|会话|聊天)(?:日志|记录)/.test(anchors.cleanText) &&
-      inferInitialPermLevel(anchors.cleanText) === "read_only";
+      isAnalysisRequest(anchors.cleanText);
     if (replyOnly || inspectHistory) {
       const projectId = resolvedProject?.id ?? null;
       let executorId = "assistant-router";
@@ -566,11 +553,9 @@ export class CommandRouter {
           if (m.result.action !== "task_created") continue;
           count++;
           if (forbidsDispatch(m.inputText)) findings.push("- " + m.createdAt + " 明确要求不派发，却创建了任务");
-          if (inferInitialPermLevel(m.inputText) === "read_only" && m.result.task.permLevel !== "read_only")
-            findings.push("- " + m.createdAt + " 查看或分析请求获得了写权限");
         }
         reply = "当前对话范围最近 " + messages.length + " 条记录中有 " + count +
-          " 次新建任务。仅检查本地派发和权限记录。\n\n" + (findings.join("\n") || "未发现违反禁止派发或只读意图的记录。");
+          " 次新建任务。仅检查本地派发和权限记录。\n\n" + (findings.join("\n") || "未发现违反禁止派发要求的记录。");
       } else if (this.brain) {
         try {
           const decision = await this.brain.decide({
@@ -672,7 +657,6 @@ export class CommandRouter {
         this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.prompt);
         return res;
       }
-      const readOnlyByText = inferInitialPermLevel(anchors.cleanText) === "read_only";
       const out = await this.runtime.appendInstruction(explicitTaskId, {
         attachments:input.attachments,
         text: anchors.cleanText,
@@ -680,9 +664,8 @@ export class CommandRouter {
         executorId: explicitExecutorId,
         modelId: input.modelId,
         reasoningEffort: input.reasoningEffort,
-        permLevelOverride: input.permLevel === "read_only" || readOnlyByText ? "read_only" : input.permLevel,
         approvalPolicy: input.approvalPolicy,
-        addAsConstraint: readOnlyByText,
+        addAsConstraint: detectReadOnlyConstraint(anchors.cleanText),
       });
       const res: CommandRouteResult = {
         action: "task_appended",
@@ -743,10 +726,7 @@ export class CommandRouter {
         inputText: group.slice().reverse().map(m => m.inputText).join("\n"),
       }] : messages;
       const preview = buildContextPreview(useResult ? results : grouped, anchors.cleanText,
-        !resolvedProject?.isGitRepo || resolvedProject.defaultPermLevel === "read_only" ||
-        input.permLevel === "read_only" || detectReadOnlyConstraint(anchors.cleanText) ||
-        (!useResult && grouped !== messages && group.some(m => m.result.action === "task_created" && m.result.task.permLevel === "read_only")) ||
-        !!input.constraints?.some(detectReadOnlyConstraint), this.previewSecret, binding, detectReadOnlyConstraint);
+        this.previewSecret, binding);
       const trace = (stage:string) => {
         const idempotencyKey = this.previewKey(input.idempotencyKey,stage);
         if (!this.runtime.store.getEventByIdempotencyKey(idempotencyKey)) {
@@ -768,11 +748,11 @@ export class CommandRouter {
         const candidates = preview.sources.filter(s => !s.warning && s.excerpt.trim());
         const single = candidates.length === 1 ? candidates[0] : undefined;
         const needsWrite = /写入|开发|实现|修改|修复|(?:生成|出|写).{0,5}文档/.test(text);
-        const authorized = single && !(needsWrite && single.permLevel === "read_only" && !explicitDispatch) && (single.permLevel === "read_only" || input.permLevel === "worktree_write");
+        const authorized = single && (!needsWrite || input.permLevel === "worktree_write");
         if (!manualPreview && single && authorized && single.excerpt.length <= CONTEXT_LIMIT &&
             (explicitDispatch || input.forceNewTask || input.referenceRunId || /实现|开发|修复|修改|执行|实施/.test(text))) {
           selection = {sourceId: single.sourceId, digest: single.digest, excerpt: single.excerpt};
-        } else if (!manualPreview && !input.referenceRunId && !preview.sources.some(s => s.permLevel === "worktree_write")) {
+        } else if (!manualPreview && !input.referenceRunId && !needsWrite) {
           return {action: "direct_reply", deduplicated: false, executorId: "router", reply:
             candidates.length > 1 ? "你想处理哪一项？请说明主题或直接贴出内容。\n" +
               candidates.slice(0, 4).map(s => "• " + s.original.slice(0, 50)).join("\n") :
@@ -794,7 +774,7 @@ export class CommandRouter {
       };
       const title = deriveReadableTitle(anchors.cleanText + " · " + context.excerpt);
       return this.dispatchNewSubagent(input, source.objective, resolvedProject?.id ?? null,
-        explicitExecutorId, title, source.permLevel, scopeKey, reqEpoch, undefined, context);
+        explicitExecutorId, title, scopeKey, reqEpoch, undefined, context);
     };
     if (input.contextSelection || input.referenceRunId || (input.source === "assistant" && (manualPreview || references))) {
       return resolveContext();
@@ -928,17 +908,12 @@ export class CommandRouter {
               this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.prompt);
               return res;
             }
-            const readOnlyRequested =
-              input.permLevel === "read_only" ||
-              decision.permLevel === "read_only" ||
-              inferInitialPermLevel(anchors.cleanText) === "read_only";
             const out = await this.runtime.appendInstruction(target.id, {
               text: anchors.cleanText,
               mode: "queue",
               executorId: explicitExecutorId,
               modelId: input.modelId,
               reasoningEffort: input.reasoningEffort,
-              permLevelOverride: readOnlyRequested ? "read_only" : (input.permLevel ?? decision.permLevel ?? undefined),
               approvalPolicy: input.approvalPolicy,
               addAsConstraint: Boolean(decision.addAsConstraint || detectReadOnlyConstraint(anchors.cleanText)),
             });
@@ -1059,14 +1034,12 @@ export class CommandRouter {
             return resolveContext();
           }
           // WP-02 (A3): Deterministic user read-only text constraint ALWAYS overrides brain write inference
-          const explicitReadOnly = input.permLevel === "read_only" || detectReadOnlyConstraint(anchors.cleanText);
           return this.dispatchNewSubagent(
             input,
             anchors.cleanText,
             resolvedProject?.id ?? null,
             explicitExecutorId,
             decision.suggestedTitle || deriveReadableTitle(anchors.cleanText),
-            explicitReadOnly ? "read_only" : (input.permLevel ?? decision.permLevel ?? inferInitialPermLevel(anchors.cleanText)),
             scopeKey,
             reqEpoch,
             decision.suggestedExecutorId ?? undefined
@@ -1097,10 +1070,6 @@ export class CommandRouter {
           executorId: explicitExecutorId,
           modelId: input.modelId,
           reasoningEffort: input.reasoningEffort,
-          permLevelOverride:
-            input.permLevel === "read_only" || inferInitialPermLevel(anchors.cleanText) === "read_only"
-              ? "read_only"
-              : input.permLevel,
           approvalPolicy: input.approvalPolicy,
           addAsConstraint: true,
         });
@@ -1156,7 +1125,6 @@ export class CommandRouter {
       resolvedProject?.id ?? null,
       explicitExecutorId,
       deriveReadableTitle(anchors.cleanText),
-      input.permLevel ?? inferInitialPermLevel(anchors.cleanText),
       scopeKey,
       reqEpoch
     );
@@ -1165,7 +1133,6 @@ export class CommandRouter {
   private resolveAutoExecutor(
     cleanText: string,
     projectId: string | null,
-    permLevel: PermissionLevel | undefined,
     suggestedExecutorId?: string
   ): { executorId: string; reason: string; category: string } {
     const project = projectId ? this.runtime.store.getProject(projectId) : null;
@@ -1176,8 +1143,6 @@ export class CommandRouter {
         category: "project_fixed_default",
       };
     }
-    const effectivePerm: PermissionLevel =
-      permLevel ?? project?.defaultPermLevel ?? (project?.isGitRepo ? "worktree_write" : "read_only");
     const registeredIds = new Set(this.runtime.registry.list().map((a) => a.id));
     const candidates = this.runtime.store
       .listExecutorConfigs()
@@ -1192,7 +1157,7 @@ export class CommandRouter {
       }));
     const decision = selectExecutorByPolicy({
       text: cleanText,
-      permLevel: effectivePerm,
+      permLevel: "worktree_write",
       candidates,
       defaultExecutorId: project?.defaultExecutorId ?? null,
       suggestedExecutorId: suggestedExecutorId ?? null,
@@ -1210,20 +1175,16 @@ export class CommandRouter {
     projectId: string | null,
     executorId: string | undefined,
     title: string,
-    permLevel: PermissionLevel | undefined,
     scopeKey: string,
     reqEpoch: string,
     suggestedExecutorId?: string,
     dispatchContext?: Task["dispatchContext"]
   ): Promise<CommandRouteResult> {
     const initialConstraints = [...(input.constraints ?? [])];
-    const readOnlyFromText = inferInitialPermLevel(cleanText) === 'read_only' || !!input.constraints?.some(detectReadOnlyConstraint);
-    if (readOnlyFromText && !initialConstraints.includes(cleanText)) {
-      initialConstraints.push(cleanText);
-    }
-    const finalPermLevel: PermissionLevel | undefined = readOnlyFromText ? "read_only" : permLevel;
+    if (!projectId) throw Error("请先选择项目目录后再派发任务。");
+    const finalPermLevel = "worktree_write";
 
-    const autoRouted = executorId ? null : this.resolveAutoExecutor(cleanText, projectId, finalPermLevel, suggestedExecutorId);
+    const autoRouted = executorId ? null : this.resolveAutoExecutor(cleanText, projectId, suggestedExecutorId);
     const chosenExecutorId = executorId ?? autoRouted?.executorId;
 
     this.thinking.delete(input.idempotencyKey);
@@ -1397,20 +1358,11 @@ export class CommandRouter {
           return res;
         }
       }
-      // M2-01: Always propagate per-turn permission restriction, reasoning effort, and approval policy on resume
-      const readOnlyRequested =
-        input.permLevel === "read_only" ||
-        semanticPermLevel === "read_only" ||
-        inferInitialPermLevel(cleanText) === "read_only";
-      const effectivePermOverride: PermissionLevel | undefined = readOnlyRequested
-        ? "read_only"
-        : (input.permLevel ?? semanticPermLevel);
       await this.runtime.handoffOrResumeTask(target.task.id, {
         idempotencyKey: `cmd_run:${input.idempotencyKey}`,
         executorId: explicitExecutorId,
         modelId: input.modelId,
         reasoningEffort: input.reasoningEffort,
-        permLevelOverride: effectivePermOverride,
         approvalPolicy: input.approvalPolicy,
       });
     }

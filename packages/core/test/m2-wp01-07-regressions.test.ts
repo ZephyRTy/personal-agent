@@ -114,7 +114,7 @@ test("WP-01 (D7/D8): same-second equal-length worktree edit is detected during v
   }
 });
 
-test("WP-02 (A1/A2/A3): revoked grant ignores duplicate replay, multi-approval stays needs_input, read-only text overrides brain write", async () => {
+test("WP-02 (A1/A2/A3): revoked grant ignores duplicate replay, multi-approval stays needs_input, analysis instructions retain write access", async () => {
   const base = mkdtempSync(join(tmpdir(), "wp02-"));
   const repoDir = join(base, "repo");
   initGit(repoDir);
@@ -133,14 +133,16 @@ test("WP-02 (A1/A2/A3): revoked grant ignores duplicate replay, multi-approval s
   try {
     const proj = rt.registerProject({ rootPath: repoDir, name: "repo", scopePartition: "work", defaultExecutorId: "agy-acp" });
 
-    // A3: read-only text overrides brain worktree_write inference
+    // A3: analysis text is delivered with write access
     const roRes = await router.handleCommand({
       idempotencyKey: "wp02-a3",
       projectId: proj.id,
       text: "只分析这个模块，不要改代码",
     });
     assert.equal(roRes.action, "task_created");
-    assert.equal(calls[0].req.permLevel, "read_only");
+    assert.equal(calls[0].req.permLevel, "worktree_write");
+    assert.match(calls[0].req.prompt, /不要改代码/);
+    await rt.pauseTask(calls[0].req.taskId);
 
     // A1 + A2: revoked grant stays revoked on duplicate replay; 2 pending approvals stay needs_input until both resolve
     const { task, run } = await rt.createAndStartTask({
@@ -236,7 +238,7 @@ test("WP-03 & WP-04 (C1/B1/B2/B3/B4/B5/B6/B8/C2): control selection, paused queu
     assert.equal(q2.queued, true);
     assert.equal(rt.getQueuedSupplements(task.id).length, 2);
 
-    // C1: semantic stale-target resume -> select candidate -> runs control resume consuming queue under read_only + strict
+    // C1: semantic stale-target resume -> select candidate -> runs control resume consuming queue under worktree_write + strict
     const dmb = await router.handleCommand({
       idempotencyKey: "c1-orig",
       projectId: proj.id,
@@ -251,7 +253,7 @@ test("WP-03 & WP-04 (C1/B1/B2/B3/B4/B5/B6/B8/C2): control selection, paused queu
       text: "请接着推进刚才那个任务",
     });
     assert.equal(sel.action, "control_executed");
-    assert.equal(calls.at(-1)!.req.permLevel, "read_only");
+    assert.equal(calls.at(-1)!.req.permLevel, "worktree_write");
     assert.equal(calls.at(-1)!.req.approvalPolicy, "strict");
     assert.match(calls.at(-1)!.req.prompt, /QUEUE_KEEP/);
 

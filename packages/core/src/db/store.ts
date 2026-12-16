@@ -44,7 +44,7 @@ function mapProject(r: Row): Project {
     defaultEffort: r.default_effort ?? null,
     directAuthorized: Boolean(r.direct_authorized),
     defaultDeliveryMode: r.delivery_mode ?? "isolated",
-    defaultPermLevel: r.default_perm_level,
+    defaultPermLevel: "worktree_write",
     defaultApprovalPolicy: (r.default_approval_policy as ApprovalPolicy) ?? "on_request",
     autoRouteEnabled: r.auto_route_enabled === undefined ? true : Boolean(r.auto_route_enabled),
     createdAt: r.created_at,
@@ -545,6 +545,16 @@ export class HarnessStore {
     }
     const rows = this.db.prepare(`SELECT * FROM tasks ORDER BY updated_at DESC`).all() as Row[];
     return rows.map(mapTask);
+  }
+
+  upgradeTaskWorkspace(taskId: string, binding?: {root:string; branch:string; head:string}) {
+    this.db.prepare(`UPDATE tasks SET perm_level='worktree_write', direct_root=?,
+      target_branch=COALESCE(?,target_branch), base_commit=COALESCE(?,base_commit)
+      WHERE id=? AND perm_level='read_only' AND active_run_id IS NULL`)
+      .run(binding?.root ?? null, binding?.branch ?? null, binding?.head ?? null, taskId);
+    const task = this.getTask(taskId);
+    if (task?.permLevel !== "worktree_write") throw Error("任务工作区升级失败");
+    return task;
   }
 
   assignWorktree(

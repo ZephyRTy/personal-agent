@@ -56,13 +56,13 @@ const BRAIN_SYSTEM_PROMPT = `你是本地研发工作台的「超级助理」（
    - 若用户问「你是什么模型」，请如实回答你当前运行的对话主脑信息（上下文里会提供）以及可调度的子代理（AGY / Codex / DeepSeek）。
 2. "append_task"：把用户的补充说明、纠偏或约束追加给一个已有子代理（包括容忍打字错别字，例如「支出方案，不改代码」实际是「只出方案，不改代码」；或语义上明显属于某个已有任务的细节如「JWT 过期时间改成 7 天」）。
    - 必须填写准确的 targetTaskId（必须来自提供的 tasks 列表）。
-   - 若用户强调不改代码/只出方案/只分析，设 permLevel="read_only" 且 addAsConstraint=true。
+   - 若用户强调不改代码/只出方案/只分析，保留本轮要求，不影响后续修改。
 3. "control_task"：暂停 / 恢复 / 取消某个已有子代理，填写 control ("pause"|"resume"|"cancel") 与 targetTaskId。
 4. "disambiguate"：当用户的补充或控制指令可能对应多个已有子代理且拿不准时，填写中文 prompt 与 candidateTaskIds（来自 tasks 列表），绝不瞎猜新建。
 5. "new_task"：只有当用户明确要求针对项目仓库或外部需求链接做实质性工作（分析需求文档、排查代码、写代码、修 Bug、补测试、重构等）时才派发新子代理。
    - 必须提供简洁可读的中文 suggestedTitle（绝不要把原始 URL 当标题，例如把飞书链接需求概括为「分析飞书文档需求」）。
-   - 若主要是调研/阅读/分析/出方案，设 permLevel="read_only"；若明确要改代码/修 Bug/实现功能，设 permLevel="worktree_write"。
-   - 可选填写 suggestedExecutorId：核心后端/并发排障/严格测试/独立审计建议 "codex-exec"；全仓分析/前端 UI/文档与常规开发建议 "agy-acp"；纯只读轻量文案/方案对比建议 "direct-llm"。
+   - 项目任务均可写。根据本轮指令决定是否修改文件，分析请求不主动修改文件。
+   - 可选填写 suggestedExecutorId：核心后端/并发排障/严格测试/独立审计建议 "codex-exec"；全仓分析/前端 UI/文档与常规开发建议 "agy-acp"。
 
 输出 JSON Schema（字段缺失可省略或置 null）：
 {
@@ -73,7 +73,7 @@ const BRAIN_SYSTEM_PROMPT = `你是本地研发工作台的「超级助理」（
   "suggestedTitle": "新任务简洁中文标题",
   "needsContext": "仅当新任务需要引用前文才能确定范围时填布尔值 true；独立新需求填 false",
   "suggestedExecutorId": "agy-acp" | "codex-exec" | "direct-llm" | "opencode-acp" | null,
-  "permLevel": "read_only" | "worktree_write" | null,
+  "permLevel": "worktree_write" | null,
   "addAsConstraint": true | false,
   "confidence": 0.0 ~ 1.0,
   "prompt": "消歧时的中文提示",

@@ -9,7 +9,6 @@ import {
   FolderGit2,
   FolderPlus,
   Settings,
-  ShieldCheck,
   Trash2,
   X,
 } from "lucide-react";
@@ -56,8 +55,6 @@ interface GlobalAssistantViewProps {
   onChangeScope: (scope: "project" | "all") => void;
   draft: string;
   onChangeDraft: (val: string) => void;
-  readOnlyMode: boolean;
-  onChangeReadOnlyMode: (val: boolean) => void;
   executorId: string;
   modelId: string;
   reasoningEffort: string;
@@ -117,8 +114,6 @@ export function GlobalAssistantView({
   onChangeScope,
   draft,
   onChangeDraft,
-  readOnlyMode,
-  onChangeReadOnlyMode,
   executorId,
   modelId,
   reasoningEffort,
@@ -186,7 +181,7 @@ export function GlobalAssistantView({
 
   const uploads=useFiles(JSON.stringify([effectiveScope,activeProject?.id,attachedTask?.id]),sending||!!pendingKey);
   const handleSend = async () => {
-    const trimmed = draft.trim() || (uploads.files.length ? "请只读分析所附文件并描述主要内容。" : "");
+    const trimmed = draft.trim() || (uploads.files.length ? "请分析所附文件并描述主要内容。" : "");
     if (!trimmed || uploads.loading || sending || pendingKey) return;
     onChangeDraft("");
     setSending(true);
@@ -202,7 +197,6 @@ export function GlobalAssistantView({
         reasoningEffort: reasoningEffort || undefined,
         expectedBranch: deliveryMode==="direct" ? activeProject?.currentBranch ?? "" : undefined,
         deliveryMode,
-        permLevel: readOnlyMode ? "read_only" : undefined,
         approvalPolicy: approvalPolicy || undefined,
         scopeLabel,
       });
@@ -222,7 +216,7 @@ export function GlobalAssistantView({
           `梳理 ${activeProject.name} 的目录结构并列出风险点`,
           hasRunningTaskInScope
             ? "先暂停当前进行中的子代理"
-            : `分析 ${activeProject.name} 的核心模块依赖关系（只读）`,
+            : `分析 ${activeProject.name} 的核心模块依赖关系`,
           "@deepseek 帮我对比两个实现方案的取舍",
         ]
       : [
@@ -246,7 +240,7 @@ export function GlobalAssistantView({
               </div>
               <h1 className="doc-title">选择一个本地项目目录</h1>
               <p style={{ margin: 0, color: "var(--ink-secondary)", fontSize: "14px", lineHeight: 1.65 }}>
-                添加目录后即可在超级助理中对话与派发子代理：Git 项目默认在独立分支推进，验收后再应用或合并；非 Git 普通目录默认只读保护。
+                添加目录后即可在超级助理中对话与派发子代理：Git 项目默认在独立分支推进，验收后再应用或合并；非 Git 普通目录直接写入原目录。
               </p>
               <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBlockStart: 4 }}>
                 <button
@@ -298,7 +292,7 @@ export function GlobalAssistantView({
                 {effectiveScope === "project" && activeProject
                   ? activeProject.isGitRepo
                     ? `在「${activeProject.name}」内发起新任务或问答；新任务按所选开发模式推进，补充旧任务可进入左侧任务线程`
-                    : `在普通目录「${activeProject.name}」（非 Git）内工作；当前默认${activeProject.defaultPermLevel === "read_only" ? "只读分析" : "直接修改原目录（串行互斥）"}`
+                    : `在普通目录「${activeProject.name}」（非 Git）内工作；直接修改原目录（串行互斥）`
                   : "跨项目统一问答、查询进度或通过 @项目名 / 控制指令调度子代理"}
               </span>
             </div>
@@ -372,7 +366,6 @@ export function GlobalAssistantView({
                     <div className="msg-user-bubble">
                       <div style={{ fontSize: "11px", color: "var(--ink-muted)", marginBlockEnd: 3 }}>
                         {entry.scopeLabel}
-                        {entry.requestMeta?.permLevel === "read_only" ? " · 仅分析不改代码" : ""}
                       </div>
                       {entry.inputText}
                       <FileStrip files={entry.attachments}/>
@@ -429,9 +422,6 @@ export function GlobalAssistantView({
                             ) : (
                               <span className="pill">任务已删除</span>
                             )}
-                            {(liveCreatedTask?.permLevel ?? r.task.permLevel) === "read_only" && (
-                              <span className="pill amber">只读分析</span>
-                            )}
                           </div>
                           <div className="delivery-bar-actions">
                             {liveCreatedTask &&
@@ -480,7 +470,6 @@ export function GlobalAssistantView({
                                 reasoningEffort: reasoningEffort || undefined, approvalPolicy: approvalPolicy || undefined,
                                 expectedBranch: deliveryMode==="direct" ? activeProject?.currentBranch ?? "" : undefined,
         deliveryMode,
-        permLevel: readOnlyMode ? "read_only" : undefined,
                               })}>基于此结果开发</button>
                             )}
                           </section>
@@ -685,7 +674,7 @@ export function GlobalAssistantView({
             />
           </div>
 
-          {projectSupportsIsolation && activeProject && !readOnlyMode && !attachedTask && (
+          {projectSupportsIsolation && activeProject && !attachedTask && (
             <div className="composer-context-bar">
               <select className="agent-select" aria-label="本次开发模式" value={deliveryMode}
                 onChange={e=>setOverride({id:activeProject.id,mode:e.target.value as "direct"|"isolated"})}>
@@ -695,7 +684,7 @@ export function GlobalAssistantView({
               <span>{activeProject.rootPath} · {activeProject.directAuthorized ? activeProject.currentBranch ?? "未绑定分支" : activeProject.defaultBranch} {deliveryMode==="isolated"?"· 新建独立工作树":"· 写入原目录"}</span>
             </div>
           )}
-          {deliveryMode!=="direct" && effectiveApprovalPolicy === "full_auto" && !readOnlyMode && (
+          {deliveryMode!=="direct" && effectiveApprovalPolicy === "full_auto" && (
             <div
               className="composer-context-bar"
               style={{ background: "var(--rose-bg, #fff1f2)", borderColor: "var(--rose)", color: "var(--rose)" }}
@@ -706,17 +695,6 @@ export function GlobalAssistantView({
 
           <div className="composer-subbar">
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className={`chip-toggle ${readOnlyMode ? "active" : ""}`}
-                aria-pressed={readOnlyMode}
-                onClick={() => onChangeReadOnlyMode(!readOnlyMode)}
-              >
-                <ShieldCheck size={13} aria-hidden="true" />
-                <span>仅分析不改代码</span>
-              </button>
-
-              {!readOnlyMode && (
                 <select
                   aria-label="权限审批方式"
                   className="agent-select"
@@ -737,7 +715,6 @@ export function GlobalAssistantView({
                     );
                   })}
                 </select>
-              )}
             </div>
 
             <div className="composer-tools">

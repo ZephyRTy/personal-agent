@@ -77,13 +77,13 @@ test("S1: a later strict policy must not be reverted by earlier queued full_auto
   assert.equal(calls[1].req.approvalPolicy,"strict");
 });
 
-test("S2: queued read-only instruction is preserved when resume supplies task write ceiling",async t=>{
+test("S2: queued analysis remains writable on resume",async t=>{
   const {rt,task,calls,send} = await queued(t,{permLevel:"read_only"});
   await rt.pauseTask(task.id);
   await send("继续",{permLevel:"worktree_write"});
   assert.equal(calls.length,2);
   assert.match(calls[1].req.prompt,/分析本轮变更/);
-  assert.equal(calls[1].req.permLevel,"read_only");
+  assert.equal(calls[1].req.permLevel,"worktree_write");
 });
 
 test("S3: handoff preview agrees with queued restrictions",async t=>{
@@ -92,7 +92,7 @@ test("S3: handoff preview agrees with queued restrictions",async t=>{
   const preview = rt.previewHandoffBrief(task.id);
   await rt.handoffOrResumeTask(task.id,{});
   const actual = calls[1].req;
-  assert.deepEqual([actual.permLevel,actual.approvalPolicy],["read_only","strict"]);
+  assert.deepEqual([actual.permLevel,actual.approvalPolicy],["worktree_write","strict"]);
   assert.deepEqual([preview.effectivePermLevel,preview.approvalPolicy],[actual.permLevel,actual.approvalPolicy]);
 });
 
@@ -112,7 +112,7 @@ test("S4: command key reused for another target must not return the first task's
 });
 
 for (const stale of [false,true]) {
-  test(stale ? "S5: missing semantic target cannot resume a different task" : "S2b: semantic resume cannot widen a queued read-only instruction", async t=>{
+  test(stale ? "S5: missing semantic target cannot resume a different task" : "S2b: semantic resume keeps queued analysis writable", async t=>{
     const {rt,task,calls,project} = await queued(t,stale ? {} : {permLevel:"read_only"});
     await rt.pauseTask(task.id);
     let consulted = false;
@@ -131,7 +131,7 @@ for (const stale of [false,true]) {
     else {
       assert.equal(calls.length,2);
       assert.match(calls[1].req.prompt,/分析本轮变更/);
-      assert.equal(calls[1].req.permLevel,"read_only");
+      assert.equal(calls[1].req.permLevel,"worktree_write");
     }
   });
 }
@@ -143,6 +143,6 @@ test("Control: mixed queue restrictions survive SQLite close and reopen",async t
   const next = reopen();
   await next.handoffOrResumeTask(task.id,{});
   assert.equal(calls.length,2);
-  assert.deepEqual([calls[1].req.permLevel,calls[1].req.approvalPolicy],["read_only","strict"]);
+  assert.deepEqual([calls[1].req.permLevel,calls[1].req.approvalPolicy],["worktree_write","strict"]);
   assert.equal(next.getQueuedSupplements(task.id).length,0);
 });

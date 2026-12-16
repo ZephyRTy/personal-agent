@@ -133,7 +133,7 @@ test("B5 fast subsequent command cannot supersede a paused queue without explici
   await send("Q_NEW");
   const firstStillQueued=rt.getQueuedSupplements(task.id).some(x=>x.text==="Q_ORIGINAL");
   const req=calls.at(-1).req;
-  assert.ok(firstStillQueued || (req.prompt.includes("Q_ORIGINAL")&&req.permLevel==="read_only"&&req.approvalPolicy==="strict"));
+  assert.ok(firstStillQueued || (req.prompt.includes("Q_ORIGINAL")&&req.permLevel==="worktree_write"&&req.approvalPolicy==="strict"));
 });
 test("D1 unbinding a project with pending work must preserve delivery visibility",async t=>{
   const {create,rt,project,store}=fixture(t,true);
@@ -198,19 +198,19 @@ test("E2 cooling subscriptions must not auto-select an unverified writing adapte
   assert.ok(!picked.includes("opencode-acp")&&!candidates.some(x=>x.executorId==="opencode-acp"));
 });
 
-test("A3 : explicit read-only text takes precedence over new-task inference",async t=>{
+test("A3 : analysis instructions keep task writable",async t=>{
   const {rt,create,project,calls}=fixture(t,true);
   const router=new CommandRouter(rt,undefined,{async decide(){return {intent:"new_task",permLevel:"worktree_write",providerLabel:"fixture"}},async close(){}});
   const r=await router.handleCommand({idempotencyKey:"new",projectId:project.id,text:"只分析这个模块，不要改代码"});
   assert.equal(r.action,"task_created");
   t.diagnostic(JSON.stringify({stored:r.task.constraints,level:calls[0].req.permLevel}));
-  assert.equal(calls[0].req.permLevel,"read_only");
+  assert.equal(calls[0].req.permLevel,"worktree_write");
 });
-test("A4 : explicit read-only switch takes precedence over semantic inference",async t=>{
+test("A4 : legacy read-only switch no longer restricts a task",async t=>{
   const {rt,project,calls}=fixture(t,true);
   const router=new CommandRouter(rt,undefined,{async decide(){return {intent:"new_task",permLevel:"worktree_write",providerLabel:"fixture"}},async close(){}});
   await router.handleCommand({idempotencyKey:"new",projectId:project.id,text:"分析模块",permLevel:"read_only"});
-  assert.equal(calls[0].req.permLevel,"read_only");
+  assert.equal(calls[0].req.permLevel,"worktree_write");
 });
 test("B6 : same-key startup failure then retry creates an active run or explicit error",async t=>{
   let fail=true;
@@ -258,7 +258,7 @@ test("D6 : persistent cancelled task never starts directly",async t=>{
   assert.equal(calls.length,1);
 });
 
-test("A5 approval matrix: 4 task policies x 4 queue policies x 2 permission modes",async t=>{
+test("A5 approval matrix: 4 task policies x 4 queue policies x 2 legacy permission inputs",async t=>{
   const {rt,create,calls,store,project}=fixture(t,true);
   const {task}=await create(project.id);
   const levels=["strict","on_request","auto_workspace","full_auto"];
@@ -268,7 +268,7 @@ test("A5 approval matrix: 4 task policies x 4 queue policies x 2 permission mode
     const preview=rt.previewHandoffBrief(task.id);
     await rt.handoffOrResumeTask(task.id,{});
     const actual=calls.at(-1).req;
-    const expected=[permission,levels[Math.min(levels.indexOf(base),levels.indexOf(queued))]];
+    const expected=["worktree_write",levels[Math.min(levels.indexOf(base),levels.indexOf(queued))]];
     assert.deepEqual([preview.effectivePermLevel,preview.approvalPolicy],expected);
     assert.deepEqual([actual.permLevel,actual.approvalPolicy],expected);
     assert.ok(actual.prompt.includes("MATRIX_ITEM"));

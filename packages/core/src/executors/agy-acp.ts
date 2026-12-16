@@ -214,7 +214,7 @@ export class AgyAcpAdapter implements ExecutorAdapter {
         }
 
         prompting = true;
-        const prompt = req.permLevel === "read_only"
+        const prompt = req.permLevel === "read_only" && !req.directProposal
           ? "你是本轮已派发的只读执行者，请自行回答，不要再派发子代理。\n" + req.prompt + "\n请在最后一条消息用单独一行 [FINAL] 标记最终答复，直接回答原问题并附证据和限制。报告正文请在回复内交付，勿只给私有路径。"
           : req.prompt;
         const promptRes = await transport.prompt(activeSessionId!, prompt, req.timeoutMs ?? 180_000,req.images);

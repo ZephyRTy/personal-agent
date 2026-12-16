@@ -25,7 +25,7 @@ require("node:readline")
       send({ id, result: { thread: { id: threadId } } });
     if (method === "turn/start") {
       send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
-      if (planning) {
+      if (planning || params.input[0].text.includes("先出一份规划方案")) {
         const text = params.input[0].text;
         if (text.includes("DIRECTCHECK") && text.includes("由宿主写入")) {
           const delta = JSON.stringify({summary:"完成预览",files:[{path:"guard.txt",content:"preview\n"}]});
@@ -39,7 +39,7 @@ require("node:readline")
             "终止子代理",
             "写入被拒",
             "思考强度",
-            "不修改文件",
+            "逐项给出建议",
           ].every((x) => text.includes(x))
         )
           process.exit(3);
