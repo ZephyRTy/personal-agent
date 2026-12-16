@@ -1,6 +1,7 @@
 import {FileStrip,useFiles} from "./Attachments.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  approvalForDelivery,
   detectExecutorDirective,
   pickHandoffCandidates,
   type ApprovalPolicy,
@@ -154,6 +155,9 @@ export function TaskWorkspace({
     }
   }
 
+  const displayPolicy = approvalForDelivery(task.approvalPolicy, !!task.directRoot);
+  const approvalReasons = new Map(events.filter(e => e.eventType === "approval_requested" && e.payload.reason)
+    .map(e => [String(e.payload.approvalId), String(e.payload.reason)]));
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
   const isStopUnconfirmed = recoveryInfo?.kind === "stop_unconfirmed";
   const isWaitingApproval = (task.status === "needs_input" && !detail.idlePrompt) || pendingApprovals.length > 0;
@@ -564,7 +568,7 @@ export function TaskWorkspace({
     setNotice(null);
     try {
       const res = await client.updateTaskPolicy(task.id, nextPolicy, applyMode);
-      const label = friendlyApprovalPolicyLabel(nextPolicy);
+      const label = friendlyApprovalPolicyLabel(res.task.approvalPolicy);
       const text = res.pausedForPolicyChange
         ? `已暂停当前轮次并确认进程停止，本任务审批方式已切换为「${label}」，点击继续后按新策略启动。`
         : res.effectiveImmediately
@@ -856,22 +860,23 @@ export function TaskWorkspace({
                     fontSize: "11.5px",
                     padding: "2px 6px",
                     color:
-                      approvalPolicyTone(task.approvalPolicy) === "rose"
+                      approvalPolicyTone(displayPolicy) === "rose"
                         ? "var(--rose)"
-                        : approvalPolicyTone(task.approvalPolicy) === "amber"
+                        : approvalPolicyTone(displayPolicy) === "amber"
                           ? "var(--amber)"
                           : undefined,
                   }}
                   disabled={isClosed}
-                  value={task.approvalPolicy}
+                  value={displayPolicy}
                   onChange={(e) => void handleChangeApprovalPolicy(e.target.value as ApprovalPolicy)}
                 >
                   {APPROVAL_POLICY_OPTIONS.map((opt) => {
-                    const disabled = opt.requiresGitIsolation && !project?.isGitRepo;
+                    const isolatedOnly = !!task.directRoot && opt.value === "full_auto";
+                    const disabled = isolatedOnly || (opt.requiresGitIsolation && !project?.isGitRepo);
                     return (
                       <option key={opt.value} value={opt.value} disabled={disabled}>
                         审批：{opt.shortLabel}
-                        {disabled ? "（仅 Git）" : ""}
+                        {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git）" : ""}
                       </option>
                     );
                   })}
@@ -1338,6 +1343,7 @@ export function TaskWorkspace({
                     在终端查看
                   </button>
                 </div>
+                {approvalReasons.has(apr.id) && <p>{approvalReasons.get(apr.id)}</p>}
                 {Object.keys(apr.toolArgs).length > 0 && (
                   <pre className="approval-code">{JSON.stringify(apr.toolArgs, null, 2)}</pre>
                 )}

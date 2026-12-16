@@ -10,6 +10,7 @@ import {
   detectExecutorDirective,
   evaluateApprovalByPolicy,
   narrowApprovalPolicy,
+  approvalForDelivery,
   resolveEffectiveApprovalPolicy,
   WRITE_TOOL_NAME_PATTERN,
   resolveWireModelAndEffort,
@@ -519,6 +520,7 @@ export class TaskRuntimeEngine {
       ? narrowApprovalPolicy([opts.approvalPolicy, ...queuedPolicies])
       : narrowApprovalPolicy([task.approvalPolicy, ...queuedPolicies]);
     const effectiveApprovalPolicy = resolveEffectiveApprovalPolicy({
+      directProposal: !!task.directRoot,
       requested: mergedPolicy,
       taskPolicy: task.approvalPolicy,
       projectPolicy: project?.defaultApprovalPolicy ?? null,
@@ -749,6 +751,7 @@ export class TaskRuntimeEngine {
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    policy = approvalForDelivery(policy, !!task.directRoot);
     const isGitRepo = Boolean(project?.isGitRepo);
     if (!isGitRepo && (policy === "auto_workspace" || policy === "full_auto")) {
       throw new Error("非 Git 普通目录无独立工作区隔离，最高仅支持「高风险确认」或「每步确认」。");
@@ -803,6 +806,7 @@ export class TaskRuntimeEngine {
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    policy = approvalForDelivery(policy, !!task.directRoot);
     const isGitRepo = Boolean(project?.isGitRepo);
     if (!isGitRepo && (policy === "auto_workspace" || policy === "full_auto")) {
       throw new Error("非 Git 普通目录无独立工作区隔离，最高仅支持「高风险确认」或「每步确认」。");
@@ -922,7 +926,9 @@ export class TaskRuntimeEngine {
     if (!project) throw Error("未绑定本地项目目录，请先选择具体项目。");
     const permLevel = "worktree_write";
     const executorId = input.executorId ?? project?.defaultExecutorId ?? "agy-acp";
+    const useDirect = (input.deliveryMode ?? project.defaultDeliveryMode) === "direct";
     const approvalPolicy = resolveEffectiveApprovalPolicy({
+      directProposal: useDirect,
       requested: input.approvalPolicy,
       projectPolicy: project?.defaultApprovalPolicy ?? null,
       isGitRepo: Boolean(project?.isGitRepo),
@@ -937,7 +943,6 @@ export class TaskRuntimeEngine {
       if(input.attachments.some(f=>f.mime!=="text/plain")&&catalog?.models.find(m=>selected?m.id===selected:m.isDefault)?.acceptsImages===false)
         throw Error("所选模型不支持图片，请切换支持视觉输入的模型");
     }
-    const useDirect = (input.deliveryMode ?? project?.defaultDeliveryMode)==="direct";
     if (useDirect && (!project?.directAuthorized || !project.isGitRepo || !["agy-acp","codex-exec"].includes(executorId)))
       throw Error("直接开发需要项目明确授权并使用 AGY 或 Codex");
     const binding=useDirect ? direct.identity(project!.rootPath) : undefined;
@@ -1159,6 +1164,7 @@ export class TaskRuntimeEngine {
       fallbackModelId: execCfg?.defaultModel ?? adapter.defaultModel,
     });
     const effectiveApprovalPolicy = resolveEffectiveApprovalPolicy({
+      directProposal: isDirect,
       requested: opts.approvalPolicy,
       taskPolicy: task.approvalPolicy,
       projectPolicy: project?.defaultApprovalPolicy ?? null,
@@ -1220,7 +1226,7 @@ export class TaskRuntimeEngine {
         modelId: resolvedWire.wireModelId,
         reasoningEffort: resolvedWire.wireEffort,
         permLevel: effectivePermLevel,
-        approvalPolicy: isDirect && effectiveApprovalPolicy !== "auto_workspace" ? "strict" : effectiveApprovalPolicy,
+        approvalPolicy: effectiveApprovalPolicy,
         resumeSessionId: isDirect ? undefined : opts.resumeSessionId,
         logFilePath,
         onRuntimeInfo: (info) => {
@@ -1325,6 +1331,8 @@ export class TaskRuntimeEngine {
           }
 
           const { approval } = this.store.createApproval({
+            reason: evalRes.reason,
+            matchedRule: evalRes.matchedRule,
             taskId,
             runId: run.id,
             externalRequestId: payload.externalRequestId,

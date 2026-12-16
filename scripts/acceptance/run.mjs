@@ -605,6 +605,10 @@ async function run() {
       "write before consent",
     );
     await page.getByRole("button", { name: "终止任务", exact: true }).waitFor();
+    const reason = paused.events.find(e=>e.eventType==="approval_requested" &&
+      e.payload.approvalId===paused.approvals[0].id)?.payload.reason;
+    check(!!reason, "missing approval reason");
+    await page.locator(".approval-box").getByText(reason,{exact:true}).waitFor();
     await shot("02-pending");
     await closeWindow();
     await launch();
@@ -793,8 +797,11 @@ async function run() {
     await mode.selectOption("direct");
     await until("direct authorization",async()=> (await api("/api/projects")).projects[0].defaultDeliveryMode==="direct");
     await page.getByRole("button",{name:"超级助理",exact:true}).click();
-    check(await page.getByLabel("本次开发模式").inputValue()==="direct","wrong project default");
+    // Project persistence can precede the renderer's refreshed project list.
+    await until("direct project default in composer", async () =>
+      await page.getByLabel("本次开发模式").inputValue() === "direct");
     const policy = page.getByLabel("权限审批方式",{exact:true});
+    check(await policy.locator('option[value="full_auto"]').isDisabled(), "direct native bypass enabled");
     await policy.selectOption({label:"工作区自动审批"});
     check(await policy.inputValue()==="auto_workspace","direct workspace approval selection failed");
     await page.locator("#global-composer-input").fill("@codex DIRECTCHECK 修改 guard.txt");
@@ -804,6 +811,9 @@ async function run() {
     await page.locator(".sidebar-task-btn").filter({hasText:"DIRECTCHECK"}).first().click();
     await page.getByLabel("直接开发交付").waitFor();
     check(!await page.getByRole("button",{name:"应用改动（不提交）"}).count(),"direct apply button visible");
+    const activePolicy = page.getByLabel("本任务审批方式",{exact:true});
+    check(await activePolicy.inputValue() === "auto_workspace" &&
+      await activePolicy.locator('option[value="full_auto"]').isDisabled(), "direct policy changed after dispatch");
     await shot("05-direct");
     page.once("dialog", dialog=>dialog.accept());
     await page.getByRole("button",{name:"撤销本次改动"}).click();

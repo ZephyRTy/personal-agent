@@ -1047,6 +1047,8 @@ export class HarnessStore {
   // ---------- Approvals (F01 Atomic & Fail-Closed) ----------
 
   createApproval(input: {
+    reason?: string;
+    matchedRule?: string;
     taskId: string;
     runId: string;
     externalRequestId: string;
@@ -1085,6 +1087,8 @@ export class HarnessStore {
         runId: input.runId,
         eventType: "approval_requested",
         payload: {
+          reason: input.reason,
+          matchedRule: input.matchedRule,
           approvalId: id,
           toolName: input.toolName,
           toolSummary: input.toolSummary,

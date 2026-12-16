@@ -224,7 +224,7 @@ export function SettingsSheet({
                           const disabled = opt.requiresGitIsolation && !p.isGitRepo;
                           return (
                             <option key={opt.value} value={opt.value} disabled={disabled}>
-                              审批：{opt.shortLabel}
+                              审批：{opt.shortLabel}{opt.value === "full_auto" ? "（直接开发使用工作区自动审批）" : ""}
                               {disabled ? "（仅 Git）" : ""}
                             </option>
                           );

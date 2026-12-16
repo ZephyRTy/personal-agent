@@ -124,7 +124,7 @@ export class AgyAcpAdapter implements ExecutorAdapter {
       replyText = "";
     };
 
-    const useFullAuto = req.permLevel === "worktree_write" && req.approvalPolicy === "full_auto";
+    const useFullAuto = !req.directProposal && req.permLevel === "worktree_write" && req.approvalPolicy === "full_auto";
     const acpArgs = [
       "--settings",
       '{"modelProvider":""}',

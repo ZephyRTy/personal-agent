@@ -102,7 +102,13 @@ export function narrowApprovalPolicy(
   return strictest;
 }
 
+// Native permission bypass belongs only to isolated development.
+export function approvalForDelivery(policy: ApprovalPolicy, direct: boolean): ApprovalPolicy {
+  return direct && policy === "full_auto" ? "auto_workspace" : policy;
+}
+
 export function resolveEffectiveApprovalPolicy(input: {
+  directProposal?: boolean;
   requested?: ApprovalPolicy | null;
   taskPolicy?: ApprovalPolicy | null;
   projectPolicy?: ApprovalPolicy | null;
@@ -114,7 +120,7 @@ export function resolveEffectiveApprovalPolicy(input: {
   if (!input.isGitRepo && (chosen === "auto_workspace" || chosen === "full_auto")) {
     return "on_request";
   }
-  return chosen;
+  return approvalForDelivery(chosen, !!input.directProposal);
 }
 
 function extractCommandString(toolSummary: string, toolArgs: Record<string, unknown>): string {
@@ -160,7 +166,7 @@ function commandStages(raw: string): string[][] | null {
   const stages: string[][] = [[]];
   let rest = raw.trim();
   while (rest) {
-    const token = /^(?:2>\s*\/dev\/null(?=\s|$)|&&|\|\||\||"[^"\\]*(?:\\\|[^"\\]*)*"|'[^']*'|[^\s"';&|<>\\(){}]+)/.exec(rest)?.[0];
+    const token = /^(?:2>\s*\/dev\/null(?=\s|$)|&&|\|\||\||"(?:[^"\\]|\\[^"\\])*"|'[^']*'|[^\s"';&|<>\\(){}]+)/.exec(rest)?.[0];
     if (!token) return null;
     rest = rest.slice(token.length);
     const stage = stages[stages.length-1];
@@ -177,14 +183,57 @@ function commandStages(raw: string): string[][] | null {
   return stages;
 }
 
+// Only skip a verified pattern operand. Unknown options may consume the
+// next argument, so never guess which remaining operand is a search path.
+function searchPaths(program: string, args: string[]): string[] | null {
+  let pattern = false;
+  let positional = false;
+  let options = true;
+  const paths: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (options && a === "--") { options = false; continue; }
+    if (options && a.startsWith("-") && a !== "-") {
+      // -r is recursive in grep but consumes a replacement in ripgrep.
+      if (program === "rg" && /^-[^-]*[rR]/.test(a)) return null;
+      if (program === "grep" && (/^-[^-]*[gTtR]/.test(a) || a === "--files")) return null;
+      if (a === "--files") {
+        if (pattern) return null;
+        pattern = true; // All operands in file listing mode are paths.
+      } else if (a === "-e" || a === "--regexp") {
+        if (positional) return null;
+        if (++i >= args.length) return null;
+        pattern = true;
+      } else if (/^--regexp=/.test(a)) {
+        if (positional) return null;
+        pattern = true;
+      } else if (/^(?:-[gABCmtT]|--(?:glob|iglob|type|type-not|max-count|context|after-context|before-context|max-depth))$/.test(a)) {
+        if (++i >= args.length || args[i].startsWith("-")) return null;
+      } else if (!/^-(?:[niFHwvlchsorREaIxNUS]+|[ABCm]\d+)$/.test(a) &&
+                 !/^--(?:hidden|no-ignore|line-number|ignore-case|fixed-strings|smart-case|files-with-matches|no-heading|heading|word-regexp|stats|json|count|column|vimgrep|no-filename|with-filename|multiline|pcre2|glob=.+|type=.+|color=(?:never|auto|always))$/.test(a)) {
+        return null;
+      }
+    } else if (!pattern) {
+      positional = true;
+      pattern = true;
+    } else {
+      paths.push(a);
+    }
+  }
+  return pattern ? paths : null;
+}
+
 function routineCommand(raw: string, root: string, checkPath?: (path: string) => boolean): boolean {
   const stages = commandStages(raw);
   if (!stages) return false;
   return stages.every(words => {
     const text = words.join(" ");
     const args = words.slice(1);
-    for (const arg of args) {
-      const path = arg.replace(/^--?[\w-]+=/,"");
+    const search = words[0] === "rg" || words[0] === "grep";
+    const paths = search ? searchPaths(words[0], args) : args;
+    if (!paths) return false;
+    for (const arg of paths) {
+      const path = search ? arg : arg.replace(/^--?[\w-]+=/,"");
       if (/^-[a-zA-Z]+(?:\/|\.\.\/)/.test(path)) return false;
       if (/^~|(?:^|\/)\.\.(?:\/|$)/.test(path) || isPathOutsideWorkspace(path,root) || (checkPath && !checkPath(path))) return false;
     }
@@ -329,7 +378,7 @@ export function evaluateApprovalByPolicy(input: ApprovalEvaluationInput): Approv
 
   // Same workspace contract for both delivery modes. Check before legacy
   // direct defaults and prefix grants so a prior grant cannot expand the scope.
-  if (input.policy === "auto_workspace" && input.permLevel === "worktree_write" && input.isGitRepo) {
+  if (approvalForDelivery(input.policy, !!input.directProposal) === "auto_workspace" && input.permLevel === "worktree_write" && input.isGitRepo) {
     const root = input.worktreePath;
     const paths = extractCandidatePaths(input.toolArgs);
     const outside = !root || paths.some(p => input.isWorkspacePath && !input.isWorkspacePath(p));
@@ -342,7 +391,10 @@ export function evaluateApprovalByPolicy(input: ApprovalEvaluationInput): Approv
       : isReadOnlyTool || (isWriteTool && hasTarget));
     return allowed
       ? {decision:"auto_allow", reason:"工作区自动审批通过", matchedRule:"policy_auto_workspace", patternKey}
-      : {decision:"require_user", reason:"操作可能删除文件、超出工作区或不属于常规开发命令，请确认", matchedRule:"workspace_review", patternKey};
+      : {decision:"require_user", reason: outside ? "目标路径超出工作区或无法确认其归属"
+          : destructive ? "删除、移动或修改 Git 元数据需要确认"
+          : isShellTool ? "无法确认命令及其参数仅在工作区内执行常规操作"
+          : "无法确认工具的操作范围或写入目标", matchedRule:"workspace_review", patternKey};
   }
 
   // Direct development journals edits through the host. A compound command

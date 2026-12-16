@@ -255,9 +255,14 @@ for (const mode of ["direct", "isolated"] as const) {
     const rt = new TaskRuntimeEngine({dataDir:temp,store,registry});
     t.after(async () => {await rt.shutdownAll(); store.close();});
     const project = rt.registerProject({rootPath:root,name:"policy",scopePartition:"personal",defaultExecutorId:mock.id});
-    rt.updateProject(project.id,{directAuthorized:true,defaultDeliveryMode:mode,defaultApprovalPolicy:"auto_workspace"});
+    rt.updateProject(project.id,{directAuthorized:true,defaultDeliveryMode:mode,defaultApprovalPolicy:mode === "direct" ? "full_auto" : "auto_workspace"});
     mock.startRun = async req => {
       assert.equal(req.approvalPolicy,"auto_workspace");
+      if (mode === "direct") {
+        assert.equal(store.getTask(req.taskId)?.approvalPolicy, "auto_workspace");
+        rt.updateTaskApprovalPolicy(req.taskId, "on_request");
+        assert.equal(rt.updateTaskApprovalPolicy(req.taskId, "full_auto").approvalPolicy, "auto_workspace");
+      }
       symlinkSync(temp,join(req.cwd,"outside-link"));
       const check = async (id:string,toolName:string,toolArgs:Record<string,string>,auto:boolean) => {
         const decision = req.onPermissionRequest({
@@ -266,7 +271,11 @@ for (const mode of ["direct", "isolated"] as const) {
         });
         const entry = store.listApprovals(req.taskId).find(a=>a.externalRequestId===id)!;
         assert.equal(entry.status,auto?"auto_approved_by_policy":"pending",id);
-        if (!auto) rt.resolveApproval(entry.id,{runId:req.runId,decision:"reject_once"});
+        if (!auto) {
+          const event = store.listEventsByTask(req.taskId).find(e => e.payload.approvalId === entry.id);
+          assert.ok(event?.payload.reason);
+          rt.resolveApproval(entry.id,{runId:req.runId,decision:"reject_once"});
+        }
         assert.equal((await decision).optionId,auto?"allow":"deny");
       };
       await check("query","run_command",{CommandLine:"git branch -a && git worktree list"},true);
@@ -274,6 +283,8 @@ for (const mode of ["direct", "isolated"] as const) {
       await check("build","commandExecution",{command:"npm run build",cwd:req.cwd},true);
       await check("write","write_to_file",{TargetFile:join(req.cwd,"ok.ts")},true);
       await check("outside","edit_file",{path:"outside-link/new.ts"},false);
+      await check("search","run_command",{CommandLine:'rg -n "/plan" src'},true);
+      await check("link","run_command",{CommandLine:'rg -n "/plan" outside-link/new.ts'},false);
       await check("remove","delete_file",{path:"page"},false);
       await check("push","run_command",{CommandLine:"git push origin main"},false);
       return {
@@ -284,7 +295,7 @@ for (const mode of ["direct", "isolated"] as const) {
     };
     const {task} = await rt.createAndStartTask({projectId:project.id,title:"approval",goal:"verify policy"});
     for(let i=0;i<60 && store.getTask(task.id)?.activeRunId;i++) await wait(50);
-    assert.equal(store.listApprovals(task.id).length,7);
+    assert.equal(store.listApprovals(task.id).length,9);
     assert.equal(store.getTask(task.id)?.status,"failed");
   });
 }

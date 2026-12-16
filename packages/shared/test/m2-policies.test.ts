@@ -386,3 +386,26 @@ test("工作区自动审批在直接开发和隔离开发中对同一操作作�
     ]) assert.equal(evaluateApprovalByPolicy({...base,toolName,toolSummary:path,toolArgs:{TargetFile:path}}).decision,expected);
   }
 });
+
+test("AGY direct legacy full_auto and workspace approval replay the same logged searches safely", () => {
+  for (const policy of ["full_auto", "auto_workspace"] as const) {
+    const evaluate = (cmd:string) => evaluateApprovalByPolicy({
+      policy, directProposal:true, isGitRepo:true, worktreePath:"/tmp/demo", permLevel:"worktree_write",
+      toolName:"run_command", toolSummary:cmd, toolArgs:{CommandLine:cmd}, taskAllowPatterns:new Set(["cmd:rg -n"]),
+    });
+    for (const cmd of [
+      "git branch -a && git worktree list", "git status -s && git log -n 5 --oneline", "git log -n 5 --oneline",
+      'rg -n "直接开发：本任务可写|Continue the task" apps packages',
+      'rg -n "clean-row|clean-section|reading-column" apps/desktop/src',
+      String.raw`rg -n "^\.(btn|agent-select|chip-toggle|pill)" apps/desktop/src/styles/workbench.css`,
+      'rg -n "/plan" /tmp/demo/packages/core', 'grep -rn -- "/plan" src',
+      'rg -g "*.tsx" -n -e "/plan" -e "/goal" src', 'rg --files apps',
+    ]) assert.equal(evaluate(cmd).matchedRule,"policy_auto_workspace",cmd);
+    for (const cmd of [
+      'rg -n "/plan" /tmp/outside', 'rg -n "abc" ../../outside', 'rg -n "/tmp/out" -e pattern',
+      'rg -n "/plan" src && rm -rf src', 'rg -n "a|b" src | sh', 'rg --files /tmp/other',
+      'rg -f /tmp/patterns src', 'rg --pre=sh a src', 'rg -n "$(pwd)" src', 'rg -n "a" > file',
+      'rm -rf /tmp/verify-settings-ui', 'node -e "console.log(1)"', 'npx --offline unknown search',
+    ]) assert.equal(evaluate(cmd).decision,"require_user",cmd);
+  }
+});

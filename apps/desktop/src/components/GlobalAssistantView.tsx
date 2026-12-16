@@ -1,6 +1,7 @@
 import {FileStrip,useFiles} from "./Attachments.tsx";
 import { useEffect, useRef, useState } from "react";
 import { ContextPreview } from "./ContextPreview.tsx";
+import { approvalForDelivery } from "@personal-agent/shared";
 import type { ContextSelection, ApprovalPolicy, CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
 import {
   ArrowUp,
@@ -179,6 +180,8 @@ export function GlobalAssistantView({
     approvalPolicy ||
     (effectiveScope === "project" && activeProject ? activeProject.defaultApprovalPolicy : "on_request");
 
+  const direct = deliveryMode === "direct";
+  const selectedPolicy = approvalPolicy ? approvalForDelivery(approvalPolicy, direct) : "";
   const uploads=useFiles(JSON.stringify([effectiveScope,activeProject?.id,attachedTask?.id]),sending||!!pendingKey);
   const handleSend = async () => {
     const trimmed = draft.trim() || (uploads.files.length ? "请分析所附文件并描述主要内容。" : "");
@@ -197,7 +200,7 @@ export function GlobalAssistantView({
         reasoningEffort: reasoningEffort || undefined,
         expectedBranch: deliveryMode==="direct" ? activeProject?.currentBranch ?? "" : undefined,
         deliveryMode,
-        approvalPolicy: approvalPolicy || undefined,
+        approvalPolicy: selectedPolicy || undefined,
         scopeLabel,
       });
       uploads.reset();
@@ -467,7 +470,7 @@ export function GlobalAssistantView({
                                 referenceRunId: liveCreatedTask.latestResult?.runId,
                                 text: "基于这份分析结果开发并验证修复", scopeLabel,
                                 executorId: executorId || undefined, modelId: modelId || undefined,
-                                reasoningEffort: reasoningEffort || undefined, approvalPolicy: approvalPolicy || undefined,
+                                reasoningEffort: reasoningEffort || undefined, approvalPolicy: selectedPolicy || undefined,
                                 expectedBranch: deliveryMode==="direct" ? activeProject?.currentBranch ?? "" : undefined,
         deliveryMode,
                               })}>基于此结果开发</button>
@@ -684,6 +687,9 @@ export function GlobalAssistantView({
               <span>{activeProject.rootPath} · {activeProject.directAuthorized ? activeProject.currentBranch ?? "未绑定分支" : activeProject.defaultBranch} {deliveryMode==="isolated"?"· 新建独立工作树":"· 写入原目录"}</span>
             </div>
           )}
+          {direct && effectiveApprovalPolicy === "full_auto" && (
+            <div className="composer-context-bar">直接开发使用工作区自动审批。完全跳过审批仅适用于隔离开发。</div>
+          )}
           {deliveryMode!=="direct" && effectiveApprovalPolicy === "full_auto" && (
             <div
               className="composer-context-bar"
@@ -699,18 +705,19 @@ export function GlobalAssistantView({
                   aria-label="权限审批方式"
                   className="agent-select"
                   title="选择工具调用与命令执行的权限审批方式"
-                  value={approvalPolicy}
+                  value={selectedPolicy}
                   onChange={(e) => onChangeApprovalPolicy(e.target.value as ApprovalPolicy | "")}
                 >
                   <option value="">
-                    审批：{friendlyApprovalPolicyLabel(effectiveScope === "project" ? activeProject?.defaultApprovalPolicy : "on_request")}（默认）
+                    审批：{friendlyApprovalPolicyLabel(approvalForDelivery(effectiveScope === "project" && activeProject ? activeProject.defaultApprovalPolicy : "on_request", direct))}（默认）
                   </option>
                   {APPROVAL_POLICY_OPTIONS.map((opt) => {
-                    const disabled = opt.requiresGitIsolation && !projectSupportsIsolation;
+                    const isolatedOnly = direct && opt.value === "full_auto";
+                    const disabled = isolatedOnly || (opt.requiresGitIsolation && !projectSupportsIsolation);
                     return (
                       <option key={opt.value} value={opt.value} disabled={disabled}>
                         {opt.shortLabel}
-                        {disabled ? "（仅 Git 仓库）" : ""}
+                        {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git 仓库）" : ""}
                       </option>
                     );
                   })}
