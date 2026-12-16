@@ -6,6 +6,12 @@ export interface HarnessDesktopBridge {
     wsUrl: string;
     authToken: string;
     dataDir: string;
+    userDataDir?: string;
+    port?: number;
+    pid?: number;
+    fingerprint?: string;
+    instanceLabel?: string;
+    commitSha?: string;
   }>;
   pickDirectory(): Promise<string | null>;
   openDataDir(): Promise<boolean>;

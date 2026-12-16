@@ -27,7 +27,15 @@ const core = createHarnessCore({
   onShutdownRequested: handleShutdown,
 });
 const recovered = core.runtime.recoverOnBoot();
-await core.server.start();
+try {
+  await core.server.start();
+} catch (err: any) {
+  console.error(
+    `Failed to start Core Daemon on port ${port} (dataDir=${dataDir}): ${err?.code ?? ""} ${err?.message ?? String(err)}`
+  );
+  core.store.close();
+  process.exit(1);
+}
 
 const runtimeInfoFile = join(dataDir, "daemon.json");
 writeFileSync(

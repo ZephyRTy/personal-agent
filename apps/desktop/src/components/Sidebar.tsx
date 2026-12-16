@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from "lucide-react";
 
+import type { DaemonConnection } from "../lib/client.ts";
 import {
   ACTIVE_TASK_GROUPS,
   CLOSED_TASK_STATUSES,
@@ -23,6 +24,7 @@ export type AppView = "assistant" | "task" | "board" | "settings";
 
 interface SidebarProps {
   online: boolean;
+  connection: DaemonConnection;
   projects: Project[];
   activeProject: Project | null;
   allTasks: Task[];
@@ -37,6 +39,7 @@ interface SidebarProps {
 
 export function Sidebar({
   online,
+  connection,
   projects,
   activeProject,
   allTasks,
@@ -91,6 +94,33 @@ export function Sidebar({
           </span>
         )}
       </div>
+
+      {/* S0: Explicit Instance Identity Banner for Candidate / Isolated Builds */}
+      {connection.instanceLabel && (
+        <div
+          style={{
+            margin: "0 10px 8px",
+            padding: "5px 9px",
+            borderRadius: "var(--radius-sm)",
+            background: "var(--amber-bg)",
+            border: "1px solid var(--amber-border)",
+            color: "var(--amber)",
+            fontSize: "11.5px",
+            fontWeight: 600,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+          }}
+          title={`隔离实例：端口 ${connection.port ?? "—"} · PID ${connection.pid ?? "—"} · 数据目录 ${connection.dataDir}`}
+        >
+          <span>{connection.instanceLabel}</span>
+          <span className="mono" style={{ fontSize: "11px" }}>
+            {connection.port ? `:${connection.port}` : ""}
+            {connection.commitSha ? ` · ${connection.commitSha}` : ""}
+          </span>
+        </div>
+      )}
 
       {/* Project Switcher (Top Primary Context Anchor) */}
       <div className="sidebar-project-switcher" ref={switcherRef}>

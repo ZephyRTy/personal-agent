@@ -630,6 +630,7 @@ export function App() {
     <div className={`app-shell ${showRightPanel ? "with-right-panel" : ""}`}>
       <Sidebar
         online={online}
+        connection={client.connection}
         projects={projects}
         activeProject={activeProject}
         allTasks={tasks}

@@ -24,3 +24,4 @@ build/
 *.sqlite-wal
 logs/
 *.log
+.candidate-data/

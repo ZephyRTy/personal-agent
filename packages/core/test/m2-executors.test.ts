@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   CodexExecAdapter,
   CommandRouter,
@@ -549,4 +551,109 @@ test("M2 WP2+WP3+Policy: auto_workspace blacklist, allow_for_task isolation, bid
   assert.equal(runtime.isLatestSnapshotStale(staleTask.id), false);
   writeFileSync(join(staleTask.worktreePath!, "src/v.ts"), "export const v = 2;\n");
   assert.equal(runtime.isLatestSnapshotStale(staleTask.id), true, "Editing after verify MUST mark snapshot stale");
+});
+
+function allocateFreePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const srv = createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolvePort(port));
+    });
+    srv.on("error", reject);
+  });
+}
+
+async function waitForDaemonJson(filePath: string, timeoutMs = 5000): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(filePath)) {
+      try {
+        const info = JSON.parse(readFileSync(filePath, "utf8"));
+        const res = await fetch(`${info.baseUrl}/health`, { signal: AbortSignal.timeout(800) });
+        if (res.ok) return info;
+      } catch {
+        // retry
+      }
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`Timed out waiting for daemon at ${filePath}`);
+}
+
+test("M2 S0: Dual-instance CLI isolation, explicit port-conflict failure, and independent shutdown", async (t) => {
+  const baseDir = mkdtempSync(join(tmpdir(), "harness-s0-dual-"));
+  const dirA = join(baseDir, "stable-a");
+  const dirB = join(baseDir, "candidate-b");
+  mkdirSync(dirA, { recursive: true });
+  mkdirSync(dirB, { recursive: true });
+
+  const portA = await allocateFreePort();
+  const portB = await allocateFreePort();
+  const cliEntry = resolve(dirname(fileURLToPath(import.meta.url)), "../src/cli.ts");
+
+  const procA = spawn("node", ["--no-warnings=ExperimentalWarning", cliEntry], {
+    env: { ...process.env, HARNESS_DATA_DIR: dirA, HARNESS_PORT: String(portA) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let procB: ReturnType<typeof spawn> | null = null;
+
+  t.after(async () => {
+    for (const p of [procB, procA]) {
+      if (p && p.exitCode === null) {
+        p.kill("SIGTERM");
+        await new Promise((r) => p.once("exit", r));
+      }
+    }
+    rmSync(baseDir, { recursive: true, force: true });
+  });
+
+  const infoA = await waitForDaemonJson(join(dirA, "daemon.json"));
+  assert.equal(infoA.pid, procA.pid);
+  assert.equal(infoA.baseUrl, `http://127.0.0.1:${portA}`);
+
+  // 1. Deliberate port conflict: Candidate B tries to bind Stable A's port -> MUST fail explicitly & leave A untouched
+  let conflictStderr = "";
+  const conflictProc = spawn("node", ["--no-warnings=ExperimentalWarning", cliEntry], {
+    env: { ...process.env, HARNESS_DATA_DIR: dirB, HARNESS_PORT: String(portA) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  conflictProc.stderr.on("data", (d) => {
+    conflictStderr += d.toString();
+  });
+  const conflictExitCode = await new Promise<number | null>((resolveExit) => {
+    conflictProc.once("exit", (code) => resolveExit(code));
+  });
+  assert.notEqual(conflictExitCode, 0, "Port conflict MUST exit with non-zero code");
+  assert.match(conflictStderr, /EADDRINUSE/i, "Port conflict stderr MUST surface EADDRINUSE");
+  assert.equal(existsSync(join(dirB, "daemon.json")), false, "Failed candidate MUST NOT write daemon.json");
+
+  // Stable A MUST remain healthy with the exact same PID
+  const healthA1 = await fetch(`${infoA.baseUrl}/health`).then((r) => r.json());
+  assert.equal(healthA1.ok, true);
+  assert.equal(procA.exitCode, null);
+
+  // 2. Start Candidate B on its own portB + dirB -> both run independently
+  procB = spawn("node", ["--no-warnings=ExperimentalWarning", cliEntry], {
+    env: { ...process.env, HARNESS_DATA_DIR: dirB, HARNESS_PORT: String(portB) },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const infoB = await waitForDaemonJson(join(dirB, "daemon.json"));
+  assert.notEqual(infoB.pid, infoA.pid);
+  assert.notEqual(infoB.authToken, infoA.authToken);
+  assert.equal(infoB.baseUrl, `http://127.0.0.1:${portB}`);
+
+  // 3. Shut down Candidate B via its own HTTP endpoint -> Stable A stays completely unaffected
+  const shutdownB = await fetch(`${infoB.baseUrl}/api/system/shutdown`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${infoB.authToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.equal(shutdownB.status, 200);
+  await new Promise((r) => procB!.once("exit", r));
+
+  const healthA2 = await fetch(`${infoA.baseUrl}/health`).then((r) => r.json());
+  assert.equal(healthA2.ok, true);
+  assert.equal(procA.exitCode, null);
 });

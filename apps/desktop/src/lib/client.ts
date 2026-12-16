@@ -37,6 +37,12 @@ export interface DaemonConnection {
   wsUrl: string;
   authToken: string;
   dataDir: string;
+  userDataDir?: string;
+  port?: number;
+  pid?: number;
+  fingerprint?: string;
+  instanceLabel?: string;
+  commitSha?: string;
 }
 
 export interface TaskDetailPayload {

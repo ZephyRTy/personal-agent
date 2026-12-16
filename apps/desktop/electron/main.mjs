@@ -1,17 +1,51 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../../..");
-const DATA_DIR =
-  process.env.HARNESS_DATA_DIR ??
-  join(homedir(), "Library", "Application Support", "personal-agent-harness");
+
+const DEFAULT_DATA_DIR = join(homedir(), "Library", "Application Support", "personal-agent-harness");
+const DATA_DIR = resolve(process.env.HARNESS_DATA_DIR ?? DEFAULT_DATA_DIR);
+const EXPECTED_PORT = Number(process.env.HARNESS_PORT ?? "4789");
+const INSTANCE_LABEL = (process.env.HARNESS_INSTANCE_LABEL ?? "").trim();
+
+// S0: Isolate Electron userData (localStorage, preferences, session cache) BEFORE app.whenReady()
+// whenever HARNESS_USER_DATA_DIR or a custom HARNESS_DATA_DIR is used.
+const EXPLICIT_USER_DATA = process.env.HARNESS_USER_DATA_DIR
+  ? resolve(process.env.HARNESS_USER_DATA_DIR)
+  : process.env.HARNESS_DATA_DIR
+    ? join(DATA_DIR, "electron-user-data")
+    : null;
+
+if (EXPLICIT_USER_DATA) {
+  mkdirSync(EXPLICIT_USER_DATA, { recursive: true });
+  app.setPath("userData", EXPLICIT_USER_DATA);
+}
+
 const DAEMON_INFO_FILE = join(DATA_DIR, "daemon.json");
+const DAEMON_BOOT_LOG = join(DATA_DIR, "daemon-boot.log");
+
+function detectGitCommitSha() {
+  if (process.env.HARNESS_COMMIT_SHA?.trim()) {
+    return process.env.HARNESS_COMMIT_SHA.trim();
+  }
+  try {
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "unknown";
+  }
+}
+
+const COMMIT_SHA = detectGitCommitSha();
 
 function collectTsFiles(dir, root, out) {
   if (!existsSync(dir)) return;
@@ -35,10 +69,22 @@ function computeExpectedCoreFingerprint() {
   return createHash("sha256").update(entries.join("\n")).digest("hex").slice(0, 16);
 }
 
+function portMatchesExpected(baseUrl) {
+  if (!Number.isFinite(EXPECTED_PORT) || EXPECTED_PORT <= 0) return true;
+  try {
+    const u = new URL(baseUrl);
+    return Number(u.port || (u.protocol === "https:" ? 443 : 80)) === EXPECTED_PORT;
+  } catch {
+    return false;
+  }
+}
+
 async function readHealthyDaemonInfo() {
   if (!existsSync(DAEMON_INFO_FILE)) return null;
   try {
     const info = JSON.parse(readFileSync(DAEMON_INFO_FILE, "utf8"));
+    // S0: Never reuse a daemon.json pointing to a different port than configured for this instance
+    if (!portMatchesExpected(info.baseUrl)) return null;
     const res = await fetch(`${info.baseUrl}/health`, { signal: AbortSignal.timeout(1200) });
     if (!res.ok) return null;
     const health = await res.json();
@@ -49,7 +95,6 @@ async function readHealthyDaemonInfo() {
 }
 
 async function stopStaleDaemon(info) {
-  // 1. Try graceful HTTP shutdown first (works for daemons with /api/system/shutdown)
   try {
     await fetch(`${info.baseUrl}/api/system/shutdown`, {
       method: "POST",
@@ -64,7 +109,6 @@ async function stopStaleDaemon(info) {
     // older daemon without /api/system/shutdown -> fall back to SIGTERM on recorded pid
   }
 
-  // Wait briefly for graceful exit; if still alive and pid is known, send SIGTERM
   const graceEnd = Date.now() + 1200;
   while (Date.now() < graceEnd) {
     const alive = await readHealthyDaemonInfo();
@@ -87,6 +131,21 @@ async function stopStaleDaemon(info) {
   }
 }
 
+function formatBootErrorMessage(code, signal) {
+  let bootLog = "";
+  try {
+    if (existsSync(DAEMON_BOOT_LOG)) {
+      bootLog = readFileSync(DAEMON_BOOT_LOG, "utf8").trim().slice(-600);
+    }
+  } catch {
+    // ignore read failure
+  }
+  if (/EADDRINUSE/i.test(bootLog)) {
+    return `本地后台启动失败：端口 ${EXPECTED_PORT} 已被其他进程占用（禁止回退连接到其他实例）。请改用空闲的 HARNESS_PORT 后重试。`;
+  }
+  return `本地后台在端口 ${EXPECTED_PORT} 启动失败（exit=${code ?? "null"}, signal=${signal ?? "null"}）${bootLog ? `：${bootLog}` : ""}`;
+}
+
 async function ensureCoreDaemon() {
   const expectedFp = computeExpectedCoreFingerprint();
   const existing = await readHealthyDaemonInfo();
@@ -98,28 +157,54 @@ async function ensureCoreDaemon() {
     if (runningFp === expectedFp || activeRuns > 0) {
       return existing;
     }
-    // Stale idle daemon (e.g. from older commit) -> cleanly restart so new core code takes effect immediately
     await stopStaleDaemon(existing);
   }
 
   mkdirSync(DATA_DIR, { recursive: true });
   const coreEntry = resolve(__dirname, "../../../packages/core/src/cli.ts");
+  const bootFd = openSync(DAEMON_BOOT_LOG, "w");
+
+  let earlyExit = null;
   const child = spawn("node", ["--no-warnings=ExperimentalWarning", coreEntry], {
-    env: { ...process.env, HARNESS_DATA_DIR: DATA_DIR },
+    env: {
+      ...process.env,
+      HARNESS_DATA_DIR: DATA_DIR,
+      HARNESS_PORT: String(EXPECTED_PORT),
+    },
     detached: true,
-    stdio: "ignore",
+    stdio: ["ignore", bootFd, bootFd],
+  });
+  closeSync(bootFd);
+  child.once("exit", (code, signal) => {
+    earlyExit = { code, signal };
   });
   child.unref();
 
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
+    if (earlyExit) {
+      // S0: Fail explicitly on port conflict or startup crash — NEVER fall back to another instance!
+      throw new Error(formatBootErrorMessage(earlyExit.code, earlyExit.signal));
+    }
     const info = await readHealthyDaemonInfo();
     if (info && info.health?.fingerprint === expectedFp) return info;
     await new Promise((r) => setTimeout(r, 150));
   }
+  if (earlyExit) {
+    throw new Error(formatBootErrorMessage(earlyExit.code, earlyExit.signal));
+  }
   const fallback = await readHealthyDaemonInfo();
   if (fallback) return fallback;
-  throw new Error("Timed out waiting for Local Core Daemon to start");
+  throw new Error(
+    `等待本地后台（端口 ${EXPECTED_PORT}，数据目录 ${DATA_DIR}）启动超时，已拒绝回退到其他实例。`
+  );
+}
+
+function buildWindowTitle() {
+  if (INSTANCE_LABEL) {
+    return `Personal Agent Harness · ${INSTANCE_LABEL} (:${EXPECTED_PORT} · ${COMMIT_SHA})`;
+  }
+  return `Personal Agent Harness (${COMMIT_SHA})`;
 }
 
 function createWindow() {
@@ -128,7 +213,7 @@ function createWindow() {
     height: 880,
     minWidth: 1020,
     minHeight: 660,
-    title: "Personal Agent Harness",
+    title: buildWindowTitle(),
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
     trafficLightPosition: { x: 14, y: 14 },
     webPreferences: {
@@ -148,15 +233,33 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
-  const daemonInfo = await ensureCoreDaemon();
+  let daemonInfo = null;
+  let daemonBootError = null;
+  try {
+    daemonInfo = await ensureCoreDaemon();
+  } catch (err) {
+    daemonBootError = err instanceof Error ? err.message : String(err);
+  }
 
   ipcMain.handle("harness:getConnection", async () => {
+    if (daemonBootError) {
+      throw new Error(daemonBootError);
+    }
     const live = (await readHealthyDaemonInfo()) ?? daemonInfo;
+    if (!live) {
+      throw new Error(`未能连接到当前实例的本地后台（端口 ${EXPECTED_PORT}）。`);
+    }
     return {
       baseUrl: live.baseUrl,
       wsUrl: live.wsUrl,
       authToken: live.authToken,
       dataDir: DATA_DIR,
+      userDataDir: app.getPath("userData"),
+      port: EXPECTED_PORT,
+      pid: typeof live.pid === "number" ? live.pid : undefined,
+      fingerprint: live.health?.fingerprint ?? live.fingerprint ?? undefined,
+      instanceLabel: INSTANCE_LABEL || undefined,
+      commitSha: COMMIT_SHA,
     };
   });
 

@@ -327,6 +327,21 @@ export function SettingsSheet({
                 <span>打开文件夹</span>
               </button>
             </div>
+
+            {/* S0: Read-only runtime identity block (never exposes authToken) */}
+            <div className="clean-row" style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
+              <div style={{ fontWeight: 500, fontSize: "13px" }}>
+                当前实例身份（{client.connection.instanceLabel ?? "常规版"}）
+              </div>
+              <div className="mono" style={{ fontSize: "11.5px", color: "var(--ink-muted)", lineHeight: 1.65 }}>
+                <div>
+                  端口：{client.connection.port ?? "—"} · 后台 PID：{client.connection.pid ?? "—"} · Commit：
+                  {client.connection.commitSha ?? "—"} · 指纹：{client.connection.fingerprint ?? "—"}
+                </div>
+                <div>数据目录：{client.connection.dataDir}</div>
+                {client.connection.userDataDir && <div>Electron userData：{client.connection.userDataDir}</div>}
+              </div>
+            </div>
           </section>
 
           <section className="clean-section">
