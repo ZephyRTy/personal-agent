@@ -19,6 +19,7 @@ import { SettingsSheet, type ThemePreference } from "./components/SettingsSheet.
 import { Sidebar, type AppView } from "./components/Sidebar.tsx";
 import { TaskWorkspace } from "./components/TaskWorkspace.tsx";
 import { HarnessApiClient, type DaemonConnection, type TaskDetailPayload } from "./lib/client.ts";
+import { createWorkspaceRefresh } from "./lib/workspace-refresh.ts";
 
 const STORAGE_ACTIVE_PROJECT = "harness.activeProjectId";
 const STORAGE_LAST_TASK_MAP = "harness.lastTaskByProject";
@@ -53,6 +54,7 @@ export function App() {
   const [client, setClient] = useState<HarnessApiClient | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const [online, setOnline] = useState(false);
+  const [loadError, setLoadError] = useState("");
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [executors, setExecutors] = useState<ExecutorConfig[]>([]);
@@ -183,15 +185,20 @@ export function App() {
   const refreshAll = useCallback(
     async (c: HarnessApiClient, overrideTaskId?: string | null) => {
       const generation=++refreshGeneration.current;
-      const [pRes, eRes, tRes] = await Promise.all([c.listProjects(), c.listExecutors(), c.listTasks()]);
+      const [pRes, eRes, tRes] = await Promise.allSettled([c.listProjects(), c.listExecutors(), c.listTasks()]);
       if(generation!==refreshGeneration.current) return;
-      setProjects(pRes.projects);
-      setExecutors(eRes.executors);
-      setTasks(tRes.tasks);
+      const failed = [pRes, eRes, tRes].flatMap((r, i) =>
+        r.status === "rejected" ? [(["项目", "执行器", "任务"])[i]] : []);
+      setLoadError(failed.length ? failed.join("、") + "列表加载失败，请重试。" : "");
+      if (eRes.status === "fulfilled") setExecutors(eRes.value.executors);
+      if (tRes.status === "fulfilled") setTasks(tRes.value.tasks);
+      if (pRes.status === "rejected") return;
+      const { projects } = pRes.value;
+      setProjects(projects);
 
       let resolvedProjectId = activeProjectIdRef.current;
-      if (!resolvedProjectId || !pRes.projects.some((p) => p.id === resolvedProjectId)) {
-        resolvedProjectId = pRes.projects[0]?.id ?? null;
+      if (!resolvedProjectId || !projects.some((p) => p.id === resolvedProjectId)) {
+        resolvedProjectId = projects[0]?.id ?? null;
         activeProjectIdRef.current = resolvedProjectId;
         setActiveProjectId(resolvedProjectId);
       }
@@ -199,13 +206,13 @@ export function App() {
       if (!initializedBoot.current) {
         initializedBoot.current = true;
         // Render cached options immediately. Failed discovery leaves the cache intact.
-        const enabled = eRes.executors.filter(ex => ex.enabled &&
+        const enabled = (eRes.status === "fulfilled" ? eRes.value.executors : []).filter(ex => ex.enabled &&
           ["agy-acp", "codex-exec", "direct-llm"].includes(ex.executorId));
         void Promise.allSettled(enabled.map(ex => c.refreshExecutorModels(ex.executorId)))
           .then(() => c.listExecutors()).then(({ executors }) => setExecutors(executors))
           .catch(() => undefined);
-        if (resolvedProjectId) {
-          const pTasks = tRes.tasks.filter((t) => t.projectId === resolvedProjectId);
+        if (resolvedProjectId && tRes.status === "fulfilled") {
+          const pTasks = tRes.value.tasks.filter((t) => t.projectId === resolvedProjectId);
           const rememberedId = lastTaskByProjectRef.current[resolvedProjectId];
           const target = pTasks.find((t) => t.id === rememberedId) ?? null;
           if (target) {
@@ -246,11 +253,12 @@ export function App() {
   // Connect WS once per client instance
   useEffect(() => {
     if (!client) return;
-    void refreshAll(client);
+    const refresh = createWorkspaceRefresh(() => refreshAll(client));
 
     client.connectWs({
-      onConnectionChange: online=>{setOnline(online);if(online) void refreshAll(client);},
+      onConnectionChange: online => { setOnline(online); refresh.connection(); },
       onMessage: (msg) => {
+        if (msg.type === "replay_complete") refresh.replayed();
         if (msg.type === "event") {
           const { eventType, runId } = msg.event;
           if (eventType === "run_finished" && runId) {
@@ -261,7 +269,7 @@ export function App() {
               return next;
             });
           }
-          void refreshAll(client);
+          refresh.event();
         } else if (msg.type === "stream_delta") {
           const rawText =
             msg.channel === "text" || msg.channel === "thought" || msg.channel === "terminal"
@@ -285,7 +293,10 @@ export function App() {
         }
       },
     });
-    return () => client.disconnectWs();
+    return () => {
+      refresh.dispose();
+      client.disconnectWs();
+    };
   }, [client, refreshAll]);
 
   const handleSelectTask = useCallback(
@@ -333,7 +344,8 @@ export function App() {
 
   const handleAddProjectFolder = useCallback(async () => {
     if (!client) return;
-    const picked = await window.harnessDesktop?.pickDirectory();
+    if (!window.harnessDesktop) throw new Error("请在桌面客户端中选择本地目录。");
+    const picked = await window.harnessDesktop.pickDirectory();
     if (!picked) return;
 
     const existing = projectsRef.current.find((p) => p.rootPath === picked);
@@ -673,6 +685,10 @@ export function App() {
       />
 
       <main className="main-canvas">
+        {loadError && <div className="delivery-bar rose" role="alert">
+          {loadError}
+          <button type="button" className="btn" onClick={() => void refreshAll(client)}>重新加载</button>
+        </div>}
         {activeView === "assistant" && (
           <GlobalAssistantView
             activeProject={activeProject}

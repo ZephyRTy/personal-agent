@@ -53,6 +53,7 @@ export function Sidebar({
   onSelectTask,
 }: SidebarProps) {
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [pickerError, setPickerError] = useState("");
   const [showDone, setShowDone] = useState(false);
   const [onlyNeedsAction, setOnlyNeedsAction] = useState(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
@@ -158,6 +159,7 @@ export function Sidebar({
                     className="menu-item"
                     onClick={() => {
                       setSwitcherOpen(false);
+                      setPickerError("");
                       onSelectProject(p.id);
                     }}
                   >
@@ -176,7 +178,12 @@ export function Sidebar({
               className="menu-item"
               onClick={async () => {
                 setSwitcherOpen(false);
-                await onAddProjectFolder();
+                setPickerError("");
+                try {
+                  await onAddProjectFolder();
+                } catch (error) {
+                  setPickerError(error instanceof Error ? error.message : "添加本地项目失败，请重试。");
+                }
               }}
             >
               <FolderPlus size={14} aria-hidden="true" />
@@ -186,6 +193,7 @@ export function Sidebar({
         )}
       </div>
 
+      {pickerError && <div className="delivery-bar rose" role="alert">{pickerError}</div>}
       {/* Super Assistant (Single Dispatch Entry) + Project Board */}
       <nav className="sidebar-primary-actions" aria-label="项目主入口">
         <button
