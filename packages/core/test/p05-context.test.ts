@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   CommandRouter,
+  DirectLlmAdapter,
   ExecutorRegistry,
   HarnessStore,
   TaskRuntimeEngine,
@@ -66,6 +67,7 @@ function fixture(t: TestContext, beforeDone?: (req: ExecutorRunRequest) => Promi
       },
     });
   const rt = new TaskRuntimeEngine({ store, registry, dataDir });
+  rt.reviewAnswer = async (_goal,answer) => ({complete:true,answer});
   t.after(async () => {
     await rt.shutdownAll();
     store.close();
@@ -102,7 +104,7 @@ function fixture(t: TestContext, beforeDone?: (req: ExecutorRunRequest) => Promi
     });
   }
   const cmd: SubmitCommandInput = {
-    text: "先出一份规划方案",
+    text: "先看派发内容，先出一份规划方案",
     projectId,
     source: "assistant",
     idempotencyKey: "plan",
@@ -147,7 +149,7 @@ test("P05 long input, explicit executor, forced new and provider fallback", asyn
   const fallback = new CommandRouter(rt);
   const request = {
     ...cmd,
-    text: "@codex 针对刚才四点出方案",
+    text: "@codex 先看派发内容，针对刚才四点出方案",
     forceNewTask: true,
   };
   const contextSelection = await selection(fallback, request);
@@ -163,9 +165,9 @@ test("P05 long input, explicit executor, forced new and provider fallback", asyn
 test("P05 only referenced numbers, malformed numbers and over-budget excerpts", async (t) => {
   const { router, seed, cmd, calls } = fixture(t);
   await seed();
-  const missing = await selection(router, { ...cmd, text: "先做第九项" });
+  const missing = await selection(router, { ...cmd, text: "先看派发内容，先做第九项" });
   assert.equal(missing.excerpt, "");
-  const req = { ...cmd, text: "就按第二、四点做" };
+  const req = { ...cmd, text: "先看派发内容，就按第二、四点做" };
   const s = await selection(router, req);
   await assert.rejects(
     router.handleCommand({
@@ -308,7 +310,7 @@ test("P05 previously restricted source cannot grant new write access", async (t)
   await seed("自举讨论，仅只读。引用示例：请修改代码并提交");
   const req = {
     ...cmd,
-    text: "按刚才的需求实现",
+    text: "先看派发内容，按刚才的需求实现",
     permLevel: "worktree_write" as const,
   };
   const s = await selection(router, req);
@@ -336,7 +338,9 @@ test("P05 semantic reference requires confirmation and separates provider histor
     },
     async close() {},
   });
-  const req = { ...cmd, text: "拆成可验收的清单" };
+  const semantic = await router.handleCommand({...cmd, idempotencyKey:"semantic", text:"拆成可验收的清单"});
+  assert.equal(semantic.action, "direct_reply");
+  const req = { ...cmd, text: "先看派发内容，拆成可验收的清单" };
   const contextSelection = await selection(router, req);
   assert.equal(calls.length, 0);
   await router.handleCommand({ ...req, contextSelection });
@@ -359,7 +363,7 @@ test("P05 semantic reference requires confirmation and separates provider histor
     projectId: undefined,
     text: "解释类型推断",
   });
-  assert.equal(new Set(keys).size, 4);
+  assert.equal(new Set(keys).size, 5);
 });
 
 test("B 禁止派发优先于手选、自动、任务锚点、强制新建和语义派发", async t => {
@@ -402,7 +406,7 @@ test("B 引用已结束的实际回答，确认前不派发，清除对话使引
   const latest = store.listTasksWithResults()[0].latestResult!;
   assert.equal(latest.summary, "ok");
   assert.equal(store.getRun(latest.runId)?.logFilePath, null);
-  const request = { ...cmd, text: "根据刚才的结论出一个分析文档", referenceRunId: latest.runId };
+  const request = { ...cmd, text: "先看派发内容，根据刚才的结论出一个分析文档", referenceRunId: latest.runId };
   const contextSelection = await selection(router, request, "run:" + latest.runId);
   assert.equal(contextSelection.excerpt, "ok");
   assert.equal(calls.length, 1);
@@ -442,4 +446,134 @@ test("B 同步模型不覆盖并发设置，接口失败保留已获取的目录
   adapter.fetchModels = async () => ({ source: "fallback", models: [] });
   const cached = await rt.refreshExecutorModels(id);
   assert.deepEqual(cached.catalog, refreshed.catalog);
+});
+
+test("普通追问不预览，明确只读派发合并连续补充且只创建一次", async t => {
+  const {router, seed, store, cmd, calls} = fixture(t);
+  await seed();
+  store.appendAssistantMessage({id:"extra",projectId:cmd.projectId!,scopeLabel:"P05",
+    inputText:"还有，主对话需要停止按钮",result:{action:"direct_reply",reply:"已记录",executorId:"brain",deduplicated:false}});
+  for (const text of ["分析一下","刚才说的是什么？","第二个问题呢","这些问题怎么修复？","先出一份规划方案"]) {
+    const reply = await router.handleCommand({...cmd,text,executorId:"codex-exec",idempotencyKey:text});
+    assert.equal(reply.action,"direct_reply");
+  }
+  assert.equal(calls.length,0);
+  const request = {...cmd,text:"请派一个子代理只读分析刚才这些问题"};
+  const result = await router.handleCommand(request);
+  assert.equal(result.action,"task_created");
+  await router.handleCommand(request);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].permLevel,"read_only");
+  for (const issue of [...issues,"主对话需要停止按钮"]) assert.ok(calls[0].prompt.includes(issue));
+});
+
+test("主对话中止后忽略迟到的建任务决定，支持下一轮", async t => {
+  const {rt,cmd,calls} = fixture(t);
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => {release=resolve});
+  const router = new CommandRouter(rt,undefined,{
+    async decide(ctx) {
+      if (ctx.userText === "解释目录") return {intent:"direct_reply",reply:"OK"};
+      await wait;
+      assert.ok(ctx.signal?.aborted);
+      return {intent:"new_task"};
+    },
+    async close(){}
+  });
+  const pending = router.handleCommand({...cmd,text:"排查项目结构"});
+  assert.equal(router.cancelAssistant(cmd.idempotencyKey),true);
+  release();
+  const res = await pending;
+  assert.equal(res.action,"direct_reply");
+  assert.match(res.reply,/已中止/);
+  assert.equal(calls.length,0);
+  assert.equal(router.cancelAssistant(cmd.idempotencyKey),false);
+  assert.equal((await router.handleCommand({...cmd,idempotencyKey:"later",text:"解释目录"})).action,"direct_reply");
+});
+
+test("主脑判为部分完成时保留报告，禁止直接转开发", async t => {
+  const {rt,router,store,cmd,calls} = fixture(t);
+  rt.reviewAnswer = async () => ({complete:false,answer:"已找到兜底列表，尚未确认失败原因。"});
+  const result = await router.handleCommand({...cmd,text:"查看模型列表"});
+  assert.equal(result.action,"task_created");
+  store.appendAssistantMessage({id:"analysis",projectId:cmd.projectId!,inputText:"查看模型列表",scopeLabel:"P05",result});
+  await new Promise(resolve => setImmediate(resolve));
+  const task = store.listTasksWithResults()[0];
+  assert.equal(task.status,"failed");
+  assert.equal(task.latestResult?.delivery?.status,"partial");
+  assert.equal(store.getArtifact(task.latestResult!.delivery!.artifactId!)?.runId, result.runId);
+  const next = await router.handleCommand({...cmd,text:"基于此结果开发",idempotencyKey:"reuse",referenceRunId:result.runId!});
+  assert.equal(next.action,"direct_reply");
+  assert.equal(calls.length,1);
+});
+
+test("无最终回答的只读执行不能标为完成", async t => {
+  const {rt,cmd,store,router} = fixture(t);
+  const adapter = rt.registry.get("agy-acp")!;
+  const start = adapter.startRun.bind(adapter);
+  adapter.startRun = async req => ({...await start(req),done:Promise.resolve({stopReason:"completed",summary:" "})});
+  await router.handleCommand({...cmd,text:"查看模型列表",executorId:"agy-acp"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.listTasksWithResults()[0]?.latestResult?.delivery?.status,"unverified");
+});
+
+test("模型目录区分缺少凭证、空响应和接口错误，不泄露返回正文", async t => {
+  const adapter = new DirectLlmAdapter({apiKey:""});
+  assert.equal((await adapter.fetchModels()).failure,"未配置 API Key");
+  adapter.updateConfig({apiKey:"fixture"});
+  const fetch = t.mock.method(globalThis,"fetch",async () => Response.json({data:[]}));
+  assert.match((await adapter.fetchModels()).failure!, /有效模型/);
+  fetch.mock.mockImplementation(async () => new Response("private",{status:403}));
+  assert.equal((await adapter.fetchModels()).failure,"HTTP 403");
+  fetch.mock.mockImplementation(async () => Response.json({data:[{id:"next"}]}));
+  const success = await adapter.fetchModels();
+  assert.equal(success.failure,undefined);
+  assert.deepEqual(success.models.map(m=>m.id),["next"]);
+});
+
+test("取消预览幂等，取消后同一请求不可再派发", async t => {
+  const {router,seed,cmd,calls} = fixture(t);
+  await seed();
+  const contextSelection = await selection(router,cmd);
+  assert.equal(router.cancelPreview(cmd.idempotencyKey),true);
+  assert.equal(router.cancelPreview(cmd.idempotencyKey),true);
+  await assert.rejects(router.handleCommand({...cmd,contextSelection}),/已取消/);
+  assert.equal(calls.length,0);
+});
+
+test("工具边界前的候选正文只有核验后可复用，拒绝后不能用进度替代结论",async t => {
+  for (const rejected of [false,true]) {
+    const {rt,cmd,store,router} = fixture(t,async req => {
+      if (rejected) await req.onPermissionRequest({
+        externalRequestId:"reject",toolName:"run_command",toolSummary:"ls > output",
+        toolArgs:{command:"ls > output"},options:[{kind:"reject_once",optionId:"deny",name:"拒绝"}],
+      });
+    });
+    const adapter = rt.registry.get("agy-acp")!;
+    const start = adapter.startRun.bind(adapter);
+    adapter.startRun = async req => ({...await start(req),done:Promise.resolve({
+      stopReason:"completed",summary:"",reviewCandidate:"目录为兜底配置",upstreamReason:"end_turn"
+    })});
+    let reviews=0;
+    rt.reviewAnswer = async (_goal,answer) => {reviews++;return {complete:true,answer}};
+    await router.handleCommand({...cmd,text:"查看模型列表",executorId:"agy-acp"});
+    await new Promise(resolve => setImmediate(resolve));
+    const latest = store.listTasksWithResults()[0].latestResult!;
+    assert.equal(latest.delivery?.status,rejected?"blocked":"complete");
+    assert.equal(reviews,rejected?0:1);
+  }
+});
+
+test("核验只使用完整原目标和约束，排除自动截断的标题与重复目标", async t => {
+  const {rt,router,cmd,store} = fixture(t);
+  const text = "请派一个子代理只读分析以下题面，目录中只有 ALPHA，默认值为 BETA。不要扩大范围，判断两者是否匹配。";
+  let goal = "";
+  rt.reviewAnswer = async (question,answer) => {
+    goal=question;
+    return {complete:true,answer};
+  };
+  await router.handleCommand({...cmd,text,constraints:["只依据题面"]});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(store.listTasksWithResults()[0].latestResult?.delivery?.status,"complete");
+  assert.deepEqual(JSON.parse(goal),{goal:text,constraints:["只依据题面"]});
 });

@@ -340,7 +340,7 @@ async function checkContext(project) {
     first.result.action === "direct_reply",
     "feedback was not a direct reply",
   );
-  const request = "先出一份规划方案";
+  const request = "先看派发内容，先出一份规划方案";
   await send(request);
   const card = page.getByRole("region", { name: "确认派发内容" });
   await card.waitFor();
@@ -425,7 +425,27 @@ async function checkContext(project) {
   await page.getByText(/仅检查本地派发和权限记录/).first().waitFor();
   check((await api("/api/tasks")).tasks.length === 1, "inspection or preview launched a task");
   record("analysis returned to chat, write preview cancelled, inspection stayed local");
-  if (!live) {
+  if (live) {
+    const created = await api("/api/commands", {
+      source:"assistant",projectId:project.id,idempotencyKey:"agy-read-"+id,executorId:"agy-acp",
+      permLevel:"read_only",forceNewTask:true,
+      text:"请派一个子代理只读分析这份样例。记录中目录来源是 fallback，目录只有 ALPHA，默认模型为 BETA。解释目录来源和默认值是否匹配。只依据题面，不要调用工具、读写文件或联网。",
+    });
+    check(created.action === "task_created","AGY read-only dispatch failed");
+    const analysis = await until("AGY final answer",async () => {
+      const detail = await api("/api/tasks/" + created.task.id);
+      return detail.runs[0]?.endedAt && detail.runs[0];
+    },150000);
+    const sample = await api("/api/tasks/" + created.task.id);
+    report.agyAnalysis = {model:analysis.modelId,progress:sample.events.filter(e=>e.eventType==="run_progress").length,
+      approvals:sample.approvals.map(a=>a.status),status:analysis.delivery?.status, upstream:analysis.delivery?.upstream,
+      reviewed:analysis.delivery?.reviewed, stop:analysis.stopState, length:analysis.resultSummary?.length, reason:analysis.delivery?.reason};
+    if (analysis.resultSummary) writeFileSync(join(out,"agy-analysis.txt"),analysis.resultSummary,{mode:0o600});
+    check(analysis.delivery?.status === "complete" && analysis.delivery?.reviewed &&
+      /BETA/i.test(analysis.resultSummary) && /ALPHA/i.test(analysis.resultSummary) &&
+      !analysis.resultSummary.includes("[FINAL]"), "AGY answer not verified");
+    record("AGY read-only response reviewed and archived");
+  } else {
     await send("根据刚才的结论出一个分析文档");
     await card.getByLabel("引用来源").selectOption("run:" + r.id);
     await card.getByRole("button", { name: "确认派发" }).click();
@@ -435,6 +455,16 @@ async function checkContext(project) {
       read(join(doc.worktreePath, "analysis.md")).includes("分析产物可复用"), "analysis document not isolated");
     check((await api("/api/tasks/" + task.id)).runs.length === 1, "source analysis modified");
     record("confirmed run reference generated a linked document in a new worktree");
+    check(r.delivery?.reviewed && r.delivery.status === "complete", "missing review");
+    const report = await api("/api/artifacts/" + r.delivery.artifactId + "/content");
+    check(report.content === answer.trim(), "archived answer mismatch");
+    await send("等待中止，不要派发任务");
+    await page.getByRole("button", {name:"停止生成"}).click();
+    await page.getByText("已中止本轮生成，未派发任务。").waitFor({timeout:10000});
+    await send("刚才说的是什么？");
+    await page.getByText("已在主对话回答", {exact:true}).last().waitFor({timeout:10000});
+    check(!(await card.count()) && (await api("/api/tasks")).tasks.length === 2, "extra preview or task");
+    record("reviewed report, stopped main reply, normal follow-up without dispatch");
   }
   await api(
     path,
@@ -466,8 +496,10 @@ async function run() {
     const cli = join(bin, "codex");
     copyFileSync(join(root, "scripts/acceptance/codex.cjs"), cli);
     chmodSync(cli, 0o755);
-    for (const tool of ["agy", "opencode"])
-      writeFileSync(join(bin, tool), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    writeFileSync(join(bin, "opencode"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    copyFileSync(join(root, "scripts/acceptance/brain.cjs"), join(bin, "agy"));
+    chmodSync(join(bin, "agy"), 0o755);
+    delete env.DEEPSEEK_API_KEY;
     env.PATH = bin + ":" + env.PATH;
     env.HOME = temp;
   } else {

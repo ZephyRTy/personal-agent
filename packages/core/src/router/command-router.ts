@@ -203,12 +203,40 @@ export class CommandRouter {
   private scopeEpoch = new Map<string, number>();
   private globalClearEpoch = 0;
   private inflightCommands = new Map<string, { fingerprint: string; promise: Promise<CommandRouteResult> }>(); // R3 + S4
+  private readonly thinking = new Map<string, AbortController>();
+
+  private previewKey(key:string, stage:string) {
+    return "preview:" + createHash("sha256").update(JSON.stringify([key,stage])).digest("hex");
+  }
+
+  cancelPreview(key:string) {
+    const shown = this.runtime.store.getEventByIdempotencyKey(this.previewKey(key,"shown"));
+    const idempotencyKey = this.previewKey(key,"cancelled");
+    if (!shown || this.runtime.store.getEventByIdempotencyKey(this.previewKey(key,"confirmed"))) return false;
+    if (!this.runtime.store.getEventByIdempotencyKey(idempotencyKey)) {
+      this.runtime.store.appendEvent({eventType:"route_decision", idempotencyKey,
+        payload:{action:"context_preview",stage:"cancelled",count:shown.payload.count,reason:shown.payload.reason}});
+    }
+    return true;
+  }
+
+  cancelAssistant(key: string) {
+    const controller = this.thinking.get(key);
+    if (!controller) return false;
+    controller.abort();
+    return true;
+  }
+
   private pendingControlChoices: PendingControlChoice[] = []; // WP-03 (C1)
 
   constructor(runtime: TaskRuntimeEngine, directLlm?: DirectLlmAdapter, brain?: AssistantBrain) {
     this.runtime = runtime;
     this.directLlm = directLlm;
     this.brain = brain;
+    if (brain?.review) {
+      runtime.reviewAnswer = (goal, answer, signal) =>
+        brain.review!(goal, answer, this.getBrainPreference(), signal);
+    }
   }
 
   private getScopeEpoch(scopeKey: string): string {
@@ -232,6 +260,22 @@ export class CommandRouter {
     this.recentTurnsByScope.delete(key);
   }
 
+  private referenceTurns(projectId: string | null) {
+    const turns: Array<{ role: "user" | "assistant"; text: string }> = [];
+    for (const m of this.runtime.store.listAssistantMessages({ projectId, limit: 8 })) {
+      if (m.result.action === "direct_reply" && m.result.executorId === "router") continue;
+      turns.push({ role: "user", text: m.inputText.slice(0, CONTEXT_LIMIT) });
+      if (m.result.action === "direct_reply") {
+        turns.push({ role: "assistant", text: m.result.reply.slice(0, CONTEXT_LIMIT) });
+      } else if (m.result.action === "task_created") {
+        const run = this.runtime.store.listRunsByTask(m.result.task.id)[0];
+        if (run?.delivery?.status === "complete" && run.resultSummary)
+          turns.push({ role: "assistant", text: run.resultSummary.slice(0, CONTEXT_LIMIT) });
+      }
+    }
+    return turns;
+  }
+
   private getRecentTurns(scopeKey: string, projectId: string | null): Array<{ role: "user" | "assistant"; text: string }> {
     const cached = this.recentTurnsByScope.get(scopeKey);
     if (cached && cached.length > 0) return cached;
@@ -240,6 +284,7 @@ export class CommandRouter {
     const saved = this.runtime.store.listAssistantMessages({ projectId, limit: 6 });
     const turns: Array<{ role: "user" | "assistant"; text: string }> = [];
     for (const m of saved) {
+      if (m.result.action === "direct_reply" && m.result.executorId === "router" && m.result.reply.startsWith("已中止本轮")) continue;
       turns.push({ role: "user", text: m.inputText.slice(0, 300) });
       const summary =
         m.result.action === "direct_reply"
@@ -417,7 +462,15 @@ export class CommandRouter {
       }
     }
 
-    const promise = this.handleCommandInternal(input).finally(() => {
+    const controller = new AbortController();
+    if (input.source === "assistant") this.thinking.set(key, controller);
+    const promise = this.handleCommandInternal(input, controller.signal).catch((err): CommandRouteResult => {
+      if (!controller.signal.aborted) throw err;
+      const stopped = {action:"direct_reply", deduplicated:false, executorId:"router", reply:"已中止本轮生成，未派发任务。"} as const;
+      this.recordRouteDecisionEvent(input, stopped);
+      return stopped;
+    }).finally(() => {
+      this.thinking.delete(key);
       if (this.inflightCommands.get(key)?.promise === promise) {
         this.inflightCommands.delete(key);
       }
@@ -426,7 +479,7 @@ export class CommandRouter {
     return promise;
   }
 
-  private async handleCommandInternal(input: SubmitCommandInput): Promise<CommandRouteResult> {
+  private async handleCommandInternal(input: SubmitCommandInput, signal: AbortSignal): Promise<CommandRouteResult> {
     const anchors = parseAnchors(input.text);
     const explicitTaskId = input.taskId ?? anchors.taskAnchor;
     const directive = anchors.executorAnchor ?? detectExecutorDirective(anchors.cleanText);
@@ -467,7 +520,16 @@ export class CommandRouter {
     const scopeKey = resolvedProject?.id ?? "__global__";
     const reqEpoch = this.getScopeEpoch(scopeKey);
 
-    const replyOnly = forbidsDispatch(input.text) || input.constraints?.some(forbidsDispatch);
+    const text = anchors.cleanText;
+    const manualPreview = /(?:先|让我|我要|请)(?:看|确认|预览)(?:一下)?派发内容/.test(text);
+    const references = referencesHistory(text) || (!independentRequest(text) && requestsResult.test(text));
+    const explanation = /怎么|为什么|如何|是什么|什么意思|区别|建议|[?？]$/.test(text) &&
+      !/^(?:请|帮我|麻烦).{0,4}(?:修改|修复|实现|开发)/.test(text);
+    const conversational = input.source === "assistant" && !explicitDispatch && !explicitTaskId &&
+      !input.forceNewTask && !input.contextSelection && !input.referenceRunId && !manualPreview &&
+      !detectControlIntent(text) && references &&
+      (explanation || !/(?:实现|开发|修复|改动|修改|写入|保存|生成文件|出.{0,5}分析文档|执行一下|实施一下)/.test(text.replace(/(?:整改|修复|开发|实施)方案/g, "")));
+    const replyOnly = conversational || forbidsDispatch(input.text) || input.constraints?.some(forbidsDispatch);
     const inspectHistory = input.source === "assistant" && !explicitDispatch && !explicitTaskId &&
       !input.forceNewTask && !input.contextSelection && !input.referenceRunId &&
       /(?:查看|看下|看一下|看看|检查|分析).{0,24}(?:对话|会话|聊天)(?:日志|记录)/.test(anchors.cleanText) &&
@@ -492,10 +554,10 @@ export class CommandRouter {
       } else if (this.brain) {
         try {
           const decision = await this.brain.decide({
-            userText: anchors.cleanText, replyOnly: true, activeProject: resolvedProject,
+            signal, userText: anchors.cleanText, replyOnly: true, activeProject: resolvedProject,
             tasks: [], availableExecutors: [], preferredProvider: this.getBrainPreference(),
             historyKey: JSON.stringify([scopeKey, reqEpoch, "reply-only"]),
-            recentTurns: this.getRecentTurns(scopeKey, projectId),
+            recentTurns: references ? this.referenceTurns(projectId) : this.getRecentTurns(scopeKey, projectId),
           });
           if (decision?.intent === "direct_reply" && decision.reply?.trim()) {
             reply = decision.reply;
@@ -503,12 +565,15 @@ export class CommandRouter {
           }
         } catch { /* Conversation-only requests must never fall back to execution. */ }
       }
+      signal.throwIfAborted();
       const res = { action: "direct_reply", deduplicated: false, executorId, reply } as const;
       this.recordRouteDecisionEvent(input, res);
       this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, reply);
       return res;
     }
 
+    // Once a concrete control/append operation starts it must be stopped through its task.
+    if (explicitTaskId || input.controlAction || detectControlIntent(text)) this.thinking.delete(input.idempotencyKey);
     // 1. Explicit control intent fast-path (pause / resume / cancel) — scoped to active project when provided
     // U06: Respect forceNewTask so explicit "dispatch as new task" can never loop back into control disambiguation
     const control = input.forceNewTask ? null : detectControlIntent(anchors.cleanText);
@@ -644,27 +709,64 @@ export class CommandRouter {
         const task = this.runtime.store.getTask(m.result.task.id);
         if (!task || task.projectId !== (resolvedProject?.id ?? null) || task.status !== "ready_for_review") return [];
         const run = referencedRun ?? this.runtime.store.listRunsByTask(task.id)[0];
-        if (!run?.resultSummary?.trim() || run.stopState !== "stop_confirmed" || run.errorMessage ||
+        if (run?.delivery?.status !== "complete" || !run.resultSummary?.trim() || run.stopState !== "stop_confirmed" || run.errorMessage ||
             run.leaseVersion !== task.leaseVersion) return [];
         return [{ id: "run:" + run.id, inputText: run.resultSummary, createdAt: run.endedAt ?? run.startedAt, projectId: task.projectId }];
       }) : [];
-      const preview = buildContextPreview(useResult ? results : messages, anchors.cleanText,
+      // Consecutive additions belong to the same feedback list. Never merge across a topic boundary.
+      const group = messages.slice(0, 1);
+      while (group.length < messages.length && /^(?:还有|补充|另外|再加|再补充)/.test(group.at(-1)!.inputText.trim()) &&
+          !independentRequest(messages[group.length].inputText)) group.push(messages[group.length]);
+      const grouped = group.length > 1 && !manualPreview ? [{
+        ...group[0], id: JSON.stringify(group.map(m => m.id)),
+        inputText: group.slice().reverse().map(m => m.inputText).join("\n"),
+      }] : messages;
+      const preview = buildContextPreview(useResult ? results : grouped, anchors.cleanText,
         !resolvedProject?.isGitRepo || resolvedProject.defaultPermLevel === "read_only" ||
         input.permLevel === "read_only" || detectReadOnlyConstraint(anchors.cleanText) ||
+        (!useResult && grouped !== messages && group.some(m => m.result.action === "task_created" && m.result.task.permLevel === "read_only")) ||
         !!input.constraints?.some(detectReadOnlyConstraint), this.previewSecret, binding, detectReadOnlyConstraint);
-      const selection = input.contextSelection;
+      const trace = (stage:string) => {
+        const idempotencyKey = this.previewKey(input.idempotencyKey,stage);
+        if (!this.runtime.store.getEventByIdempotencyKey(idempotencyKey)) {
+          this.runtime.store.appendEvent({eventType:"route_decision",idempotencyKey,
+            payload:{action:"context_preview", stage, count:preview.sources.length,
+              reason: manualPreview ? "manual" : useResult ? "result" : "history"}});
+        }
+      };
+      if (this.runtime.store.getEventByIdempotencyKey(this.previewKey(input.idempotencyKey,"cancelled"))) {
+        throw new Error("这次派发已取消，请重新发起。");
+      }
+      let selection = input.contextSelection;
       if (!selection) {
         if (!preview.sources.length) return {
           action: "direct_reply", deduplicated:false, executorId:"router",
           reply: useResult ? "找不到可引用的已完成结果，请回到原任务检查最新回答。本轮未派发任务。" :
             "当前范围内没有可引用的用户反馈。请贴出要处理的内容或切换回原项目，尚未派发任务。",
         } as const;
-        return preview;
+        const candidates = preview.sources.filter(s => !s.warning && s.excerpt.trim());
+        const single = candidates.length === 1 ? candidates[0] : undefined;
+        const needsWrite = /写入|开发|实现|修改|修复|(?:生成|出|写).{0,5}文档/.test(text);
+        const authorized = single && !(needsWrite && single.permLevel === "read_only" && !explicitDispatch) && (single.permLevel === "read_only" || input.permLevel === "worktree_write");
+        if (!manualPreview && single && authorized && single.excerpt.length <= CONTEXT_LIMIT &&
+            (explicitDispatch || input.forceNewTask || input.referenceRunId || /实现|开发|修复|修改|执行|实施/.test(text))) {
+          selection = {sourceId: single.sourceId, digest: single.digest, excerpt: single.excerpt};
+        } else if (!manualPreview && !input.referenceRunId && !preview.sources.some(s => s.permLevel === "worktree_write")) {
+          return {action: "direct_reply", deduplicated: false, executorId: "router", reply:
+            candidates.length > 1 ? "你想处理哪一项？请说明主题或直接贴出内容。\n" +
+              candidates.slice(0, 4).map(s => "• " + s.original.slice(0, 50)).join("\n") :
+              "请明确要处理的内容或范围，当前未派发。也可以说“先看派发内容”手动选择。"} as const;
+        } else {
+          trace("shown");
+          return preview;
+        }
       }
       const source = preview.sources.find(s => s.sourceId === selection.sourceId && s.digest === selection.digest);
       if (!source || !selection.excerpt.trim() || selection.excerpt.length > CONTEXT_LIMIT) {
+        trace("expired");
         throw new Error("引用来源已失效或超出范围，请重新发起并确认。");
       }
+      trace(input.contextSelection ? "confirmed" : "automatic");
       const context: NonNullable<Task["dispatchContext"]> = {
         version:1, instruction:input.text, sourceId:source.sourceId, excerpt:selection.excerpt.trim(),
         digest:createHash("sha256").update(JSON.stringify([source.sourceId,source.objective,selection.excerpt.trim()])).digest("hex"),
@@ -673,7 +775,7 @@ export class CommandRouter {
       return this.dispatchNewSubagent(input, source.objective, resolvedProject?.id ?? null,
         explicitExecutorId, title, source.permLevel, scopeKey, reqEpoch, undefined, context);
     };
-    if (input.contextSelection || input.referenceRunId || (input.source === "assistant" && (referencesHistory(anchors.cleanText) || (!independentRequest(anchors.cleanText) && requestsResult.test(anchors.cleanText))))) {
+    if (input.contextSelection || input.referenceRunId || (input.source === "assistant" && (manualPreview || references))) {
       return resolveContext();
     }
 
@@ -698,7 +800,11 @@ export class CommandRouter {
           onStream: () => undefined,
           onPermissionRequest: async () => ({ outcome: "cancelled", reason: "read_only" }),
         });
-        const out = await handle.done;
+        const cancel = () => handle.requestCancel();
+        if (signal.aborted) cancel();
+        signal.addEventListener("abort", cancel, { once:true });
+        const out = await handle.done.finally(() => signal.removeEventListener("abort", cancel));
+        signal.throwIfAborted();
         const res: CommandRouteResult = {
           action: "direct_reply",
           deduplicated: false,
@@ -716,7 +822,7 @@ export class CommandRouter {
       const projectTasks = independentRequest(anchors.cleanText) ? [] :
         this.runtime.store.listTasks(resolvedProject ? { projectId: resolvedProject.id } : undefined);
       const decision = await this.brain.decide({
-        userText: anchors.cleanText,
+        signal, userText: anchors.cleanText,
         activeProject: resolvedProject
           ? {
               id: resolvedProject.id,
@@ -742,6 +848,22 @@ export class CommandRouter {
           .map((e) => e.displayName),
       });
 
+      signal.throwIfAborted();
+      if (decision?.intent === "new_task" && decision.needsContext && !explicitDispatch &&
+          !independentRequest(text) && input.source === "assistant" && !/开发|修改|实现|修复|写入|保存/.test(text)) {
+        const answer = await this.brain.decide({
+          signal, userText:text, replyOnly:true, activeProject:resolvedProject, tasks:[], availableExecutors:[],
+          preferredProvider:this.getBrainPreference(), historyKey:JSON.stringify([scopeKey,reqEpoch,"reply-only"]),
+          recentTurns:this.referenceTurns(resolvedProject?.id ?? null),
+        });
+        signal.throwIfAborted();
+        const reply = answer?.intent === "direct_reply" && answer.reply?.trim() ? answer.reply : "请说明要处理的具体内容，本轮未派发。";
+        const result = {action:"direct_reply",deduplicated:false,executorId:answer?.providerLabel ?? "router",reply} as const;
+        this.recordRouteDecisionEvent(input,result);
+        this.recordTurn(scopeKey,reqEpoch,text,reply);
+        return result;
+      }
+      this.thinking.delete(input.idempotencyKey);
       if (decision) {
         if (decision.intent === "direct_reply" && decision.reply) {
           const res: CommandRouteResult = {
@@ -1083,6 +1205,8 @@ export class CommandRouter {
     const autoRouted = executorId ? null : this.resolveAutoExecutor(cleanText, projectId, finalPermLevel, suggestedExecutorId);
     const chosenExecutorId = executorId ?? autoRouted?.executorId;
 
+    this.thinking.delete(input.idempotencyKey);
+    if (dispatchContext && this.getScopeEpoch(scopeKey) !== reqEpoch) throw new Error("引用来源已失效。");
     const created = await this.runtime.createAndStartTask({
       idempotencyKey: input.idempotencyKey,
       requestFingerprint: computeCommandFingerprint(input),

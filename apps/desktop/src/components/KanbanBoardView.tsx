@@ -121,7 +121,7 @@ export function KanbanBoardView({
                                   fontWeight: tone === "rose" || tone === "amber" ? 500 : 400,
                                 }}
                               >
-                                {friendlyStatusLabel(t.status)}
+                                {friendlyStatusLabel(t.status, t.latestResult?.delivery)}
                               </span>
                               {hint && <span>· {hint}</span>}
                               {t.permLevel === "read_only" && <span>· 只读分析</span>}

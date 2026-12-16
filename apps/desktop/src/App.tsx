@@ -706,6 +706,8 @@ export function App() {
             onClearFeed={handleClearAssistantFeed}
             onAddProjectFolder={handleAddProjectFolder}
             onOpenSettings={() => setActiveView("settings")}
+            onCancelPreview={async key => !!(await client?.cancelPreview(key))?.cancelled}
+            onStopAssistant={async key => !!(await client?.stopAssistant(key))?.stopped}
             onSubmitAssistant={handleSubmitAssistant}
             onOpenTask={(id) => void handleSelectTask(id)}
           />

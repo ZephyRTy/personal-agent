@@ -329,3 +329,15 @@ test("M2 4-Tier Approval Policy & High-Risk Blacklist Guard", () => {
   });
   assert.equal(strictEdit.decision, "require_user");
 });
+
+test("只读目录检查允许丢弃 stderr，真实重定向和未知复合命令仍受限", () => {
+  const check = (command:string) => evaluateApprovalByPolicy({
+    policy:"on_request",permLevel:"read_only",isGitRepo:true,worktreePath:"/repo",
+    toolName:"run_command",toolSummary:command,toolArgs:{command}
+  }).decision;
+  assert.equal(check("ls -la"),"auto_allow");
+  assert.equal(check("git status && ls -la apps/desktop/dist 2>/dev/null || true"),"require_user");
+  for (const cmd of ["ls > output","git status && ls -la apps 2>file || true","ls && unknown","find . -delete","git show --output=x"]) {
+    assert.equal(check(cmd),"auto_deny",cmd);
+  }
+});

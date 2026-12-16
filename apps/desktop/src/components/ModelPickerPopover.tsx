@@ -169,9 +169,12 @@ export function ModelPickerPopover({
                 <div className="model-picker-head">
                   <span>族内模型</span>
                   <span style={{ fontSize: "11px", color: "var(--ink-muted)" }}>
-                    {models.length > 0 ? `${catalog?.source === "fallback" ? "本地兜底" : "接口缓存"} ${models.length} 项` : "未拉取模型目录"}
+                    {models.length > 0 ? `${catalog?.source === "fallback" ? "本地兜底" : catalog?.failure ? "接口缓存" : "在线同步"} ${models.length} 项` : "未拉取模型目录"}
                   </span>
                 </div>
+                {catalog?.failure && <small role="status">刷新失败，{catalog.failure}</small>}
+                {executorId === "direct-llm" && effectiveModelId && models.length > 0 && !activeModel &&
+                  <small role="alert">{effectiveModelId} 不在当前目录中，请核对模型选择。</small>}
                 {models.length === 0 ? (
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <span style={{ fontSize: "12px", color: "var(--ink-muted)" }}>

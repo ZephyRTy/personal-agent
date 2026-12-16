@@ -158,6 +158,7 @@ export function TaskWorkspace({
   }, [runs, project?.defaultExecutorId]);
 
   const latestRun = runs[0] ?? null;
+  const [report, setReport] = useState<{id:string; text:string} | null>(null);
   const activeExecutorId =
     selectedExecutor || detectExecutorDirective(draft) || latestRun?.executorId || project?.defaultExecutorId || "agy-acp";
 
@@ -606,6 +607,18 @@ export function TaskWorkspace({
   return (
     <>
       <div className="canvas-top-strip">
+        {latestRun?.delivery?.artifactId && (
+          <button className="btn btn-ghost" onClick={async () => {
+            const id = latestRun.delivery!.artifactId!;
+            try { setReport({id, text: (await client.getArtifactContent(id)).content}); }
+            catch { setReport({id, text:"报告不可用，请查看任务回答。"}); }
+          }}>查看原始报告</button>
+        )}
+        {report && report.id === latestRun?.delivery?.artifactId &&
+          <dialog open style={{zIndex:10, maxWidth:"80%", maxHeight:"70vh", overflow:"auto"}}>
+            <button className="btn" onClick={() => setReport(null)}>关闭报告</button>
+            <pre style={{whiteSpace:"pre-wrap"}}>{report.text}</pre>
+          </dialog>}
         <div className="canvas-top-actions">
           {(isRunning || ["paused", "queued", "rate_limited"].includes(task.status)) && (
             <button type="button" className="btn" disabled={stopping || isStopUnconfirmed}
@@ -818,7 +831,7 @@ export function TaskWorkspace({
                 </>
               )}
               <span className="meta-sep">·</span>
-              <span className={`pill ${statusTone(task.status)}`}>{friendlyStatusLabel(task.status)}</span>
+              <span className={`pill ${statusTone(task.status)}`}>{friendlyStatusLabel(task.status, latestRun?.delivery)}</span>
               {task.permLevel === "read_only" ? (
                 <span className="pill amber">只读分析</span>
               ) : (

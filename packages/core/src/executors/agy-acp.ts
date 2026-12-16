@@ -108,6 +108,21 @@ export class AgyAcpAdapter implements ExecutorAdapter {
     let prompting = false;
     let rateLimited = false;
     let replyText = "";
+    let markedAnswer = "";
+    let beforeTool = "";
+    const finalMarker = /^ *\[FINAL\] *\r?$/m;
+    const flushProgress = () => {
+      const marker = finalMarker.exec(replyText);
+      if (marker) {
+        markedAnswer = replyText.slice(marker.index + marker[0].length).trim();
+        replyText = replyText.slice(0, marker.index);
+      }
+      if (replyText.trim()) {
+        beforeTool = replyText.trim();
+        req.onStream({channel: "progress", data: {text: beforeTool}});
+      }
+      replyText = "";
+    };
 
     const useFullAuto = req.permLevel === "worktree_write" && req.approvalPolicy === "full_auto";
     const acpArgs = [
@@ -143,12 +158,14 @@ export class AgyAcpAdapter implements ExecutorAdapter {
           replyText += text;
           req.onStream({ channel: "text", data: { text } });
         } else if (kind === "tool_call") {
+          flushProgress();
           req.onStream({ channel: "tool_call", data: u });
         } else if (kind === "tool_call_update") {
           req.onStream({ channel: "tool_update", data: u });
         }
       },
       onPermissionRequest: async (params, requestId) => {
+        flushProgress();
         const tc = (params.toolCall ?? {}) as Record<string, unknown>;
         return req.onPermissionRequest({
           externalRequestId: requestId,
@@ -195,10 +212,26 @@ export class AgyAcpAdapter implements ExecutorAdapter {
         }
 
         prompting = true;
-        const promptRes = await transport.prompt(activeSessionId!, req.prompt, req.timeoutMs ?? 180_000);
-        const stopReason = promptRes?.stopReason === "cancelled" ? "cancelled" : rateLimited ? "rate_limited" : "completed";
+        const prompt = req.permLevel === "read_only"
+          ? "你是本轮已派发的只读执行者，请自行回答，不要再派发子代理。\n" + req.prompt + "\n请在最后一条消息用单独一行 [FINAL] 标记最终答复，直接回答原问题并附证据和限制。报告正文请在回复内交付，勿只给私有路径。"
+          : req.prompt;
+        const promptRes = await transport.prompt(activeSessionId!, prompt, req.timeoutMs ?? 180_000);
+        const upstreamReason = String(promptRes?.stopReason ?? "unknown");
+        const stopReason = transport.cancelSent ? "cancelled" : rateLimited ? "rate_limited"
+          : upstreamReason === "end_turn" ? "completed" : "failed";
+        const marker = finalMarker.exec(replyText);
+        if (marker) {
+          const answer = replyText.slice(marker.index + marker[0].length);
+          replyText = replyText.slice(0, marker.index);
+          flushProgress();
+          replyText = answer;
+        } else if (markedAnswer && !replyText.trim() && stopReason === "completed") {
+          replyText = markedAnswer;
+        }
         return {
-          stopReason,
+          stopReason, upstreamReason,
+          reviewCandidate: stopReason === "completed" && !replyText.trim() ? beforeTool : undefined,
+          errorMessage: stopReason === "failed" ? "AGY 未正常完成，停止原因为 " + upstreamReason : undefined,
           summary: replyText.trim(),
           usage: promptRes?.usage
             ? { ...promptRes.usage, durationMs: Date.now() - startedAt }

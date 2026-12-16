@@ -94,8 +94,17 @@ export const UpdateProjectInputSchema = z.object({
 });
 export type UpdateProjectInput = z.infer<typeof UpdateProjectInputSchema>;
 
+export const DeliverySchema = z.object({
+  status: z.enum(["complete", "partial", "blocked", "unverified", "cancelled"]),
+  reason: z.string().optional(),
+  upstream: z.string(),
+  reviewed: z.boolean(),
+  artifactId: z.string().optional(),
+});
+export type Delivery = z.infer<typeof DeliverySchema>;
+
 export const TaskSchema = z.object({
-  latestResult: z.object({ runId: z.string(), summary: z.string(), error: z.string().nullable(), files: z.array(z.string()) }).optional(),
+  latestResult: z.object({ delivery: DeliverySchema.optional(), runId: z.string(), summary: z.string(), error: z.string().nullable(), files: z.array(z.string()) }).optional(),
   dispatchContext: z.object({
     version: z.literal(1),
     sourceId: z.string(),
@@ -169,6 +178,7 @@ export const RunSchema = z.object({
   stopEvidence: StopEvidenceSchema.nullable(),
   logFilePath: z.string().nullable(),
   usage: RunUsageSchema.nullable(),
+  delivery: DeliverySchema.optional(),
   resultSummary: z.string().nullable(),
   errorMessage: z.string().nullable(),
   startedAt: z.string(),

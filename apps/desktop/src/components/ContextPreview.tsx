@@ -10,8 +10,10 @@ type Preview = Extract<CommandRouteResult, { action: "context_preview" }>;
 export function ContextPreview({
   preview,
   onConfirm,
+  onCancel,
 }: {
   preview: Preview;
+  onCancel: () => Promise<boolean>;
   onConfirm: (selection: ContextSelection) => Promise<void>;
 }) {
   const [id, setId] = useState(
@@ -19,6 +21,7 @@ export function ContextPreview({
   );
   const [edited, setEdited] = useState<Record<string, string>>({});
   const [cancelled, setCancelled] = useState(false);
+  const [cancelError,setCancelError] = useState(false);
   const [busy, setBusy] = useState(false);
   const source = preview.sources.find((s) => s.sourceId === id);
   if (cancelled) return <span className="pill">已取消，未派发</span>;
@@ -77,6 +80,7 @@ export function ContextPreview({
           </small>
         </>
       )}
+      {cancelError && <span role="alert">未能取消，请刷新后确认派发状态。</span>}
       <div className="delivery-bar-actions">
         <button
           className="btn btn-primary"
@@ -97,7 +101,15 @@ export function ContextPreview({
         <button
           className="btn btn-ghost"
           disabled={busy}
-          onClick={() => setCancelled(true)}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              const ok = await onCancel();
+              setCancelled(ok);
+              setCancelError(!ok);
+            } catch { setCancelError(true); }
+            finally { setBusy(false); }
+          }}
         >
           取消派发
         </button>

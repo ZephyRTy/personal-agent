@@ -29,6 +29,8 @@ export const ExecutorModelCatalogSchema = z.object({
   executorId: z.string(),
   source: z.enum(["official_live", "fallback"]),
   fetchedAt: z.string(),
+  attemptedAt: z.string().optional(),
+  failure: z.string().optional(),
   models: z.array(ModelCatalogEntrySchema),
 });
 export type ExecutorModelCatalog = z.infer<typeof ExecutorModelCatalogSchema>;

@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
@@ -386,6 +386,10 @@ export class CoreDaemonServer {
         }
         const body = UpdateExecutorInputSchema.parse(await readJsonBody(req));
         const mergedConfig = body.config ? { ...current.config, ...body.config } : current.config;
+        if (current.executorId === "direct-llm" &&
+            (mergedConfig.baseUrl !== current.config.baseUrl || mergedConfig.apiKey !== current.config.apiKey)) {
+          delete mergedConfig.modelCatalog;
+        }
         const updated = this.runtime.store.upsertExecutorConfig({
           executorId: current.executorId,
           displayName: current.displayName,
@@ -419,6 +423,11 @@ export class CoreDaemonServer {
           return;
         }
         const content = readFileSync(art.filePath, "utf8");
+        if (art.artifactType === "analysis_report" &&
+            createHash("sha256").update(content).digest("hex") !== art.sha256) {
+          sendJson(res, 409, { error:"报告校验失败" });
+          return;
+        }
         sendJson(res, 200, { artifact: art, content });
         return;
       }
@@ -437,6 +446,17 @@ export class CoreDaemonServer {
         // CR-06: Synchronously clear in-memory router history & bump epoch
         this.router.clearScopeHistory(projectId);
         sendJson(res, 200, { deleted });
+        return;
+      }
+
+      if (method === "POST" && path === "/api/assistant/cancel-preview") {
+        const {key} = z.object({key:z.string().min(1)}).parse(await readJsonBody(req));
+        sendJson(res,200,{cancelled:this.router.cancelPreview(key)});
+        return;
+      }
+      if (method === "POST" && path === "/api/assistant/stop") {
+        const { key } = z.object({ key: z.string().min(1) }).parse(await readJsonBody(req));
+        sendJson(res, 200, { stopped: this.router.cancelAssistant(key) });
         return;
       }
 

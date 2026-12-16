@@ -100,6 +100,7 @@ function mapRun(r: Row): Run {
     stopEvidence: r.stop_evidence_json ? JSON.parse(r.stop_evidence_json) : null,
     logFilePath: r.log_file_path && existsSync(r.log_file_path) ? r.log_file_path : null,
     usage: r.usage_json ? JSON.parse(r.usage_json) : null,
+    delivery: r.delivery_json ? JSON.parse(r.delivery_json) : undefined,
     resultSummary: r.result_summary ?? null,
     errorMessage: r.error_message ?? null,
     startedAt: r.started_at,
@@ -481,14 +482,14 @@ export class HarnessStore {
 
   listTasksWithResults(): Task[] {
     const rows = this.db.prepare(`
-      SELECT t.*, r.id AS result_id, substr(r.result_summary, 1, 6000) AS answer, r.error_message AS answer_error,
+      SELECT t.*, r.delivery_json, r.id AS result_id, substr(r.result_summary, 1, 6000) AS answer, r.error_message AS answer_error,
         (SELECT changed_files_json FROM review_snapshots WHERE task_id = t.id AND run_id = r.id ORDER BY created_at DESC LIMIT 1) AS files
       FROM tasks t LEFT JOIN runs r ON r.task_id = t.id AND r.lease_version = t.lease_version
         AND r.stop_state = 'stop_confirmed' AND t.status IN ('ready_for_review', 'failed')
       ORDER BY t.updated_at DESC`).all() as Row[];
     return rows.map(row => ({
       ...mapTask(row),
-      ...(row.result_id ? { latestResult: { runId: row.result_id, summary: row.answer ?? "", error: row.answer_error, files: row.files ? JSON.parse(row.files).slice(0, 8) : [] } } : {}),
+      ...(row.result_id ? { latestResult: { delivery: row.delivery_json ? JSON.parse(row.delivery_json) : undefined, runId: row.result_id, summary: row.answer ?? "", error: row.answer_error, files: row.files ? JSON.parse(row.files).slice(0, 8) : [] } } : {}),
     }));
   }
 
@@ -794,6 +795,7 @@ export class HarnessStore {
       stopEvidence: StopEvidence;
       nextTaskStatus?: TaskStatus;
       usage?: RunUsage | null;
+      delivery?: Run["delivery"];
       resultSummary?: string | null;
       errorMessage?: string | null;
     }
@@ -808,7 +810,7 @@ export class HarnessStore {
       this.db
         .prepare(
           `UPDATE runs
-           SET stop_state = ?, stop_evidence_json = ?, usage_json = ?, result_summary = ?, error_message = ?, ended_at = ?,
+           SET stop_state = ?, stop_evidence_json = ?, usage_json = ?, delivery_json = COALESCE(?, delivery_json), result_summary = ?, error_message = ?, ended_at = ?,
                log_file_path = CASE WHEN ? THEN ? ELSE log_file_path END
            WHERE id = ?`
         )
@@ -816,6 +818,7 @@ export class HarnessStore {
           newStopState,
           JSON.stringify(input.stopEvidence),
           input.usage ? JSON.stringify(input.usage) : run.usage ? JSON.stringify(run.usage) : null,
+          input.delivery ? JSON.stringify(input.delivery) : null,
           input.resultSummary ?? run.resultSummary,
           input.errorMessage ?? run.errorMessage,
           input.stopEvidence.confirmed ? ts : null,
@@ -1472,15 +1475,15 @@ export class HarnessStore {
     let rows: Row[];
     if (opts.projectId === undefined) {
       rows = this.db
-        .prepare(`SELECT * FROM assistant_messages ORDER BY created_at DESC LIMIT ?`)
+        .prepare(`SELECT * FROM assistant_messages ORDER BY created_at DESC, rowid DESC LIMIT ?`)
         .all(limit) as Row[];
     } else if (opts.projectId === null) {
       rows = this.db
-        .prepare(`SELECT * FROM assistant_messages WHERE project_id IS NULL ORDER BY created_at DESC LIMIT ?`)
+        .prepare(`SELECT * FROM assistant_messages WHERE project_id IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ?`)
         .all(limit) as Row[];
     } else {
       rows = this.db
-        .prepare(`SELECT * FROM assistant_messages WHERE project_id = ? ORDER BY created_at DESC LIMIT ?`)
+        .prepare(`SELECT * FROM assistant_messages WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`)
         .all(opts.projectId, limit) as Row[];
     }
     return rows.reverse().map((r) => ({

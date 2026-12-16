@@ -2,6 +2,7 @@ import {
   formatVerificationLabel,
   friendlyEffortLabel,
   type ApprovalPolicy,
+  type Delivery,
   type TaskStatus,
   type VerificationStatus,
 } from "@personal-agent/shared";
@@ -98,7 +99,12 @@ export function friendlyExecutorName(executorId: string | null | undefined): str
   return map[executorId] ?? executorId;
 }
 
-export function friendlyStatusLabel(status: TaskStatus): string {
+export function friendlyStatusLabel(status: TaskStatus, delivery?: Delivery): string {
+  if (status === "failed" && delivery) {
+    if (delivery.status === "partial") return "部分完成";
+    if (delivery.status === "blocked") return "执行受阻";
+    if (delivery.status === "unverified") return "未确认完成";
+  }
   const map: Record<TaskStatus, string> = {
     needs_input: "待我处理",
     running: "进行中",
@@ -193,6 +199,7 @@ export function friendlyEventSummary(eventType: string, payload: Record<string, 
     case "run_progress":
       return String(payload.text ?? "");
     case "upstream_diagnostic":
+      if (payload.kind === "report_unavailable") return "未能归档原始报告，已保留回答";
       if (payload.kind === "write_denied") return "只读模式已拒绝文件写入";
       if (payload.kind === "upstream_error") return "执行器报告错误";
       return "检测到外部订阅限流或配额波动";

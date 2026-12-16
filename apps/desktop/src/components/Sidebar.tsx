@@ -258,7 +258,7 @@ export function Sidebar({
                                   color: t.status === "paused" ? "var(--ink-muted)" : "var(--rose)",
                                 }}
                               >
-                                {friendlyStatusLabel(t.status)}
+                                {friendlyStatusLabel(t.status, t.latestResult?.delivery)}
                               </span>
                             )}
                           </button>

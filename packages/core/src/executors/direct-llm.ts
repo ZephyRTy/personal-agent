@@ -77,7 +77,7 @@ export class DirectLlmAdapter implements ExecutorAdapter {
     };
   }
 
-  async fetchModels(): Promise<{ source: "official_live" | "fallback"; models: ModelCatalogEntry[] }> {
+  async fetchModels(): Promise<{ source: "official_live" | "fallback"; failure?: string; models: ModelCatalogEntry[] }> {
     const entries = (ids: string[]): ModelCatalogEntry[] => ids.map((id) => ({
       id,
       displayName: id,
@@ -88,32 +88,34 @@ export class DirectLlmAdapter implements ExecutorAdapter {
     const official = /^https:\/\/api\.deepseek\.com(?:\/v1)?$/i.test(this.baseUrl);
     const fallbackModels = entries(official ? [DEFAULT_DEEPSEEK_MODEL, "deepseek-v4-pro"] : [this.defaultModel]);
     if (!this.isConfigured()) {
-      return { source: "fallback", models: fallbackModels };
+      return { source: "fallback", failure: "未配置 API Key", models: fallbackModels };
     }
     try {
       const res = await fetch(`${this.baseUrl}/models`, {
         headers: { Authorization: `Bearer ${this.apiKey}` },
         signal: AbortSignal.timeout(8000),
       });
-      if (!res.ok) return { source: "fallback", models: fallbackModels };
+      if (!res.ok) return { source: "fallback", failure: "HTTP " + res.status, models: fallbackModels };
       const json = (await res.json()) as { data?: Array<{ id?: string }> };
       const ids = Array.isArray(json?.data)
         ? json.data.map((m) => String(m?.id ?? "").trim()).filter(Boolean)
         : [];
-      if (ids.length === 0) return { source: "fallback", models: fallbackModels };
+      if (ids.length === 0) return { source: "fallback", failure: "接口未返回有效模型", models: fallbackModels };
       return {
         source: "official_live",
         models: entries(ids),
       };
-    } catch {
-      return { source: "fallback", models: fallbackModels };
+    } catch (e) {
+      const failure = e instanceof Error && e.name === "TimeoutError" ? "请求超时" :
+        e instanceof SyntaxError ? "响应格式错误" : "请求失败";
+      return { source: "fallback", failure, models: fallbackModels };
     }
   }
 
-  async completeJson<T = Record<string, unknown>>(systemPrompt: string, userPrompt: string, model?: string): Promise<T | null> {
+  async completeJson<T = Record<string, unknown>>(systemPrompt: string, userPrompt: string, model?: string, signal?: AbortSignal): Promise<T | null> {
     if (!this.isConfigured()) return null;
     const res = await fetch(`${this.baseUrl}/chat/completions`, {
-      method: "POST",
+      method: "POST", signal,
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${this.apiKey}`,

@@ -69,6 +69,8 @@ interface GlobalAssistantViewProps {
   onClearFeed: () => Promise<void>;
   onAddProjectFolder: () => Promise<void>;
   onOpenSettings: () => void;
+  onCancelPreview: (key:string) => Promise<boolean>;
+  onStopAssistant: (key: string) => Promise<boolean>;
   onSubmitAssistant: (payload: {
     text: string;
     projectId?: string;
@@ -126,10 +128,27 @@ export function GlobalAssistantView({
   onAddProjectFolder,
   onOpenSettings,
   onSubmitAssistant,
+  onStopAssistant,
+  onCancelPreview,
   onOpenTask,
 }: GlobalAssistantViewProps) {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const pendingKey = feed.findLast(item => item.status === "pending")?.id;
+  const stop = async () => {
+    if (!pendingKey) return;
+    try {
+      if (!await onStopAssistant(pendingKey)) setError("本轮已结束或进入任务执行，请在任务详情中查看或终止。");
+    } catch (e) { setError(String(e)); }
+  };
+  useEffect(() => {
+    if (!pendingKey) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) void stop();
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [pendingKey, onStopAssistant]);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -156,7 +175,7 @@ export function GlobalAssistantView({
 
   const handleSend = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || sending) return;
+    if (!trimmed || sending || pendingKey) return;
     onChangeDraft("");
     setSending(true);
     setError(null);
@@ -364,7 +383,7 @@ export function GlobalAssistantView({
                     )}
 
                     {r?.action === "context_preview" && (
-                      <ContextPreview preview={r} onConfirm={contextSelection =>
+                      <ContextPreview preview={r} onCancel={() => onCancelPreview(entry.id)} onConfirm={contextSelection =>
                         onSubmitAssistant({
                           ...entry.requestMeta,
                           text:entry.inputText, scopeLabel:entry.scopeLabel,
@@ -385,7 +404,7 @@ export function GlobalAssistantView({
                             )}
                             {liveCreatedTask ? (
                               <span className={`pill ${statusTone(liveCreatedTask.status)}`}>
-                                {friendlyStatusLabel(liveCreatedTask.status)}
+                                {friendlyStatusLabel(liveCreatedTask.status, liveCreatedTask.latestResult?.delivery)}
                               </span>
                             ) : (
                               <span className="pill">任务已删除</span>
@@ -421,7 +440,11 @@ export function GlobalAssistantView({
                         {liveCreatedTask?.latestResult && (
                           <section aria-label="子代理最新结果">
                             {liveCreatedTask.latestResult.error && <p role="alert">{liveCreatedTask.latestResult.error}</p>}
-                            <MarkdownContent content={liveCreatedTask.latestResult.summary} />
+                            {liveCreatedTask.permLevel === "read_only" && !liveCreatedTask.latestResult.delivery &&
+                              <p>历史结果未核验，请打开任务查看。</p>}
+                            {(liveCreatedTask.permLevel !== "read_only" || liveCreatedTask.latestResult.delivery?.reviewed ||
+                              liveCreatedTask.latestResult.delivery?.status === "complete") &&
+                              <MarkdownContent content={liveCreatedTask.latestResult.summary} />}
                             {liveCreatedTask.latestResult.files.map(file => (
                               <button key={file} type="button" className="btn btn-ghost"
                                 onClick={() => onOpenTask(liveCreatedTask.id)}>查看改动 · {file}</button>
@@ -693,11 +716,11 @@ export function GlobalAssistantView({
               <button
                 type="button"
                 className="send-circle-btn"
-                aria-label="发送"
-                disabled={sending || !draft.trim()}
-                onClick={() => void handleSend()}
+                aria-label={pendingKey ? "停止生成" : "发送"}
+                disabled={!pendingKey && (sending || !draft.trim())}
+                onClick={() => pendingKey ? void stop() : void handleSend()}
               >
-                <ArrowUp size={16} aria-hidden="true" />
+                {pendingKey ? "■" : <ArrowUp size={16} aria-hidden="true" />}
               </button>
             </div>
           </div>

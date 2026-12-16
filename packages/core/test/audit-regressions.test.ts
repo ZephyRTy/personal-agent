@@ -157,14 +157,25 @@ const chunk = (text, sessionId = "saved") => send({
   method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { text } } }
 });
 lines.on("line", line => {
-  const { id, method } = JSON.parse(line);
+  const { id, method, params } = JSON.parse(line);
   if (method === "session/load") chunk("上一轮的计划");
   if (method === "session/prompt") {
+    if (params.prompt[0].text.includes("未知")) {
+      chunk("我接下来检查");
+      return send({id,result:{stopReason:"max_turn_requests"}});
+    }
+    if (params.prompt[0].text.includes("进度")) {
+      chunk("正在定位");
+      send({method:"session/update",params:{sessionId:"saved",update:{sessionUpdate:"tool_call"}}});
+      chunk("继续核对\\n[FIN");
+      chunk("AL]\\n模型目录来自兜底配置");
+      return send({id,result:{stopReason:"end_turn"}});
+    }
     chunk("其他会话", "other");
     chunk("继续");
     chunk("审计");
   }
-  send({ id, result: {} });
+  send({ id, result: method === "session/prompt" ? {stopReason:"end_turn"} : {} });
 });
 `, { mode: 0o755 });
   const chunks: string[] = [];
@@ -181,6 +192,25 @@ lines.on("line", line => {
     assert.equal(result.summary, "继续审计");
   } finally {
     await handle.confirmStop();
+  }
+  for (const prompt of ["未知", "进度"]) {
+    const progress: string[] = [];
+    const next = await new AgyAcpAdapter().startRun({
+      taskId:"task",runId:prompt,cwd:dir,logFilePath:join(dir,"run.log"),
+      resumeSessionId:"saved",prompt,permLevel:"read_only",
+      onStream:ev => { if (ev.channel === "progress") progress.push(String(ev.data.text)); },
+      onPermissionRequest:async () => ({outcome:"cancelled",reason:"read_only"}),
+    });
+    try {
+      const result = await next.done;
+      if (prompt === "未知") {
+        assert.equal(result.stopReason,"failed");
+        assert.equal(result.upstreamReason,"max_turn_requests");
+      } else {
+        assert.deepEqual(progress,["正在定位","继续核对"]);
+        assert.equal(result.summary,"模型目录来自兜底配置");
+      }
+    } finally { await next.confirmStop(); }
   }
 });
 

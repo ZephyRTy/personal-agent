@@ -66,6 +66,14 @@ const HIGH_RISK_COMMAND_RULES: Array<{ rule: string; pattern: RegExp }> = [
 const READ_ONLY_SHELL_SAFE_PREFIX =
   /^(?:ls|pwd|cat|head|tail|wc|rg|grep|find|which|echo|git\s+(?:status|diff|log|show|branch|rev-parse))\b/i;
 
+// Narrow grammar for common directory inspections. Only literal stderr disposal is allowed.
+function directoryInspection(cmd: string) {
+  if (/[\r\n]/.test(cmd)) return false;
+  if (/^git status(?: -s| --short)?$/.test(cmd)) return true;
+  const listing = cmd.replace(/^git status(?: -s| --short)? && /, "");
+  return /^ls(?: -[alh]+)?(?: (?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\/?)?(?: 2>\/dev\/null)?(?: \|\| true)?$/.test(listing);
+}
+
 const SHELL_WRITE_METACHARS = /(?:>>?|<<|\btee\b|\bsed\s+-i\b|\bmv\b|\bcp\b|\brm\b|\bmkdir\b|\btouch\b|\bchmod\b|\bchown\b|\bgit\s+(?:add|commit|checkout|switch|reset|merge|rebase|push|pull)\b)/i;
 
 /**
@@ -230,7 +238,8 @@ export function evaluateApprovalByPolicy(input: ApprovalEvaluationInput): Approv
         patternKey,
       };
     }
-    if (isShellTool && (!READ_ONLY_SHELL_SAFE_PREFIX.test(cmd) || SHELL_WRITE_METACHARS.test(cmd))) {
+    if (isShellTool && !directoryInspection(cmd) && (!READ_ONLY_SHELL_SAFE_PREFIX.test(cmd) ||
+        SHELL_WRITE_METACHARS.test(cmd) || /[;&\x60$\n\r<>]|\|\||\|\s*(?!\s*(?:rg|grep|head|tail|wc|sort)\b)|\s-(?:exec|delete|execdir|ok|fprint)\b|--(?:output|pre|exec|ext-diff)(?:=|\s|$)/.test(cmd))) {
       return {
         decision: "auto_deny",
         reason: "当前任务为只读模式，已自动拒绝可能产生写入副作用的命令",
@@ -249,6 +258,17 @@ export function evaluateApprovalByPolicy(input: ApprovalEvaluationInput): Approv
       matchedRule: blacklist.rule,
       patternKey,
     };
+  }
+
+  if (isShellTool && input.permLevel === "read_only") {
+    if (directoryInspection(cmd) && input.policy !== "strict" && input.worktreePath &&
+        /^(?:ls(?: -[alh]+)?|git status(?: -s| --short)?)$/.test(cmd)) {
+      return {decision:"auto_allow", reason:"当前目录只读检查", matchedRule:"directory_inspection",patternKey};
+    }
+    // A previously allowed command prefix must not authorize arbitrary paths or shell syntax.
+    if (input.policy === "strict" || /(?:^|\s)(?:\/|~|\.\.)|[|&;<>\x60$]|(?:^|\s)--/.test(cmd)) {
+      return {decision:"require_user", reason:"请确认本次查询的范围和参数", patternKey};
+    }
   }
 
   // Layer 3: Task-scoped "allow_for_task" previously approved by the user

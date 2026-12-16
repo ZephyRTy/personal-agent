@@ -48,6 +48,8 @@ export interface ExecutorRunRequest {
 
 export interface ExecutorRunResult {
   stopReason: "completed" | "cancelled" | "failed" | "rate_limited";
+  upstreamReason?: string;
+  reviewCandidate?: string;
   summary: string;
   usage?: RunUsage;
   errorMessage?: string;
@@ -75,7 +77,7 @@ export interface ExecutorAdapter {
   readonly defaultModel: string | null;
   readonly capabilities: ExecutorCapabilities;
   checkHealth(): Promise<ExecutorHealth>;
-  fetchModels?(): Promise<{ source: "official_live" | "fallback"; models: ModelCatalogEntry[] }>;
+  fetchModels?(): Promise<{ source: "official_live" | "fallback"; failure?: string; models: ModelCatalogEntry[] }>;
   startRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle>;
 }
 

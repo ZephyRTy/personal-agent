@@ -70,7 +70,7 @@ export function SettingsSheet({
       });
       const refreshed = await client.refreshExecutorModels("direct-llm").catch(() => null);
       await onChanged();
-      setBrainSavedMsg(refreshed?.catalog.source === "official_live"
+      setBrainSavedMsg(refreshed?.catalog.source === "official_live" && !refreshed.catalog.failure
         ? "已保存并刷新模型列表"
         : "已保存，未能获取实时模型列表，请检查 API Key 和接口地址");
     } catch (err: any) {
@@ -101,7 +101,7 @@ export function SettingsSheet({
       setModelNoticeMap((prev) => ({
         ...prev,
         [id]:
-          res.catalog.source === "official_live"
+          res.catalog.failure ? "刷新失败，" + res.catalog.failure : res.catalog.source === "official_live"
             ? `已从接口同步 ${res.catalog.models.length} 个模型`
             : "未能获取实时列表，当前显示本地兜底配置",
       }));
@@ -477,9 +477,12 @@ export function SettingsSheet({
                       <div style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
                         {capBadges.join(" · ")}
                         {catalogMeta?.fetchedAt
-                          ? ` · 模型目录：${catalogMeta.source === "official_live" ? "官方实时缓存" : "本地兜底"}（${catalogMeta.fetchedAt.slice(0, 19).replace("T", " ")}）`
+                          ? ` · 模型目录：${catalogMeta.source === "official_live" ? (catalogMeta.failure ? "缓存 · 上次同步成功" : "在线同步") : "本地兜底"}（${new Date(catalogMeta.fetchedAt).toLocaleString()}）`
                           : " · 模型目录尚未拉取"}
                       </div>
+                      {catalogMeta?.failure && <small role="status">最近尝试 {new Date(catalogMeta.attemptedAt ?? catalogMeta.fetchedAt).toLocaleString()} · {catalogMeta.failure}</small>}
+                      {ex.executorId === "direct-llm" && ex.defaultModel && catalog.length > 0 && !currentModelObj &&
+                        <small role="alert">默认模型 {ex.defaultModel} 不在当前目录中。请核对设置或重新选择，原偏好已保留。</small>}
                       {h && (
                         <div style={{ fontSize: "12.5px", color: h.available ? "var(--sage)" : "var(--rose)" }}>
                           {healthKind === "ready"

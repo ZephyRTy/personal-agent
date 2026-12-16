@@ -45,9 +45,9 @@ export interface DaemonConnection {
   commitSha?: string;
 }
 
-function displayTask(task: Task): Task {
+function displayTask(task: Task, delivery = task.latestResult?.delivery): Task {
   if (task.activeRunId && task.status === "cancelled") return { ...task, status: "paused" };
-  return task.status === "ready_for_review" && task.permLevel === "read_only" && !task.activeRunId
+  return task.status === "ready_for_review" && task.permLevel === "read_only" && !task.activeRunId && delivery?.status === "complete"
     ? { ...task, status: "answered" } : task;
 }
 
@@ -230,6 +230,12 @@ export class HarnessApiClient {
     return this.request<{ executor: ExecutorConfig }>("PATCH", `/api/executors/${id}`, patch);
   }
 
+  cancelPreview(key:string) {
+    return this.request<{cancelled:boolean}>("POST", "/api/assistant/cancel-preview", {key});
+  }
+  stopAssistant(key: string) {
+    return this.request<{stopped:boolean}>("POST", "/api/assistant/stop", {key});
+  }
   submitCommand(input: SubmitCommandInput) {
     return this.request<CommandRouteResult>("POST", "/api/commands", input);
   }
@@ -244,11 +250,11 @@ export class HarnessApiClient {
 
   async listTasks() {
     const { tasks } = await this.request<{ tasks: Task[] }>("GET", "/api/tasks");
-    return { tasks: tasks.map(displayTask) };
+    return { tasks: tasks.map(t => displayTask(t)) };
   }
   async getTaskDetail(id: string) {
     const detail = await this.request<TaskDetailPayload>("GET", `/api/tasks/${id}`);
-    return { ...detail, task: displayTask(detail.task) };
+    return { ...detail, task: displayTask(detail.task, detail.runs.find(r => r.leaseVersion === detail.task.leaseVersion)?.delivery) };
   }
   getTaskUndelivered(id: string) {
     return this.request<{ undelivered: UndeliveredSummary }>("GET", `/api/tasks/${id}/undelivered`);
