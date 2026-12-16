@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { promisify } from "node:util";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -87,12 +88,12 @@ export class AgyAcpAdapter implements ExecutorAdapter {
 
   async fetchModels(): Promise<{ source: "official_live" | "fallback"; models: ModelCatalogEntry[] }> {
     const env = buildOfficialAgyEnv();
-    const res = spawnSync("agy", ["--settings", '{"modelProvider":""}', "models"], {
+    const res = await promisify(execFile)("agy", ["--settings", '{"modelProvider":""}', "models"], {
       env,
       encoding: "utf8",
       timeout: 15_000,
-    });
-    if (res.status !== 0) {
+    }).catch(() => null);
+    if (!res) {
       return { source: "fallback", models: [] };
     }
     const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;

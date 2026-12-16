@@ -38,7 +38,7 @@ export interface ApprovalEvaluationResult {
   patternKey: string;
 }
 
-const WRITE_TOOL_NAME_PATTERN =
+export const WRITE_TOOL_NAME_PATTERN =
   /(write|edit|patch|apply|create_file|delete_file|remove_file|rename|move|mkdir|file_change|filechange)/i;
 
 const READ_ONLY_TOOL_NAME_PATTERN =

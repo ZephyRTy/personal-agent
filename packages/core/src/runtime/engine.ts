@@ -9,6 +9,7 @@ import {
   narrowApprovalPolicy,
   narrowPermissionLevel,
   resolveEffectiveApprovalPolicy,
+  WRITE_TOOL_NAME_PATTERN,
   resolveWireModelAndEffort,
   selectPermissionOption,
   type AppendTaskInput,
@@ -49,7 +50,7 @@ import {
 export interface StreamDeltaMessage {
   taskId: string;
   runId: string;
-  channel: StreamEvent["channel"];
+  channel: Exclude<StreamEvent["channel"], "progress">;
   data: Record<string, unknown>;
   timestamp: string;
 }
@@ -782,13 +783,18 @@ export class TaskRuntimeEngine {
   }> {
     const adapter = this.registry.get(executorId);
     if (!adapter) throw new Error(`Unknown executor: ${executorId}`);
-    const current = this.store.getExecutorConfig(executorId);
-    if (!current) throw new Error(`Executor config not found: ${executorId}`);
-
     const fetched = adapter.fetchModels
       ? await adapter.fetchModels()
       : { source: "fallback" as const, models: [] as ModelCatalogEntry[] };
 
+    // Discovery can outlive an edit to the executor settings.
+    const current = this.store.getExecutorConfig(executorId);
+    if (!current) throw new Error(`Executor config not found: ${executorId}`);
+    const cached = current.config?.modelCatalog as ExecutorModelCatalog | undefined;
+    if (cached?.source === "official_live" && cached.models.length &&
+        (fetched.source === "fallback" || !fetched.models.length)) {
+      return { executor: current, catalog: cached };
+    }
     const catalog: ExecutorModelCatalog = {
       executorId,
       source: fetched.source,
@@ -848,7 +854,7 @@ export class TaskRuntimeEngine {
       constraints: input.constraints,
       permLevel,
       approvalPolicy,
-      reasoningEffort: input.reasoningEffort ?? project?.defaultEffort ?? null,
+      reasoningEffort: input.reasoningEffort ?? (project?.defaultExecutorId === executorId ? project.defaultEffort : null) ?? null,
     });
 
     if (created.deduplicated) {
@@ -1008,6 +1014,7 @@ export class TaskRuntimeEngine {
       );
     }
 
+    let deniedWrite = false;
     const logFilePath = join(this.logsDir, `${taskId}-${Date.now()}.log`);
 
     const savedCatalog = (execCfg?.config?.modelCatalog as ExecutorModelCatalog | undefined)?.models ?? [];
@@ -1030,7 +1037,7 @@ export class TaskRuntimeEngine {
     const started = this.store.startRun(taskId, {
       executorId: adapter.id,
       modelId: resolvedWire.wireModelId,
-      reasoningEffort: resolvedWire.wireEffort ?? requestedEffort,
+      reasoningEffort: resolvedWire.wireEffort ?? (adapter.id === "agy-acp" ? requestedEffort : null),
       logFilePath,
       idempotencyKey: opts.idempotencyKey,
       requestFingerprint: opts.requestFingerprint,
@@ -1071,7 +1078,7 @@ export class TaskRuntimeEngine {
         cwd,
         prompt: opts.prompt,
         modelId: resolvedWire.wireModelId,
-        reasoningEffort: resolvedWire.wireEffort ?? requestedEffort,
+        reasoningEffort: resolvedWire.wireEffort,
         permLevel: effectivePermLevel,
         approvalPolicy: effectiveApprovalPolicy,
         resumeSessionId: opts.resumeSessionId,
@@ -1081,6 +1088,13 @@ export class TaskRuntimeEngine {
           this.store.updateRunRuntimeInfo(run.id, info);
         },
         onStream: (ev) => {
+          if (ev.channel === "progress") {
+            this.store.appendEvent({
+              taskId, runId: run.id, eventType: "run_progress",
+              payload: { text: String(ev.data.text ?? "").slice(0, 2000) },
+            });
+            return;
+          }
           this.emitStream({
             taskId,
             runId: run.id,
@@ -1090,6 +1104,7 @@ export class TaskRuntimeEngine {
           });
         },
         onDiagnostic: (diag) => {
+          if (diag.kind === "write_denied") deniedWrite = true;
           this.store.appendEvent({
             taskId,
             runId: run.id,
@@ -1251,14 +1266,19 @@ export class TaskRuntimeEngine {
         if (ctx.stopRequested) return;
 
         const currentTask = this.store.getTask(taskId);
+        deniedWrite ||= this.store.listApprovals(taskId).some(a =>
+          a.runId === run.id && (a.status === "rejected" || a.status === "cancelled_fail_closed") &&
+          WRITE_TOOL_NAME_PATTERN.test(a.toolName));
         let nextStatus: TaskStatus;
-        if (currentTask?.status === "paused" || currentTask?.status === "cancelled") {
+        if (!stopEvidence.confirmed) {
+          nextStatus = "paused";
+        } else if (currentTask?.status === "paused" || currentTask?.status === "cancelled") {
           nextStatus = currentTask.status;
         } else if (result.stopReason === "cancelled") {
           nextStatus = "cancelled";
         } else if (result.stopReason === "rate_limited") {
           nextStatus = "rate_limited";
-        } else if (result.stopReason === "failed") {
+        } else if (result.stopReason === "failed" || deniedWrite) {
           nextStatus = "failed";
         } else {
           nextStatus = "ready_for_review";
@@ -1269,7 +1289,7 @@ export class TaskRuntimeEngine {
           nextTaskStatus: nextStatus,
           usage: result.usage ?? null,
           resultSummary: result.summary || null,
-          errorMessage: result.errorMessage ?? null,
+          errorMessage: deniedWrite ? "文件写入被拒绝，本轮未确认交付。请检查权限和实际改动。" : result.errorMessage ?? null,
         });
 
         // Automatically capture initial review snapshot when task finishes cleanly with a worktree
@@ -1462,7 +1482,7 @@ export class TaskRuntimeEngine {
 
       this.store.confirmRunStopped(ctx.runId, {
         stopEvidence,
-        nextTaskStatus: nextStatus,
+        nextTaskStatus: stopEvidence.confirmed ? nextStatus : "paused",
       });
       return stopEvidence;
     })();

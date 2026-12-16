@@ -42,6 +42,7 @@ export function ModelPickerPopover({
 
   const enabledExecutors = executors.filter((ex) => ex.enabled);
   const activeExec = enabledExecutors.find((ex) => ex.executorId === executorId);
+  const catalog = activeExec?.config?.modelCatalog as ExecutorModelCatalog | undefined;
   const models = getCatalogModels(activeExec);
   const effectiveModelId = modelId || activeExec?.defaultModel || "";
   const activeModel = findMatchingModel(models, effectiveModelId);
@@ -114,7 +115,7 @@ export function ModelPickerPopover({
                   onClick={() => void handleRefresh(activeExec.executorId)}
                 >
                   <RefreshCw size={11} aria-hidden="true" />
-                  <span>{refreshing ? "拉取中…" : "刷新官方模型"}</span>
+                  <span>{refreshing ? "拉取中…" : "刷新模型"}</span>
                 </button>
               )}
             </div>
@@ -168,13 +169,13 @@ export function ModelPickerPopover({
                 <div className="model-picker-head">
                   <span>族内模型</span>
                   <span style={{ fontSize: "11px", color: "var(--ink-muted)" }}>
-                    {models.length > 0 ? `官方 ${models.length} 项` : "未拉取官方目录"}
+                    {models.length > 0 ? `${catalog?.source === "fallback" ? "本地兜底" : "接口缓存"} ${models.length} 项` : "未拉取模型目录"}
                   </span>
                 </div>
                 {models.length === 0 ? (
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <span style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
-                      点击右上角「刷新官方模型」动态获取可用列表
+                      点击右上角「刷新模型」动态获取可用列表
                     </span>
                   </div>
                 ) : (

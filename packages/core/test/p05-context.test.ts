@@ -20,7 +20,7 @@ const issues = [
 ];
 const feedback =
   "自举过程中遇到的问题\n" + issues.map((s, i) => i + 1 + ". " + s).join("\n");
-function fixture(t: TestContext) {
+function fixture(t: TestContext, beforeDone?: (req: ExecutorRunRequest) => Promise<void>) {
   const dataDir = mkdtempSync(join(tmpdir(), "p05-"));
   const store = new HarnessStore(join(dataDir, "db"));
   const registry = new ExecutorRegistry();
@@ -45,6 +45,7 @@ function fixture(t: TestContext) {
       },
       async startRun(req) {
         calls.push(req);
+        if (beforeDone) await beforeDone(req);
         const stopEvidence = {
           confirmed: true,
           method: "already_exited" as const,
@@ -359,4 +360,86 @@ test("P05 semantic reference requires confirmation and separates provider histor
     text: "解释类型推断",
   });
   assert.equal(new Set(keys).size, 4);
+});
+
+test("B 禁止派发优先于手选、自动、任务锚点、强制新建和语义派发", async t => {
+  const { router, rt, cmd, calls, store } = fixture(t);
+  const text = feedback + "\n5. 模型列表应该在应用启动时自动拉取\n先帮我分析一下，不要派发任务。";
+  for (const route of [router, new CommandRouter(rt)]) {
+    for (const [index, opts] of [{}, { executorId: "codex-exec" }, { taskId: "missing" }, { forceNewTask: true }].entries()) {
+      const res = await route.handleCommand({ ...cmd, ...opts, text, idempotencyKey: "guard-" + index });
+      assert.equal(res.action, "direct_reply");
+    }
+  }
+  assert.equal(calls.length, 0);
+  assert.deepEqual(store.listTasks(), []);
+});
+
+test("B 查看对话日志留在本地，明确派发查看请求时覆盖语义写权限", async t => {
+  const { router, cmd, calls } = fixture(t);
+  for (const executorId of [undefined, "codex-exec"]) {
+    const res = await router.handleCommand({ ...cmd, executorId, text: "你查看一下当前候选版的对话日志，你觉得有什么问题", idempotencyKey: "inspect-" + executorId });
+    assert.equal(res.action, "direct_reply");
+    assert.match(res.reply, /仅检查本地/);
+  }
+  assert.equal(calls.length, 0);
+  for (const text of ["查看一下项目日志", "请派一个子代理只读分析日志"]) {
+    const res = await router.handleCommand({ ...cmd, text, executorId: "codex-exec", idempotencyKey: text });
+    assert.equal(res.action, "task_created");
+    assert.equal(res.task.permLevel, "read_only");
+    assert.equal(res.task.worktreePath, null);
+  }
+  assert.equal(calls.length, 2);
+});
+
+test("B 引用已结束的实际回答，确认前不派发，清除对话使引用失效", async t => {
+  const { router, cmd, store, calls } = fixture(t);
+  const text = "查看项目日志";
+  const result = await router.handleCommand({ ...cmd, text, idempotencyKey: "read" });
+  assert.equal(result.action, "task_created");
+  store.appendAssistantMessage({ id: "read", projectId: cmd.projectId!, inputText: text, scopeLabel: "P05", result });
+  await new Promise(resolve => setImmediate(resolve));
+  const latest = store.listTasksWithResults()[0].latestResult!;
+  assert.equal(latest.summary, "ok");
+  assert.equal(store.getRun(latest.runId)?.logFilePath, null);
+  const request = { ...cmd, text: "根据刚才的结论出一个分析文档", referenceRunId: latest.runId };
+  const contextSelection = await selection(router, request, "run:" + latest.runId);
+  assert.equal(contextSelection.excerpt, "ok");
+  assert.equal(calls.length, 1);
+  store.clearAssistantMessages(cmd.projectId);
+  await assert.rejects(router.handleCommand({ ...request, contextSelection }), /引用来源已失效/);
+  assert.equal(calls.length, 1);
+});
+
+test("B 写入拒绝优先于执行器的 completed 自报", async t => {
+  const { router, cmd, store } = fixture(t, async req => {
+    await req.onPermissionRequest({
+      externalRequestId: "blocked", toolName: "write_file", toolSummary: "write file",
+      toolArgs: {}, options: [{ optionId: "deny", kind: "reject_once", name: "拒绝" }],
+    });
+  });
+  const result = await router.handleCommand({ ...cmd, text: "请派一个子代理只读分析日志" });
+  assert.equal(result.action, "task_created");
+  await new Promise(resolve => setImmediate(resolve));
+  const task = store.listTasksWithResults()[0];
+  assert.equal(task.status, "failed");
+  assert.match(task.latestResult!.error!, /写入被拒绝/);
+});
+
+test("B 同步模型不覆盖并发设置，接口失败保留已获取的目录", async t => {
+  const { rt, store } = fixture(t);
+  const id = "codex-exec";
+  const adapter = rt.registry.get(id)!;
+  adapter.fetchModels = async () => ({
+    source: "official_live", models: [{ id: "next", displayName: "Next", efforts: [] }],
+  });
+  const fetching = rt.refreshExecutorModels(id);
+  const current = store.getExecutorConfig(id)!;
+  store.upsertExecutorConfig({ ...current, defaultModel: "next", config: { ...current.config, defaultEffort: "high" } });
+  const refreshed = await fetching;
+  assert.equal(refreshed.executor.defaultModel, "next");
+  assert.equal(refreshed.executor.config.defaultEffort, "high");
+  adapter.fetchModels = async () => ({ source: "fallback", models: [] });
+  const cached = await rt.refreshExecutorModels(id);
+  assert.deepEqual(cached.catalog, refreshed.catalog);
 });

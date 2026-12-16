@@ -231,6 +231,8 @@ export class CodexExecAdapter implements ExecutorAdapter {
     let activeThreadId: string | null = null;
     let activeTurnId: string | null = null;
     let deltaText = "";
+    let finalAnswer = "";
+    let sawProgress = false;
     let fallbackItemText = "";
     let stderrBuf = "";
     const startedAt = Date.now();
@@ -321,6 +323,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
       if (method === "item/fileChange/requestApproval") {
         // Hard B03 fail-closed guard in read_only mode
         if (req.permLevel === "read_only") {
+          req.onDiagnostic?.({ kind: "write_denied", rawLine: method });
           trySendRaw({ jsonrpc: "2.0", id, result: { decision: "decline" } });
           return;
         }
@@ -348,6 +351,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
 
       if (method === "execCommandApproval" || method === "applyPatchApproval") {
         if (method === "applyPatchApproval" && req.permLevel === "read_only") {
+          req.onDiagnostic?.({ kind: "write_denied", rawLine: method });
           trySendRaw({ jsonrpc: "2.0", id, result: { decision: "denied" } });
           return;
         }
@@ -402,6 +406,13 @@ export class CodexExecAdapter implements ExecutorAdapter {
         if (activeThreadId && params.threadId && params.threadId !== activeThreadId) return;
         const item = params.item as Record<string, any> | undefined;
         if (item?.type === "agentMessage" && typeof item.text === "string") {
+          if (activeTurnId && params.turnId && params.turnId !== activeTurnId) return;
+          if (item.phase === "commentary") {
+            sawProgress = true;
+            req.onStream({ channel: "progress", data: { text: item.text } });
+            return;
+          }
+          if (item.phase === "final_answer") finalAnswer = item.text;
           fallbackItemText = item.text;
           if (!deltaText) {
             req.onStream({ channel: "text", data: { text: item.text } });
@@ -555,8 +566,17 @@ export class CodexExecAdapter implements ExecutorAdapter {
         if (req.modelId) turnParams.model = req.modelId;
         if (req.reasoningEffort) turnParams.effort = req.reasoningEffort;
 
+        // Cancellation may arrive while initializing, or while turn/start is in flight.
+        if (cancelSent) return { stopReason: "cancelled", summary: "" };
         const turnRes = await rpcRequest("turn/start", turnParams);
         activeTurnId = turnRes?.turn?.id ? String(turnRes.turn.id) : null;
+        if (cancelSent) {
+          if (activeTurnId && !exited) {
+            await rpcRequest("turn/interrupt", { threadId: activeThreadId, turnId: activeTurnId }, 3000)
+              .catch(() => undefined);
+          }
+          return { stopReason: "cancelled", summary: "" };
+        }
 
         const timeoutPromise = new Promise<{ status: string; errorMessage?: string }>((resolve) => {
           turnTimer = setTimeout(() => {
@@ -571,7 +591,10 @@ export class CodexExecAdapter implements ExecutorAdapter {
         const outcome = await Promise.race([turnCompletedPromise, timeoutPromise]);
         if (turnTimer) clearTimeout(turnTimer);
 
-        const summary = (deltaText || fallbackItemText).trim();
+        const summary = (finalAnswer || fallbackItemText || (sawProgress ? "" : deltaText)).trim();
+        if (sawProgress && !summary && outcome.status === "completed" && !outcome.errorMessage) {
+          return { stopReason: "failed", summary: "", errorMessage: "仅收到进度消息，缺少最终回答。" };
+        }
         const turnCompletedCleanly = outcome.status === "completed" && !outcome.errorMessage;
         const isRateLimited =
           !turnCompletedCleanly &&
@@ -599,7 +622,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
         const isRateLimited = rateLimited || CODEX_RATE_LIMIT_PATTERN.test(msg);
         return {
           stopReason: cancelSent ? "cancelled" : isRateLimited ? "rate_limited" : "failed",
-          summary: (deltaText || fallbackItemText).trim(),
+          summary: (finalAnswer || fallbackItemText || (sawProgress ? "" : deltaText)).trim(),
           errorMessage: msg,
           usage: { durationMs: Date.now() - startedAt },
         };
@@ -610,6 +633,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
       pid: child.pid,
       done,
       requestCancel: () => {
+        if (cancelSent) return;
         cancelSent = true;
         if (activeThreadId && activeTurnId && !exited) {
           rpcRequest("turn/interrupt", { threadId: activeThreadId, turnId: activeTurnId }, 3000).catch(() => undefined);

@@ -102,6 +102,9 @@ rl.on("line", (line) => {
   if (msg.method === "turn/start") {
     turnId = "turn_" + Date.now();
     const promptText = msg.params.input?.[0]?.text || "";
+    if (promptText.includes("WAIT_INTERRUPT_DURING_START")) {
+      send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m0", delta: "starting" } });
+    }
     send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
 
     if (promptText.includes("REQUIRE_CMD_APPROVAL")) {
@@ -240,6 +243,8 @@ rl.on("line", (line) => {
   assert.equal(r3.summary, "file_decision=decline");
 
   // 5. Cooperative cancel via turn/interrupt
+  let markStarted!: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
   const h4 = await adapter.startRun({
     taskId: "t4",
     runId: "r4",
@@ -247,18 +252,41 @@ rl.on("line", (line) => {
     prompt: "WAIT_INTERRUPT",
     permLevel: "worktree_write",
     logFilePath: join(dir, "r4.log"),
-    onStream: () => undefined,
+    timeoutMs: 5000,
+    onStream: ev => { if (ev.data.text === "working...") markStarted(); },
     onPermissionRequest: async () => ({ outcome: "cancelled", reason: "none" }),
   });
-  await new Promise((r) => setTimeout(r, 80));
+  await Promise.race([started, h4.done.then(() => { throw new Error("turn ended before progress"); })]);
   h4.requestCancel();
   const r4 = await h4.done;
   const stopEv = await h4.confirmStop();
   assert.equal(r4.stopReason, "cancelled");
   assert.equal(stopEv.confirmed, true);
 
+  const early = await adapter.startRun({
+    taskId: "t5", runId: "r5", cwd: dir, prompt: "MUST_NOT_START", permLevel: "read_only",
+    logFilePath: join(dir, "r5.log"), timeoutMs: 5000, onStream: () => undefined,
+    onPermissionRequest: async () => ({ outcome: "cancelled", reason: "none" }),
+  });
+  early.requestCancel();
+  const earlyResult = await early.done;
+  assert.equal((await early.confirmStop()).confirmed, true);
+  assert.equal(earlyResult.stopReason, "cancelled");
+
+  const starting = await adapter.startRun({
+    taskId: "t6", runId: "r6", cwd: dir, prompt: "WAIT_INTERRUPT_DURING_START", permLevel: "read_only",
+    logFilePath: join(dir, "r6.log"), timeoutMs: 5000,
+    onStream: ev => { if (ev.data.text === "starting") starting.requestCancel(); },
+    onPermissionRequest: async () => ({ outcome: "cancelled", reason: "none" }),
+  });
+  const duringStart = await starting.done;
+  assert.equal((await starting.confirmStop()).confirmed, true);
+  assert.equal(duringStart.stopReason, "cancelled");
+
   // Verify thread/resume & effort were actually sent over JSON-RPC
   const logged = readFileSync(stateLog, "utf8");
+  assert.doesNotMatch(logged, /MUST_NOT_START/);
+  assert.equal(logged.match(/"method":"turn\/interrupt"/g)?.length, 2);
   assert.match(logged, /"effort":"high"/);
   assert.match(logged, /"method":"thread\/resume"/);
 });

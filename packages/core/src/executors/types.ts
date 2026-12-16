@@ -11,12 +11,12 @@ import type {
 
 export interface UpstreamDiagnostic {
   code?: number;
-  kind: "quota_exhausted" | "rate_limited" | "model_not_found" | "upstream_error";
+  kind: "write_denied" | "quota_exhausted" | "rate_limited" | "model_not_found" | "upstream_error";
   rawLine: string;
 }
 
 export interface StreamEvent {
-  channel: "thought" | "text" | "tool_call" | "tool_update" | "terminal" | "diagnostic";
+  channel: "progress" | "thought" | "text" | "tool_call" | "tool_update" | "terminal" | "diagnostic";
   data: Record<string, unknown>;
 }
 

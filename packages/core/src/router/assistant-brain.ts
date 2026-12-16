@@ -36,6 +36,7 @@ export interface AssistantBrainContext {
   historyKey?: string;
   recentTurns: Array<{ role: "user" | "assistant"; text: string }>;
   preferredProvider: BrainProviderPref;
+  replyOnly?: boolean;
   availableExecutors: string[];
 }
 
@@ -154,6 +155,7 @@ function normalizeDecision(obj: Record<string, unknown>, providerLabel: string):
 
 function buildUserContextPayload(ctx: AssistantBrainContext, activeModelDesc: string): string {
   const payload = {
+    routingConstraint: ctx.replyOnly ? '只能返回 direct_reply。基于对话直接回答，不能访问文件、操作任务或声称已执行。' : undefined,
     activeBrainModel: activeModelDesc,
     availableSubagentExecutors: ctx.availableExecutors,
     activeProject: ctx.activeProject

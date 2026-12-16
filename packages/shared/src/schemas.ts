@@ -16,6 +16,7 @@ export const TaskStatusSchema = z.enum([
   "paused",
   "rate_limited",
   "ready_for_review",
+  "answered", // Desktop projection for read-only answers, preserving the M2 lifecycle on disk.
   "archived",
   "cancelled",
   "failed",
@@ -94,6 +95,7 @@ export const UpdateProjectInputSchema = z.object({
 export type UpdateProjectInput = z.infer<typeof UpdateProjectInputSchema>;
 
 export const TaskSchema = z.object({
+  latestResult: z.object({ runId: z.string(), summary: z.string(), error: z.string().nullable(), files: z.array(z.string()) }).optional(),
   dispatchContext: z.object({
     version: z.literal(1),
     sourceId: z.string(),
@@ -191,6 +193,7 @@ export const EventTypeSchema = z.enum([
   "merge_attempted",
   "worktree_cleaned",
   "upstream_diagnostic",
+  "run_progress",
 ]);
 export type EventType = z.infer<typeof EventTypeSchema>;
 

@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import {
   selectPermissionOption,
@@ -98,7 +98,7 @@ function mapRun(r: Row): Run {
     permLevel: (r.perm_level as PermissionLevel | null) ?? null,
     stopState: r.stop_state,
     stopEvidence: r.stop_evidence_json ? JSON.parse(r.stop_evidence_json) : null,
-    logFilePath: r.log_file_path ?? null,
+    logFilePath: r.log_file_path && existsSync(r.log_file_path) ? r.log_file_path : null,
     usage: r.usage_json ? JSON.parse(r.usage_json) : null,
     resultSummary: r.result_summary ?? null,
     errorMessage: r.error_message ?? null,
@@ -479,6 +479,19 @@ export class HarnessStore {
     return row ? mapTask(row) : null;
   }
 
+  listTasksWithResults(): Task[] {
+    const rows = this.db.prepare(`
+      SELECT t.*, r.id AS result_id, substr(r.result_summary, 1, 6000) AS answer, r.error_message AS answer_error,
+        (SELECT changed_files_json FROM review_snapshots WHERE task_id = t.id AND run_id = r.id ORDER BY created_at DESC LIMIT 1) AS files
+      FROM tasks t LEFT JOIN runs r ON r.task_id = t.id AND r.lease_version = t.lease_version
+        AND r.stop_state = 'stop_confirmed' AND t.status IN ('ready_for_review', 'failed')
+      ORDER BY t.updated_at DESC`).all() as Row[];
+    return rows.map(row => ({
+      ...mapTask(row),
+      ...(row.result_id ? { latestResult: { runId: row.result_id, summary: row.answer ?? "", error: row.answer_error, files: row.files ? JSON.parse(row.files).slice(0, 8) : [] } } : {}),
+    }));
+  }
+
   listTasks(filter?: { status?: TaskStatus; projectId?: string }): Task[] {
     if (filter?.status && filter?.projectId) {
       const rows = this.db
@@ -795,7 +808,8 @@ export class HarnessStore {
       this.db
         .prepare(
           `UPDATE runs
-           SET stop_state = ?, stop_evidence_json = ?, usage_json = ?, result_summary = ?, error_message = ?, ended_at = ?
+           SET stop_state = ?, stop_evidence_json = ?, usage_json = ?, result_summary = ?, error_message = ?, ended_at = ?,
+               log_file_path = CASE WHEN ? THEN ? ELSE log_file_path END
            WHERE id = ?`
         )
         .run(
@@ -805,6 +819,8 @@ export class HarnessStore {
           input.resultSummary ?? run.resultSummary,
           input.errorMessage ?? run.errorMessage,
           input.stopEvidence.confirmed ? ts : null,
+          Number(input.stopEvidence.confirmed),
+          run.logFilePath,
           runId
         );
 

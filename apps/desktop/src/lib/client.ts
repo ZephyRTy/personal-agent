@@ -45,6 +45,12 @@ export interface DaemonConnection {
   commitSha?: string;
 }
 
+function displayTask(task: Task): Task {
+  if (task.activeRunId && task.status === "cancelled") return { ...task, status: "paused" };
+  return task.status === "ready_for_review" && task.permLevel === "read_only" && !task.activeRunId
+    ? { ...task, status: "answered" } : task;
+}
+
 export interface TaskDetailPayload {
   task: Task;
   runs: Run[];
@@ -236,11 +242,13 @@ export class HarnessApiClient {
     return this.request<{ deleted: number }>("DELETE", `/api/assistant/messages${q}`);
   }
 
-  listTasks() {
-    return this.request<{ tasks: Task[] }>("GET", "/api/tasks");
+  async listTasks() {
+    const { tasks } = await this.request<{ tasks: Task[] }>("GET", "/api/tasks");
+    return { tasks: tasks.map(displayTask) };
   }
-  getTaskDetail(id: string) {
-    return this.request<TaskDetailPayload>("GET", `/api/tasks/${id}`);
+  async getTaskDetail(id: string) {
+    const detail = await this.request<TaskDetailPayload>("GET", `/api/tasks/${id}`);
+    return { ...detail, task: displayTask(detail.task) };
   }
   getTaskUndelivered(id: string) {
     return this.request<{ undelivered: UndeliveredSummary }>("GET", `/api/tasks/${id}/undelivered`);

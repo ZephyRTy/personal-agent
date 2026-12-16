@@ -1,4 +1,4 @@
-import type { ExecutorCapabilities, ModelCatalogEntry } from "@personal-agent/shared";
+import { DEFAULT_DEEPSEEK_MODEL, type ExecutorCapabilities, type ModelCatalogEntry } from "@personal-agent/shared";
 import type {
   ExecutorAdapter,
   ExecutorHealth,
@@ -42,7 +42,7 @@ export class DirectLlmAdapter implements ExecutorAdapter {
     this.displayName = cfg.displayName ?? "DeepSeek / OpenAI-Compatible (内置直连)";
     this.baseUrl = (cfg.baseUrl ?? process.env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com/v1").replace(/\/$/, "");
     this.apiKey = cfg.apiKey ?? process.env.DEEPSEEK_API_KEY;
-    this.defaultModel = cfg.defaultModel ?? process.env.DEEPSEEK_MODEL ?? "deepseek-chat";
+    this.defaultModel = cfg.defaultModel ?? process.env.DEEPSEEK_MODEL ?? DEFAULT_DEEPSEEK_MODEL;
   }
 
   isConfigured(): boolean {
@@ -78,12 +78,15 @@ export class DirectLlmAdapter implements ExecutorAdapter {
   }
 
   async fetchModels(): Promise<{ source: "official_live" | "fallback"; models: ModelCatalogEntry[] }> {
-    const fallbackModels: ModelCatalogEntry[] = [
-      { id: this.defaultModel, displayName: this.defaultModel, efforts: [], wireModelId: this.defaultModel, isDefault: true },
-      ...(this.defaultModel !== "deepseek-reasoner"
-        ? [{ id: "deepseek-reasoner", displayName: "DeepSeek Reasoner (深度思考)", efforts: [], wireModelId: "deepseek-reasoner" }]
-        : []),
-    ];
+    const entries = (ids: string[]): ModelCatalogEntry[] => ids.map((id) => ({
+      id,
+      displayName: id,
+      efforts: [],
+      wireModelId: id,
+      isDefault: id === this.defaultModel,
+    }));
+    const official = /^https:\/\/api\.deepseek\.com(?:\/v1)?$/i.test(this.baseUrl);
+    const fallbackModels = entries(official ? [DEFAULT_DEEPSEEK_MODEL, "deepseek-v4-pro"] : [this.defaultModel]);
     if (!this.isConfigured()) {
       return { source: "fallback", models: fallbackModels };
     }
@@ -100,13 +103,7 @@ export class DirectLlmAdapter implements ExecutorAdapter {
       if (ids.length === 0) return { source: "fallback", models: fallbackModels };
       return {
         source: "official_live",
-        models: ids.map((id) => ({
-          id,
-          displayName: id,
-          efforts: [],
-          wireModelId: id,
-          isDefault: id === this.defaultModel,
-        })),
+        models: entries(ids),
       };
     } catch {
       return { source: "fallback", models: fallbackModels };

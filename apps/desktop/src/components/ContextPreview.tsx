@@ -28,7 +28,7 @@ export function ContextPreview({
     <section className="context-preview" aria-label="确认派发内容">
       <strong>确认派发内容</strong>
       <label>
-        引用你的哪条消息？
+        {preview.sources.some(s => /^(run|reply):/.test(s.sourceId)) ? "引用哪份结果？" : "引用你的哪条消息？"}
         <select
           className="agent-select"
           aria-label="引用来源"

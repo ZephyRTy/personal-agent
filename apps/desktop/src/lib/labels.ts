@@ -62,13 +62,14 @@ export { friendlyEffortLabel };
  * - `archived` and `cancelled` live under "已结束" (never conflated with failures).
  */
 export const TASK_GROUPS: Array<{
-  key: "needs_attention" | "active" | "review" | "closed";
+  key: "needs_attention" | "active" | "answers" | "review" | "closed";
   label: string;
   dot: "amber" | "blue" | "sage" | "neutral";
   statuses: TaskStatus[];
 }> = [
   { key: "needs_attention", label: "待我处理", dot: "amber", statuses: ["needs_input", "failed", "rate_limited"] },
   { key: "active", label: "执行与等待", dot: "blue", statuses: ["running", "queued", "paused"] },
+  { key: "answers", label: "分析完成", dot: "sage", statuses: ["answered"] },
   { key: "review", label: "待验收", dot: "sage", statuses: ["ready_for_review"] },
   { key: "closed", label: "已结束", dot: "neutral", statuses: ["archived", "cancelled"] },
 ];
@@ -102,6 +103,7 @@ export function friendlyStatusLabel(status: TaskStatus): string {
     needs_input: "待我处理",
     running: "进行中",
     queued: "排队中",
+    answered: "分析完成",
     ready_for_review: "待验收",
     paused: "已暂停",
     rate_limited: "限流等待",
@@ -188,7 +190,11 @@ export function friendlyEventSummary(eventType: string, payload: Record<string, 
         : payload.mergeStatus === "merged"
           ? "已合并改动到目标分支"
           : "应用/合并暂未完成，已保留改动";
+    case "run_progress":
+      return String(payload.text ?? "");
     case "upstream_diagnostic":
+      if (payload.kind === "write_denied") return "只读模式已拒绝文件写入";
+      if (payload.kind === "upstream_error") return "执行器报告错误";
       return "检测到外部订阅限流或配额波动";
     default:
       return null;

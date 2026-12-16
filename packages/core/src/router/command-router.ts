@@ -1,5 +1,6 @@
 import {
   CONTEXT_LIMIT,
+  DEFAULT_DEEPSEEK_MODEL,
   detectExecutorDirective,
   executorForAlias,
   selectExecutorByPolicy,
@@ -14,7 +15,7 @@ import { detectReadOnlyConstraint, TaskRuntimeEngine } from "../runtime/engine.t
 import type { AssistantBrain, BrainProviderPref } from "./assistant-brain.ts";
 
 import { createHash, randomBytes } from "node:crypto";
-import { buildContextPreview, independentRequest, referencesHistory } from "./dispatch-context.ts";
+import { requestsResult, buildContextPreview, independentRequest, referencesHistory } from "./dispatch-context.ts";
 
 interface ParsedAnchors {
   cleanText: string;
@@ -147,11 +148,15 @@ export function deriveReadableTitle(raw: string): string {
   return singleLine.length > 42 ? `${singleLine.slice(0, 42)}…` : singleLine;
 }
 
+function forbidsDispatch(text: string) {
+  return /(?:不要|不需要|无需|别|禁止|不得|不允许|先不|暂不|不用)\s*(?:再|去|自动|帮我|给我|实际|直接|进行|继续)*\s*(?:派发|下发|分派|调度|(?:分配|创建|新建|启动|开启|调用|派|开|执行|运行|交给|使用).{0,10}(?:任务|子代理|子智能体|agent|codex|agy))|(?:仅|只)在(?:当前)?对话|(?:do not|don't|never)\s+(?:dispatch|delegate|spawn|create a task)/i.test(text);
+}
+
 function inferInitialPermLevel(text: string): PermissionLevel | undefined {
   if (detectReadOnlyConstraint(text)) return "read_only";
   const t = text.trim().toLowerCase();
-  const isAnalysisRequest = /(分析一下|分析|看下|看看|梳理|评估|调研|拆解需求|评审|审计|审查|复核|出方案|\baudit\b)/.test(t);
-  const hasWriteIntent = /(修改|修复|实现|编写|新增|重构|写一个|开发|改动|改一下|补齐|加一个|删除|fix|implement|refactor|write:)/.test(
+  const isAnalysisRequest = /(查看|查阅|检查|看一下|解释|总结|分析|看下|看看|梳理|评估|调研|拆解需求|评审|审计|审查|复核|出方案|\baudit\b)/.test(t);
+  const hasWriteIntent = /(修改|修复|实现|编写|新增|重构|写一个|开发|(?:出|写|生成|保存).{0,6}文档|改一下|补齐|加一个|删除|fix|implement|refactor|write:)/.test(
     t
   );
   if (isAnalysisRequest && !hasWriteIntent) return "read_only";
@@ -171,6 +176,7 @@ function computeCommandFingerprint(input: SubmitCommandInput): string {
     permLevel: input.permLevel ?? null,
     approvalPolicy: input.approvalPolicy ?? null,
     constraints: normalizedConstraints,
+    referenceRunId: input.referenceRunId,
     forceNewTask: Boolean(input.forceNewTask),
     controlAction: input.controlAction ?? null,
     disambiguationId: input.disambiguationId ?? null,
@@ -271,7 +277,7 @@ export class CommandRouter {
     const directReady = Boolean(this.directLlm?.isConfigured());
     const brainLabel =
       pref === "direct-llm" || (pref === "auto" && directReady)
-        ? `DeepSeek / 直连模型（\`${this.directLlm?.defaultModel ?? "deepseek-chat"}\`）`
+        ? `DeepSeek / 直连模型（\`${this.directLlm?.defaultModel ?? DEFAULT_DEEPSEEK_MODEL}\`）`
         : "AGY 官方订阅常驻对话主脑（`gemini-4-neon-low`）";
     const enabled = this.runtime.store
       .listExecutorConfigs()
@@ -423,7 +429,9 @@ export class CommandRouter {
   private async handleCommandInternal(input: SubmitCommandInput): Promise<CommandRouteResult> {
     const anchors = parseAnchors(input.text);
     const explicitTaskId = input.taskId ?? anchors.taskAnchor;
-    const explicitExecutorId = input.executorId ?? anchors.executorAnchor ?? detectExecutorDirective(anchors.cleanText);
+    const directive = anchors.executorAnchor ?? detectExecutorDirective(anchors.cleanText);
+    const explicitExecutorId = input.executorId ?? directive;
+    const explicitDispatch = !!directive || /(?:派发|创建|新建|启动|派|调用).{0,6}(?:任务|子代理)/.test(anchors.cleanText);
 
     // R4: Strictly distinguish "global mode (no project specified)" vs "specified project does not exist (stale/removed)"
     let resolvedProject: Project | null = null;
@@ -459,10 +467,52 @@ export class CommandRouter {
     const scopeKey = resolvedProject?.id ?? "__global__";
     const reqEpoch = this.getScopeEpoch(scopeKey);
 
+    const replyOnly = forbidsDispatch(input.text) || input.constraints?.some(forbidsDispatch);
+    const inspectHistory = input.source === "assistant" && !explicitDispatch && !explicitTaskId &&
+      !input.forceNewTask && !input.contextSelection && !input.referenceRunId &&
+      /(?:查看|看下|看一下|看看|检查|分析).{0,24}(?:对话|会话|聊天)(?:日志|记录)/.test(anchors.cleanText) &&
+      inferInitialPermLevel(anchors.cleanText) === "read_only";
+    if (replyOnly || inspectHistory) {
+      const projectId = resolvedProject?.id ?? null;
+      let executorId = "assistant-router";
+      let reply = "本轮未派发任务。当前无法直接回答，已保留你的问题，可稍后重试。";
+      if (inspectHistory) {
+        const messages = this.runtime.store.listAssistantMessages({ projectId, limit: 12 });
+        const findings: string[] = [];
+        let count = 0;
+        for (const m of messages) {
+          if (m.result.action !== "task_created") continue;
+          count++;
+          if (forbidsDispatch(m.inputText)) findings.push("- " + m.createdAt + " 明确要求不派发，却创建了任务");
+          if (inferInitialPermLevel(m.inputText) === "read_only" && m.result.task.permLevel !== "read_only")
+            findings.push("- " + m.createdAt + " 查看或分析请求获得了写权限");
+        }
+        reply = "当前对话范围最近 " + messages.length + " 条记录中有 " + count +
+          " 次新建任务。仅检查本地派发和权限记录。\n\n" + (findings.join("\n") || "未发现违反禁止派发或只读意图的记录。");
+      } else if (this.brain) {
+        try {
+          const decision = await this.brain.decide({
+            userText: anchors.cleanText, replyOnly: true, activeProject: resolvedProject,
+            tasks: [], availableExecutors: [], preferredProvider: this.getBrainPreference(),
+            historyKey: JSON.stringify([scopeKey, reqEpoch, "reply-only"]),
+            recentTurns: this.getRecentTurns(scopeKey, projectId),
+          });
+          if (decision?.intent === "direct_reply" && decision.reply?.trim()) {
+            reply = decision.reply;
+            executorId = decision.providerLabel ?? "assistant-brain";
+          }
+        } catch { /* Conversation-only requests must never fall back to execution. */ }
+      }
+      const res = { action: "direct_reply", deduplicated: false, executorId, reply } as const;
+      this.recordRouteDecisionEvent(input, res);
+      this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, reply);
+      return res;
+    }
+
     // 1. Explicit control intent fast-path (pause / resume / cancel) — scoped to active project when provided
     // U06: Respect forceNewTask so explicit "dispatch as new task" can never loop back into control disambiguation
     const control = input.forceNewTask ? null : detectControlIntent(anchors.cleanText);
-    if (input.contextSelection && (input.source !== "assistant" || control || explicitTaskId || input.controlAction)) {
+    if ((input.contextSelection || input.referenceRunId) && (input.source !== "assistant" || control || explicitTaskId || input.controlAction)) {
       throw new Error("无效的上下文确认请求，请重新派发。");
     }
     if (control) {
@@ -537,7 +587,7 @@ export class CommandRouter {
         this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.prompt);
         return res;
       }
-      const readOnlyByText = detectReadOnlyConstraint(anchors.cleanText);
+      const readOnlyByText = inferInitialPermLevel(anchors.cleanText) === "read_only";
       const out = await this.runtime.appendInstruction(explicitTaskId, {
         text: anchors.cleanText,
         mode: "queue",
@@ -571,16 +621,34 @@ export class CommandRouter {
       if ((input.projectId ?? null) !== (resolvedProject?.id ?? null)) {
         throw new Error("请先切换到目标项目，再引用该项目的对话。");
       }
-      const messages = this.runtime.store.listAssistantMessages({ projectId: resolvedProject?.id ?? null, limit: 12 })
+      const useResult = input.referenceRunId || (requestsResult.test(anchors.cleanText) && !independentRequest(anchors.cleanText));
+      // A receipt button can refer to any item visible in the 80-message feed.
+      const messages = this.runtime.store.listAssistantMessages({
+        projectId: resolvedProject?.id ?? null, limit: input.referenceRunId ? 80 : 12,
+      })
         .reverse().filter(m => {
           if (m.result.action !== "direct_reply" && m.result.action !== "task_created") return false;
           const source = parseAnchors(m.inputText);
           return !source.projectAnchor && !source.taskAnchor && !detectSimpleMetaChat(source.cleanText) &&
-            !detectControlIntent(source.cleanText) && !(m.result.action === "task_created" && m.result.task.dispatchContext) &&
+            !detectControlIntent(source.cleanText) && (useResult || !(m.result.action === "task_created" && m.result.task.dispatchContext)) &&
             !(m.result.action === "direct_reply" && m.result.executorId === "router");
-        }).slice(0, 6);
+        }).slice(0, input.referenceRunId ? 80 : useResult ? 12 : 6);
       const binding = JSON.stringify([input.idempotencyKey, reqEpoch, computeCommandFingerprint({...input, contextSelection:undefined})]);
-      const preview = buildContextPreview(messages, anchors.cleanText,
+      const referencedRun = input.referenceRunId ? this.runtime.store.getRun(input.referenceRunId) : null;
+      const results = useResult ? messages.flatMap(m => {
+        if (m.result.action === "direct_reply" && !input.referenceRunId) {
+          return [{ id: "reply:" + m.id, inputText: m.result.reply, createdAt: m.createdAt, projectId: m.projectId }];
+        }
+        if (m.result.action !== "task_created") return [];
+        if (input.referenceRunId && referencedRun?.taskId !== m.result.task.id) return [];
+        const task = this.runtime.store.getTask(m.result.task.id);
+        if (!task || task.projectId !== (resolvedProject?.id ?? null) || task.status !== "ready_for_review") return [];
+        const run = referencedRun ?? this.runtime.store.listRunsByTask(task.id)[0];
+        if (!run?.resultSummary?.trim() || run.stopState !== "stop_confirmed" || run.errorMessage ||
+            run.leaseVersion !== task.leaseVersion) return [];
+        return [{ id: "run:" + run.id, inputText: run.resultSummary, createdAt: run.endedAt ?? run.startedAt, projectId: task.projectId }];
+      }) : [];
+      const preview = buildContextPreview(useResult ? results : messages, anchors.cleanText,
         !resolvedProject?.isGitRepo || resolvedProject.defaultPermLevel === "read_only" ||
         input.permLevel === "read_only" || detectReadOnlyConstraint(anchors.cleanText) ||
         !!input.constraints?.some(detectReadOnlyConstraint), this.previewSecret, binding, detectReadOnlyConstraint);
@@ -588,7 +656,8 @@ export class CommandRouter {
       if (!selection) {
         if (!preview.sources.length) return {
           action: "direct_reply", deduplicated:false, executorId:"router",
-          reply:"当前范围内没有可引用的用户反馈。请贴出要处理的内容或切换回原项目，尚未派发任务。",
+          reply: useResult ? "找不到可引用的已完成结果，请回到原任务检查最新回答。本轮未派发任务。" :
+            "当前范围内没有可引用的用户反馈。请贴出要处理的内容或切换回原项目，尚未派发任务。",
         } as const;
         return preview;
       }
@@ -604,7 +673,7 @@ export class CommandRouter {
       return this.dispatchNewSubagent(input, source.objective, resolvedProject?.id ?? null,
         explicitExecutorId, title, source.permLevel, scopeKey, reqEpoch, undefined, context);
     };
-    if (input.contextSelection || (input.source === "assistant" && referencesHistory(anchors.cleanText))) {
+    if (input.contextSelection || input.referenceRunId || (input.source === "assistant" && (referencesHistory(anchors.cleanText) || (!independentRequest(anchors.cleanText) && requestsResult.test(anchors.cleanText))))) {
       return resolveContext();
     }
 
@@ -643,7 +712,7 @@ export class CommandRouter {
     }
 
     // 4. Semantic LLM Brain Routing (only when not forced to create a new task directly and no explicit non-brain executor forced)
-    if (!input.forceNewTask && this.brain && !explicitExecutorId) {
+    if (!input.forceNewTask && this.brain && !explicitDispatch && (!input.executorId || input.source === "assistant")) {
       const projectTasks = independentRequest(anchors.cleanText) ? [] :
         this.runtime.store.listTasks(resolvedProject ? { projectId: resolvedProject.id } : undefined);
       const decision = await this.brain.decide({
@@ -719,7 +788,7 @@ export class CommandRouter {
             const readOnlyRequested =
               input.permLevel === "read_only" ||
               decision.permLevel === "read_only" ||
-              detectReadOnlyConstraint(anchors.cleanText);
+              inferInitialPermLevel(anchors.cleanText) === "read_only";
             const out = await this.runtime.appendInstruction(target.id, {
               text: anchors.cleanText,
               mode: "queue",
@@ -864,7 +933,7 @@ export class CommandRouter {
     }
 
     // 5. Fallback heuristics (when LLM brain is disabled, offline, or user explicitly specified an executor)
-    if (!input.forceNewTask && !explicitExecutorId && detectSimpleMetaChat(anchors.cleanText)) {
+    if (!input.forceNewTask && !explicitDispatch && detectSimpleMetaChat(anchors.cleanText)) {
       const res: CommandRouteResult = {
         action: "direct_reply",
         deduplicated: false,
@@ -876,7 +945,7 @@ export class CommandRouter {
       return res;
     }
 
-    if (!input.forceNewTask && detectFollowUpSupplementIntent(anchors.cleanText)) {
+    if (!input.forceNewTask && !explicitDispatch && detectFollowUpSupplementIntent(anchors.cleanText)) {
       const target = this.resolveRecentSupplementTarget(resolvedProject?.id);
       if (target.kind === "single") {
         const out = await this.runtime.appendInstruction(target.task.id, {
@@ -886,7 +955,7 @@ export class CommandRouter {
           modelId: input.modelId,
           reasoningEffort: input.reasoningEffort,
           permLevelOverride:
-            input.permLevel === "read_only" || detectReadOnlyConstraint(anchors.cleanText)
+            input.permLevel === "read_only" || inferInitialPermLevel(anchors.cleanText) === "read_only"
               ? "read_only"
               : input.permLevel,
           approvalPolicy: input.approvalPolicy,
@@ -925,6 +994,16 @@ export class CommandRouter {
         this.recordRouteDecisionEvent(input, res);
         return res;
       }
+    }
+
+    if (input.source === "assistant" && !input.forceNewTask && !explicitDispatch &&
+        /[?？]$|你觉得|为什么|有什么问题|能不能解释/.test(anchors.cleanText) &&
+        !/(?:帮我|请)(?:修改|实现|修复|编写|创建)/.test(anchors.cleanText)) {
+      const res = { action: "direct_reply", deduplicated: false, executorId: "assistant-router",
+        reply: "主对话暂时无法回答，未派发任务。如果需要检查项目，请明确指定子代理。" } as const;
+      this.recordRouteDecisionEvent(input, res);
+      this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, res.reply);
+      return res;
     }
 
     // 6. Default: dispatch a new subagent task
@@ -995,7 +1074,7 @@ export class CommandRouter {
     dispatchContext?: Task["dispatchContext"]
   ): Promise<CommandRouteResult> {
     const initialConstraints = [...(input.constraints ?? [])];
-    const readOnlyFromText = detectReadOnlyConstraint(cleanText);
+    const readOnlyFromText = inferInitialPermLevel(cleanText) === 'read_only' || !!input.constraints?.some(detectReadOnlyConstraint);
     if (readOnlyFromText && !initialConstraints.includes(cleanText)) {
       initialConstraints.push(cleanText);
     }
@@ -1174,7 +1253,7 @@ export class CommandRouter {
       const readOnlyRequested =
         input.permLevel === "read_only" ||
         semanticPermLevel === "read_only" ||
-        detectReadOnlyConstraint(cleanText);
+        inferInitialPermLevel(cleanText) === "read_only";
       const effectivePermOverride: PermissionLevel | undefined = readOnlyRequested
         ? "read_only"
         : (input.permLevel ?? semanticPermLevel);

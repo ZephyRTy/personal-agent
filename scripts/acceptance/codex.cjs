@@ -37,6 +37,10 @@ require("node:readline")
           ].every((x) => text.includes(x))
         )
           process.exit(3);
+        for (const text of ["核对记录", "整理结果"]) {
+          send({ method: "item/agentMessage/delta", params: { threadId, turnId, delta: text } });
+          send({ method: "item/completed", params: { threadId, turnId, item: { type: "agentMessage", phase: "commentary", text } } });
+        }
         send({
           method: "item/agentMessage/delta",
           params: {
@@ -46,6 +50,9 @@ require("node:readline")
             delta: "分析产物可复用；终止子代理；写入被拒提示；默认思考强度设置",
           },
         });
+        send({ method: "item/completed", params: { threadId, turnId,
+          item: { type: "agentMessage", phase: "final_answer", text: "分析产物可复用；终止子代理；写入被拒提示；默认思考强度设置" },
+        } });
         send({
           method: "turn/completed",
           params: {
@@ -53,6 +60,14 @@ require("node:readline")
             turn: { id: turnId, status: "completed", error: null },
           },
         });
+        return;
+      }
+      if (params.input[0].text.includes("出一个分析文档")) {
+        const prompt = params.input[0].text;
+        if (!prompt.includes("分析产物可复用") || prompt.includes("核对记录")) process.exit(4);
+        fs.writeFileSync("analysis.md", "# 分析\n分析产物可复用\n", { flag: "wx" });
+        send({ method: "item/agentMessage/delta", params: { threadId, turnId, delta: "已生成 analysis.md" } });
+        send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
         return;
       }
       send({

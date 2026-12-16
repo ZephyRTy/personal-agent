@@ -196,6 +196,12 @@ export function App() {
 
       if (!initializedBoot.current) {
         initializedBoot.current = true;
+        // Render cached options immediately. Failed discovery leaves the cache intact.
+        const enabled = eRes.executors.filter(ex => ex.enabled &&
+          ["agy-acp", "codex-exec", "direct-llm"].includes(ex.executorId));
+        void Promise.allSettled(enabled.map(ex => c.refreshExecutorModels(ex.executorId)))
+          .then(() => c.listExecutors()).then(({ executors }) => setExecutors(executors))
+          .catch(() => undefined);
         if (resolvedProjectId) {
           const pTasks = tRes.tasks.filter((t) => t.projectId === resolvedProjectId);
           const rememberedId = lastTaskByProjectRef.current[resolvedProjectId];
@@ -514,6 +520,7 @@ export function App() {
       scopeLabel: string;
       resolvedEntryId?: string;
       previewKey?: string;
+      referenceRunId?: string;
       contextSelection?: ContextSelection;
     }) => {
       if (!client) return;
@@ -535,6 +542,7 @@ export function App() {
             scopeLabel,
             status: "pending",
             requestMeta: {
+              referenceRunId: payload.referenceRunId,
               projectId: payload.projectId,
               forceNewTask: payload.forceNewTask,
               executorId: payload.executorId,

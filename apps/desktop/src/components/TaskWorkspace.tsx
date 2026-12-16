@@ -134,6 +134,7 @@ export function TaskWorkspace({
   const [termCmd, setTermCmd] = useState("");
   const [termLines, setTermLines] = useState<string[]>([]);
   const [notice, setNotice] = useState<{ tone: "sage" | "amber" | "rose"; text: string } | null>(null);
+  const [stopping, setStopping] = useState(false);
   const [merging, setMerging] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [verifyLog, setVerifyLog] = useState<string | null>(null);
@@ -398,6 +399,8 @@ export function TaskWorkspace({
         const captured = await client.captureSnapshot(task.id);
         snap = captured.snapshot;
       }
+      if (latestSnapshot?.verificationStatus !== "verified_pass" &&
+          !window.confirm("当前改动尚未通过验证。仍要应用到本地工作区吗？")) return;
       await client.applySnapshot(task.id, snap.id);
       setNotice({ tone: "sage", text: "已将改动应用到本地工作区（未自动 commit），你可以在 IDE 中继续微调或提交。" });
       onToggleRightPanel(false);
@@ -427,6 +430,8 @@ export function TaskWorkspace({
         const captured = await client.captureSnapshot(task.id);
         snap = captured.snapshot;
       }
+      if (latestSnapshot?.verificationStatus !== "verified_pass" &&
+          !window.confirm("当前改动尚未通过验证。仍要合并到目标分支吗？")) return;
       await client.mergeSnapshot(task.id, snap.id);
       setNotice({ tone: "sage", text: `已将改动合并回 ${task.targetBranch ?? "目标分支"}，任务已完成。` });
       onToggleRightPanel(false);
@@ -602,6 +607,24 @@ export function TaskWorkspace({
     <>
       <div className="canvas-top-strip">
         <div className="canvas-top-actions">
+          {(isRunning || ["paused", "queued", "rate_limited"].includes(task.status)) && (
+            <button type="button" className="btn" disabled={stopping || isStopUnconfirmed}
+              onClick={async () => {
+                if (!window.confirm("终止当前任务？待审批请求将失效，排队的补充将取消。保留已有文件和记录。")) return;
+                setStopping(true);
+                try {
+                  const result = await client.cancelTask(task.id);
+                  setNotice(result.task.activeRunId
+                    ? { tone: "amber", text: "尚未确认进程退出，请重新检查停止状态。" }
+                    : { tone: "sage", text: "任务已终止，文件和记录已保留。" });
+                } catch (err) {
+                  setNotice({ tone: "rose", text: String(err) });
+                } finally {
+                  setStopping(false);
+                  await onRefresh();
+                }
+              }}>{stopping ? "终止中…" : "终止任务"}</button>
+          )}
           {hasWorkspacePanel && (
             <button
               type="button"
@@ -1125,7 +1148,7 @@ export function TaskWorkspace({
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={merging}
+                  disabled={merging || verifying}
                   title="将改动直接应用到本地工作区，不自动生成 Git Commit"
                   onClick={() => void handleQuickApply()}
                 >
@@ -1136,11 +1159,11 @@ export function TaskWorkspace({
           )}
 
           {/* Zero-file-diff completion bar (read-only tasks OR writable tasks that produced no code edits) */}
-          {task.status === "ready_for_review" && !hasFileChanges && (
+          {(task.status === "ready_for_review" || task.status === "answered") && !hasFileChanges && (
             <section className="delivery-bar neutral" aria-label="无代码改动收尾">
               <div className="delivery-bar-text">
                 <CheckCircle2 size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
-                <span>本轮未产生代码文件改动，确认结果无误后可直接归档，或继续补充指令</span>
+                <span>{task.status === "answered" ? "只读分析完成，可在主对话引用结果创建新任务。" : "本轮未产生代码文件改动，确认结果无误后可直接归档，或继续补充指令"}</span>
               </div>
               <div className="delivery-bar-actions">
                 <button
@@ -1343,6 +1366,7 @@ export function TaskWorkspace({
 
               {showProcess && (
                 <div className="process-drawer-box" style={{ marginBlockStart: 8 }}>
+                  {latestRun && !latestRun.logFilePath && <p>本轮无独立日志文件，以下为已保存的执行事件。</p>}
                   {processSummaries.length > 0 && (
                     <ul className="sidebar-task-list" role="list" style={{ gap: 4 }}>
                       {processSummaries.map((p) => (
@@ -1554,7 +1578,7 @@ export function TaskWorkspace({
                 <strong>「{friendlyApprovalPolicyLabel(pendingPolicyPauseConfirm)}」</strong>。
               </p>
               <p style={{ margin: 0 }}>
-                点击确认后，系统将立即暂停当前轮次、确认进程安全退出，再切换审批方式；随后你可按新策略点击继续。
+                点击确认后，系统将立即暂停当前轮次、确认进程安全退出，旧审批将失效。切换后需手动点击继续，系统不会自动重试。
               </p>
             </div>
             <div className="modal-footer" style={{ justifyContent: "flex-end" }}>

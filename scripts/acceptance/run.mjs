@@ -385,6 +385,10 @@ async function checkContext(project) {
   );
   const r = d.runs[0],
     answer = r.resultSummary ?? "";
+  if (!live) {
+    check(d.events.filter(e => e.eventType === "run_progress").length === 2 &&
+      !/核对记录|整理结果/.test(answer) && !r.logFilePath, "progress mixed with final answer or stale log");
+  }
   const coverage = [
     /产物|成果|复用|分析结果/,
     /终止|停止|取消|中止/,
@@ -411,6 +415,27 @@ async function checkContext(project) {
   verifyFiles(repo, 0);
   await page.getByText("查看实际派发内容", { exact: true }).click();
   await shot("context-receipt");
+  const result = page.getByRole("region", { name: "子代理最新结果" });
+  await result.getByRole("button", { name: "基于此结果开发" }).click();
+  await card.waitFor();
+  check((await card.locator("textarea").inputValue()) === answer.trim(), "wrong analysis excerpt");
+  await card.getByText("允许工作树写入").waitFor();
+  await card.getByRole("button", { name: "取消派发" }).click();
+  await send("你查看一下当前候选版的对话日志，你觉得有什么问题");
+  await page.getByText(/仅检查本地派发和权限记录/).first().waitFor();
+  check((await api("/api/tasks")).tasks.length === 1, "inspection or preview launched a task");
+  record("analysis returned to chat, write preview cancelled, inspection stayed local");
+  if (!live) {
+    await send("根据刚才的结论出一个分析文档");
+    await card.getByLabel("引用来源").selectOption("run:" + r.id);
+    await card.getByRole("button", { name: "确认派发" }).click();
+    await page.getByRole("button", { name: "查看改动 · analysis.md" }).waitFor();
+    const doc = (await api("/api/tasks")).tasks.find(t => t.dispatchContext?.sourceId === "run:" + r.id);
+    check(doc?.permLevel === "worktree_write" && doc.worktreePath && !existsSync(join(repo, "analysis.md")) &&
+      read(join(doc.worktreePath, "analysis.md")).includes("分析产物可复用"), "analysis document not isolated");
+    check((await api("/api/tasks/" + task.id)).runs.length === 1, "source analysis modified");
+    record("confirmed run reference generated a linked document in a new worktree");
+  }
   await api(
     path,
     {
@@ -544,6 +569,7 @@ async function run() {
         !existsSync(join(paused.task.worktreePath, "alpha.txt")),
       "write before consent",
     );
+    await page.getByRole("button", { name: "终止任务", exact: true }).waitFor();
     await shot("02-pending");
     await closeWindow();
     await launch();
@@ -616,6 +642,16 @@ async function run() {
         .map((name) => [name, digest(readFileSync(join(dir, name)))]),
     );
   report.sha256 = hashes(work);
+  if (!live) {
+    const dismissed = page.waitForEvent("dialog").then(async dialog => {
+      const message = dialog.message();
+      await dialog.dismiss();
+      check(message.includes("尚未通过验证"), "missing verification warning");
+    });
+    await Promise.all([dismissed, bar.getByRole("button", { name: "应用改动（不提交）" }).click()]);
+    verifyFiles(repo, 0);
+    record("unverified apply cancelled");
+  }
   await bar.getByRole("button", { name: "运行校验" }).click();
   const checked = await until(
     "verified snapshot",
@@ -631,6 +667,7 @@ async function run() {
     checked.verificationEvidence?.includes("source=harness_exec"),
     "not independently verified",
   );
+  await bar.getByText("测试已通过", { exact: true }).waitFor();
   await shot("03-verified");
   record("independent test executed in worktree");
   step = "apply";
@@ -650,6 +687,24 @@ async function run() {
   check((await detail()).runs.length === count, "unexpected run count");
   await shot("04-archived");
   record("applied exact files without commit and archived");
+  if (!live) {
+    step = "cancel";
+    const created = await api("/api/commands", {
+      text: "@codex CANCELCHECK 创建 alpha.txt", idempotencyKey: "cancel-check", projectId: p.id,
+      approvalPolicy: "strict", forceNewTask: true, source: "assistant",
+    });
+    const target = "/api/tasks/" + created.task.id;
+    await until("pending cancel", async () => (await api(target)).task.status === "needs_input");
+    await page.locator(".sidebar-task-btn").filter({ hasText: "CANCELCHECK" }).first().click();
+    const confirmation = page.waitForEvent("dialog").then(dialog => dialog.accept());
+    await Promise.all([confirmation, page.getByRole("button", { name: "终止任务", exact: true }).click()]);
+    await until("confirmed cancellation", async () => {
+      const d = await api(target);
+      return d.task.status === "cancelled" && !d.task.activeRunId && d.runs[0].stopState === "stop_confirmed" &&
+        d.approvals.every(a => a.status !== "pending") && !existsSync(join(d.task.worktreePath, "alpha.txt"));
+    });
+    record("cancelled pending task, approval expired and process stopped");
+  }
 }
 async function cleanup() {
   try {

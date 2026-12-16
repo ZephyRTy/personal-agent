@@ -30,6 +30,7 @@ export interface GlobalFeedEntry {
   result?: CommandRouteResult;
   error?: string;
   requestMeta?: {
+    referenceRunId?: string;
     forceNewTask?: boolean;
     projectId?: string;
     executorId?: string;
@@ -83,6 +84,7 @@ interface GlobalAssistantViewProps {
     scopeLabel: string;
     resolvedEntryId?: string;
     previewKey?: string;
+    referenceRunId?: string;
     contextSelection?: ContextSelection;
   }) => Promise<void>;
   onOpenTask: (taskId: string) => void;
@@ -90,6 +92,7 @@ interface GlobalAssistantViewProps {
 
 function receiptActionLabel(status: Task["status"]): string {
   if (status === "needs_input") return "去确认";
+  if (status === "answered") return "查看分析";
   if (status === "ready_for_review") return "去验收";
   if (status === "failed" || status === "rate_limited") return "去处理";
   return "进入子代理空间";
@@ -415,10 +418,33 @@ export function GlobalAssistantView({
                             </button>
                           </div>
                         </div>
+                        {liveCreatedTask?.latestResult && (
+                          <section aria-label="子代理最新结果">
+                            {liveCreatedTask.latestResult.error && <p role="alert">{liveCreatedTask.latestResult.error}</p>}
+                            <MarkdownContent content={liveCreatedTask.latestResult.summary} />
+                            {liveCreatedTask.latestResult.files.map(file => (
+                              <button key={file} type="button" className="btn btn-ghost"
+                                onClick={() => onOpenTask(liveCreatedTask.id)}>查看改动 · {file}</button>
+                            ))}
+                            {liveCreatedTask.latestResult.summary.length >= 6000 && <p>完整内容请打开任务查看。</p>}
+                            {liveCreatedTask.status === "answered" && liveCreatedTask.latestResult.summary &&
+                              activeProject?.id === liveCreatedTask.projectId && effectiveScope === "project" && (
+                              <button className="btn" type="button" onClick={() => void onSubmitAssistant({
+                                projectId: liveCreatedTask.projectId ?? undefined,
+                                referenceRunId: liveCreatedTask.latestResult?.runId,
+                                text: "基于这份分析结果开发并验证修复", scopeLabel,
+                                executorId: executorId || undefined, modelId: modelId || undefined,
+                                reasoningEffort: reasoningEffort || undefined, approvalPolicy: approvalPolicy || undefined,
+                                permLevel: readOnlyMode ? "read_only" : undefined,
+                              })}>基于此结果开发</button>
+                            )}
+                          </section>
+                        )}
                         {r.task.dispatchContext && (
                           <details className="context-receipt">
                             <summary>查看实际派发内容</summary>
                             <p>{r.task.goal}</p>
+                            <p>引用来源 {r.task.dispatchContext.sourceId}</p>
                             <div>{r.task.dispatchContext.excerpt}</div>
                           </details>
                         )}

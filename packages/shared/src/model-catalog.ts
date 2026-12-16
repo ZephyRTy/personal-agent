@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const DEFAULT_DEEPSEEK_MODEL = "deepseek-flash";
+
 export const ModelEffortOptionSchema = z.object({
   id: z.string().min(1),
   label: z.string().min(1),
@@ -222,7 +224,7 @@ export function resolveWireModelAndEffort(input: {
         wireEffort: eff.wireEffort ?? null,
       };
     }
-    return { wireModelId: baseMatch.wireModelId ?? baseMatch.id, wireEffort: requestedEffort };
+    return { wireModelId: baseMatch.wireModelId ?? baseMatch.id, wireEffort: null };
   }
 
   // 2. Wire variant match (e.g. saved defaultModel is already `gemini-4-neon-low`, and user selected `high`)

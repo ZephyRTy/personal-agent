@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { DEFAULT_DEEPSEEK_MODEL } from "@personal-agent/shared";
 import type { ApprovalPolicy, ExecutorConfig, ExecutorModelCatalog, Project } from "@personal-agent/shared";
 import { FolderOpen, FolderPlus, RefreshCw, Trash2 } from "lucide-react";
 import type { HarnessApiClient } from "../lib/client.ts";
@@ -51,7 +52,7 @@ export function SettingsSheet({
   const [baseUrl, setBaseUrl] = useState<string>(
     typeof directExec?.config?.baseUrl === "string" ? directExec.config.baseUrl : "https://api.deepseek.com/v1"
   );
-  const [directModel, setDirectModel] = useState<string>(directExec?.defaultModel ?? "deepseek-chat");
+  const [directModel, setDirectModel] = useState<string>(directExec?.defaultModel ?? DEFAULT_DEEPSEEK_MODEL);
   const [savingBrain, setSavingBrain] = useState(false);
   const [brainSavedMsg, setBrainSavedMsg] = useState<string | null>(null);
 
@@ -60,15 +61,18 @@ export function SettingsSheet({
     setBrainSavedMsg(null);
     try {
       await client.updateExecutor("direct-llm", {
-        defaultModel: directModel.trim() || "deepseek-chat",
+        defaultModel: directModel.trim() || DEFAULT_DEEPSEEK_MODEL,
         config: {
           assistantBrainProvider: brainPref,
           apiKey: apiKey.trim(),
           baseUrl: baseUrl.trim() || "https://api.deepseek.com/v1",
         },
       });
+      const refreshed = await client.refreshExecutorModels("direct-llm").catch(() => null);
       await onChanged();
-      setBrainSavedMsg("已保存并立即生效");
+      setBrainSavedMsg(refreshed?.catalog.source === "official_live"
+        ? "已保存并刷新模型列表"
+        : "已保存，未能获取实时模型列表，请检查 API Key 和接口地址");
     } catch (err: any) {
       setBrainSavedMsg(`保存失败：${err?.message ?? String(err)}`);
     } finally {
@@ -97,9 +101,9 @@ export function SettingsSheet({
       setModelNoticeMap((prev) => ({
         ...prev,
         [id]:
-          res.catalog.models.length > 0
-            ? `已同步 ${res.catalog.models.length} 个官方模型（${res.catalog.source === "official_live" ? "官方实时" : "本地兜底"}）`
-            : "未能拉取到官方模型列表，请检查登录状态",
+          res.catalog.source === "official_live"
+            ? `已从接口同步 ${res.catalog.models.length} 个模型`
+            : "未能获取实时列表，当前显示本地兜底配置",
       }));
     } catch (err: any) {
       setModelNoticeMap((prev) => ({ ...prev, [id]: `刷新失败：${err?.message ?? String(err)}` }));
@@ -387,7 +391,7 @@ export function SettingsSheet({
                 <input
                   type="text"
                   className="field-input mono"
-                  placeholder="deepseek-chat"
+                  placeholder={DEFAULT_DEEPSEEK_MODEL}
                   value={directModel}
                   onChange={(e) => setDirectModel(e.target.value)}
                 />
@@ -424,7 +428,7 @@ export function SettingsSheet({
             <div>
               <div style={{ fontWeight: 600, fontSize: "14px" }}>AI 助理、官方模型目录与思考强度</div>
               <div style={{ fontSize: "12.5px", color: "var(--ink-muted)", marginBlockStart: 2 }}>
-                点击「刷新模型」从各官方订阅/接口实时同步可用模型与思考强度档位
+                启动时自动同步已启用助理的模型和思考强度。也可以点击「刷新模型」手动同步。
               </div>
             </div>
             {executors.map((ex) => {
@@ -435,9 +439,8 @@ export function SettingsSheet({
               const currentModelObj =
                 catalog.find((m) => m.id === ex.defaultModel) ??
                 catalog.find((m) => m.efforts.some((e) => e.wireModelId === ex.defaultModel)) ??
-                catalog.find((m) => m.isDefault) ??
-                catalog[0] ??
-                null;
+                (ex.executorId === "direct-llm" && ex.defaultModel ? null : (catalog.find((m) => m.isDefault) ?? catalog[0] ?? null));
+
               const modelNotice = modelNoticeMap[ex.executorId];
               const cooldownLeftSec =
                 ex.cooldownUntil && Date.parse(ex.cooldownUntil) > Date.now()
@@ -540,6 +543,8 @@ export function SettingsSheet({
                     </div>
                   </div>
 
+                  {!catalog.length && <span>默认模型为 {ex.defaultModel || "执行器默认"}，暂无模型目录，可手动刷新。</span>}
+                  {currentModelObj && !currentModelObj.efforts.length && <span>当前模型未提供可选思考强度。</span>}
                   {catalog.length > 0 && (
                     <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", inlineSize: "100%" }}>
                       <label style={{ fontSize: "12px", color: "var(--ink-secondary)", display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -554,15 +559,17 @@ export function SettingsSheet({
                             const nextEffort = nextM?.defaultEffort ?? "";
                             await client.updateExecutor(ex.executorId, {
                               defaultModel: nextId,
-                              config: { defaultEffort: nextEffort || undefined },
+                              config: { defaultEffort: nextEffort || null },
                             });
+                            if (ex.executorId === "direct-llm") setDirectModel(nextId);
                             await onChanged();
                           }}
                         >
+                          {!currentModelObj && <option value="" disabled>{ex.defaultModel}（未列出）</option>}
                           {catalog.map((m) => (
                             <option key={m.id} value={m.id}>
                               {m.displayName}
-                              {m.isDefault ? "（官方默认）" : ""}
+                              {ex.executorId !== "direct-llm" && m.isDefault ? "（官方默认）" : ""}
                             </option>
                           ))}
                         </select>

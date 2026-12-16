@@ -467,7 +467,7 @@ export class CoreDaemonServer {
 
       // Tasks
       if (method === "GET" && path === "/api/tasks") {
-        sendJson(res, 200, { tasks: this.runtime.store.listTasks() });
+        sendJson(res, 200, { tasks: this.runtime.store.listTasksWithResults() });
         return;
       }
       const taskPolicy = path.match(/^\/api\/tasks\/([^/]+)\/policy$/);

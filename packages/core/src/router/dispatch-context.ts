@@ -8,6 +8,8 @@ import type {
 type Preview = Extract<CommandRouteResult, { action: "context_preview" }>;
 const ordinal =
   /第\s*([一二三四五六七八九十\d]+(?:\s*[、,，和及与]\s*第?\s*[一二三四五六七八九十\d]+)*)\s*(?:[条点项]|个(?:问题|需求|建议|方案|$))/;
+export const requestsResult = /(?:基于|根据|按照|刚才|上次|上面|这份|之前).{0,10}(?:分析|结论|结果|报告|回答)|^(?:请|帮我)?(?:出|写|生成)(?:一个|一份)?分析文档/;
+const resultWrite = /(?:出|写|生成|保存).{0,6}文档|实现|开发|修复|写入|修改/;
 const planOnly = /方案|规划|计划|分析|梳理|总结|评估|评审|建议|\bplan\b/i;
 
 export function independentRequest(text: string) {
@@ -63,7 +65,7 @@ function pickItems(text: string, original: string) {
 }
 
 export function buildContextPreview(
-  messages: AssistantMessageRecord[],
+  messages: (Pick<AssistantMessageRecord, 'id' | 'createdAt' | 'projectId' | 'inputText'> & { result?: AssistantMessageRecord['result'] })[],
   text: string,
   readOnly: boolean,
   secret: Buffer,
@@ -71,7 +73,7 @@ export function buildContextPreview(
   restricts: (text: string) => boolean,
 ): Preview {
   const planning =
-    planOnly.test(text) && !/实施并|并实现|并开发|并修改/.test(text);
+    !(messages.some(m => !m.result) && resultWrite.test(text)) && planOnly.test(text) && !/实施并|并实现|并开发|并修改/.test(text);
   const objective = planning
     ? text +
       "。请针对引用的问题逐项给出建议和验收方法。仅在回复中交付，不修改文件、不提交、不推送。"
@@ -82,10 +84,10 @@ export function buildContextPreview(
     const permLevel: PermissionLevel =
       readOnly ||
       planning ||
-      restricts(original) ||
-      (m.result.action === "task_created" &&
+      (m.result ? restricts(original) : !resultWrite.test(text)) ||
+      (m.result?.action === "task_created" &&
         m.result.task.permLevel === "read_only") ||
-      !/实现|开发|修复|改动|修改|编写|写入|implement|fix/i.test(text)
+      (m.result && !/实现|开发|修复|改动|修改|编写|写入|implement|fix/i.test(text))
         ? "read_only"
         : "worktree_write";
     const digest = createHmac("sha256", secret)
