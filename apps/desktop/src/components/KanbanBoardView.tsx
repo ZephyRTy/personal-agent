@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Project, Task } from "@personal-agent/shared";
-import { Sparkles, Trash2 } from "lucide-react";
+import { Search, Sparkles, Trash2, X } from "lucide-react";
 import { friendlyStatusLabel, statusTone, TASK_GROUPS } from "../lib/labels.ts";
+import { matchesTaskTitleSearch } from "../lib/task-search.ts";
+import "./kanban-board.css";
 
 interface KanbanBoardViewProps {
   activeProject: Project | null;
@@ -10,6 +12,14 @@ interface KanbanBoardViewProps {
   onRequestDeleteTask: (taskId: string) => void;
   onOpenAssistant: () => void;
 }
+
+const NEEDS_ACTION_STATUSES: ReadonlySet<Task["status"]> = new Set([
+  "needs_input",
+  "failed",
+  "rate_limited",
+  "paused",
+  "ready_for_review",
+]);
 
 function nextStepHint(status: Task["status"]): string | null {
   switch (status) {
@@ -36,11 +46,42 @@ export function KanbanBoardView({
   onOpenAssistant,
 }: KanbanBoardViewProps) {
   const [onlyNeedsAction, setOnlyNeedsAction] = useState(false);
-  const needsActionStatuses: Task["status"][] = ["needs_input", "failed", "rate_limited", "paused", "ready_for_review"];
-  const needsActionCount = tasks.filter((t) => needsActionStatuses.includes(t.status)).length;
-  const visibleTasks = onlyNeedsAction
-    ? tasks.filter((t) => needsActionStatuses.includes(t.status))
-    : tasks;
+  const [searchQuery, setSearchQuery] = useState("");
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeProjectId = activeProject?.id ?? null;
+  useEffect(() => {
+    setSearchQuery("");
+  }, [activeProjectId]);
+
+  const trimmedQuery = searchQuery.trim();
+  const hasSearchQuery = trimmedQuery.length > 0;
+
+  const searchMatchedTasks = useMemo(
+    () => (hasSearchQuery ? tasks.filter((t) => matchesTaskTitleSearch(t.title, trimmedQuery)) : tasks),
+    [tasks, hasSearchQuery, trimmedQuery]
+  );
+
+  const needsActionCount = useMemo(
+    () => searchMatchedTasks.filter((t) => NEEDS_ACTION_STATUSES.has(t.status)).length,
+    [searchMatchedTasks]
+  );
+
+  const visibleTasks = useMemo(
+    () =>
+      onlyNeedsAction
+        ? searchMatchedTasks.filter((t) => NEEDS_ACTION_STATUSES.has(t.status))
+        : searchMatchedTasks,
+    [searchMatchedTasks, onlyNeedsAction]
+  );
+
+  const handleClearSearch = () => {
+    setSearchQuery("");
+    searchInputRef.current?.focus();
+  };
+
+  const showSearchEmptyState = hasSearchQuery && visibleTasks.length === 0;
+  const hiddenByNeedsActionCount = onlyNeedsAction ? searchMatchedTasks.length : 0;
 
   return (
     <>
@@ -48,24 +89,19 @@ export function KanbanBoardView({
       <div className="canvas-scroll">
         <div className="wide-column">
           <header className="doc-header">
-            <div className="doc-title-row">
+            <div className="doc-title-row kanban-header-row">
               <h1 className="doc-title">
                 {activeProject ? `${activeProject.name} · 任务看板` : "任务看板"}
               </h1>
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <button
-                  type="button"
-                  className={`chip-toggle ${onlyNeedsAction ? "active" : ""}`}
-                  aria-pressed={onlyNeedsAction}
-                  onClick={() => setOnlyNeedsAction((v) => !v)}
-                >
-                  只看需处理 ({needsActionCount})
-                </button>
-                <button type="button" className="btn btn-primary" disabled={!activeProject} onClick={onOpenAssistant}>
-                  <Sparkles size={14} aria-hidden="true" />
-                  <span>去超级助理派发</span>
-                </button>
-              </div>
+              <button
+                type="button"
+                className="btn btn-primary kanban-dispatch-btn"
+                disabled={!activeProject}
+                onClick={onOpenAssistant}
+              >
+                <Sparkles size={14} aria-hidden="true" />
+                <span>去超级助理派发</span>
+              </button>
             </div>
             <div className="doc-meta-line">
               <span>
@@ -74,85 +110,171 @@ export function KanbanBoardView({
                   : "请先选择一个本地项目"}
               </span>
             </div>
+            <div className="kanban-toolbar" role="search" aria-label="筛选任务看板">
+              <div className={`kanban-search-box ${!activeProject ? "is-disabled" : ""}`}>
+                <Search size={14} className="kanban-search-icon" aria-hidden="true" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  role="searchbox"
+                  className="kanban-search-input"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && !e.nativeEvent.isComposing && searchQuery) {
+                      e.preventDefault();
+                      setSearchQuery("");
+                    }
+                  }}
+                  placeholder="搜索任务标题…"
+                  aria-label="搜索任务标题"
+                  disabled={!activeProject}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                {searchQuery.length > 0 && (
+                  <button
+                    type="button"
+                    className="kanban-search-clear"
+                    aria-label="清空搜索"
+                    title="清空搜索"
+                    onClick={handleClearSearch}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                className={`chip-toggle kanban-filter-chip ${onlyNeedsAction ? "active" : ""}`}
+                aria-pressed={onlyNeedsAction}
+                onClick={() => setOnlyNeedsAction((v) => !v)}
+              >
+                只看需处理 ({needsActionCount})
+              </button>
+              {hasSearchQuery && (
+                <span className="kanban-search-summary" role="status" aria-live="polite">
+                  匹配 {visibleTasks.length} / {tasks.length} 个任务
+                </span>
+              )}
+            </div>
           </header>
 
-          <div className="kanban-grid">
-            {TASK_GROUPS.map((col) => {
-              const items = visibleTasks.filter((t) => col.statuses.includes(t.status));
-              return (
-                <section key={col.key} className="kanban-col" aria-label={col.label}>
-                  <div className="kanban-col-head">
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <span className={`dot ${col.dot === "neutral" ? "" : col.dot}`} aria-hidden="true" />
-                      <span>{col.label}</span>
-                    </span>
-                    <span>{items.length}</span>
-                  </div>
+          {showSearchEmptyState ? (
+            <div className="kanban-empty-state" role="status" aria-live="polite">
+              <div className="kanban-empty-icon" aria-hidden="true">
+                <Search size={18} />
+              </div>
+              <div className="kanban-empty-title">
+                {hiddenByNeedsActionCount > 0
+                  ? `「只看需处理」下未找到匹配「${trimmedQuery}」的任务`
+                  : `未找到匹配「${trimmedQuery}」的任务`}
+              </div>
+              <p className="kanban-empty-desc">
+                {hiddenByNeedsActionCount > 0
+                  ? `共有 ${hiddenByNeedsActionCount} 个其他状态的任务匹配该关键词，你可以查看全部状态或更换关键词。`
+                  : "试试缩短或调整关键词（支持中英文及模糊匹配），或清空搜索恢复全部任务。"}
+              </p>
+              <div className="kanban-empty-actions">
+                {hiddenByNeedsActionCount > 0 && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setOnlyNeedsAction(false)}
+                  >
+                    查看全部状态 ({hiddenByNeedsActionCount})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={handleClearSearch}
+                >
+                  清空搜索
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="kanban-grid">
+              {TASK_GROUPS.map((col) => {
+                const items = visibleTasks.filter((t) => col.statuses.includes(t.status));
+                return (
+                  <section key={col.key} className="kanban-col" aria-label={col.label}>
+                    <div className="kanban-col-head">
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span className={`dot ${col.dot === "neutral" ? "" : col.dot}`} aria-hidden="true" />
+                        <span>{col.label}</span>
+                      </span>
+                      <span>{items.length}</span>
+                    </div>
 
-                  {items.length === 0 ? (
-                    <div style={{ padding: "12px 6px", fontSize: "12.5px", color: "var(--ink-muted)" }}>暂无</div>
-                  ) : (
-                    items.map((t) => {
-                      const isRunning = t.status === "running" || t.status === "needs_input";
-                      const tone = statusTone(t.status);
-                      const hint = nextStepHint(t.status);
-                      return (
-                        <div key={t.id} className="kanban-card-wrap">
-                          <button
-                            type="button"
-                            className="kanban-card"
-                            title={t.title}
-                            onClick={() => onOpenTask(t.id)}
-                          >
-                            <div className="kanban-card-title">{t.title}</div>
-                            {t.progress && <div className="task-progress">{t.progress.summary}</div>}
-                            <div className="kanban-card-meta">
-                              <span
-                                style={{
-                                  color:
-                                    tone === "rose"
-                                      ? "var(--rose)"
-                                      : tone === "amber"
-                                        ? "var(--amber)"
-                                        : tone === "sage"
-                                          ? "var(--sage)"
-                                          : tone === "blue"
-                                            ? "var(--blue)"
-                                            : "var(--ink-muted)",
-                                  fontWeight: tone === "rose" || tone === "amber" ? 500 : 400,
-                                }}
-                              >
-                                {friendlyStatusLabel(t.status, t.latestResult?.delivery)}
-                              </span>
-                              {hint && <span>· {hint}</span>}
-                              {t.targetBranch && <span className="kanban-card-meta-branch">· {t.targetBranch}</span>}
-                            </div>
-                          </button>
-                          {!isRunning && (
-                            <div className="kanban-card-quick-actions">
-                              <button
-                                type="button"
-                                className="icon-btn"
-                                style={{ inlineSize: 24, blockSize: 24, color: "var(--rose)" }}
-                                title="删除任务（需二次确认）"
-                                aria-label={`删除任务：${t.title}`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onRequestDeleteTask(t.id);
-                                }}
-                              >
-                                <Trash2 size={13} aria-hidden="true" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })
-                  )}
-                </section>
-              );
-            })}
-          </div>
+                    {items.length === 0 ? (
+                      <div style={{ padding: "12px 6px", fontSize: "12.5px", color: "var(--ink-muted)" }}>
+                        {hasSearchQuery ? "暂无匹配任务" : "暂无"}
+                      </div>
+                    ) : (
+                      items.map((t) => {
+                        const isRunning = t.status === "running" || t.status === "needs_input";
+                        const tone = statusTone(t.status);
+                        const hint = nextStepHint(t.status);
+                        return (
+                          <div key={t.id} className="kanban-card-wrap">
+                            <button
+                              type="button"
+                              className="kanban-card"
+                              title={t.title}
+                              onClick={() => onOpenTask(t.id)}
+                            >
+                              <div className="kanban-card-title">{t.title}</div>
+                              {t.progress && <div className="task-progress">{t.progress.summary}</div>}
+                              <div className="kanban-card-meta">
+                                <span
+                                  style={{
+                                    color:
+                                      tone === "rose"
+                                        ? "var(--rose)"
+                                        : tone === "amber"
+                                          ? "var(--amber)"
+                                          : tone === "sage"
+                                            ? "var(--sage)"
+                                            : tone === "blue"
+                                              ? "var(--blue)"
+                                              : "var(--ink-muted)",
+                                    fontWeight: tone === "rose" || tone === "amber" ? 500 : 400,
+                                  }}
+                                >
+                                  {friendlyStatusLabel(t.status, t.latestResult?.delivery)}
+                                </span>
+                                {hint && <span>· {hint}</span>}
+                                {t.targetBranch && <span className="kanban-card-meta-branch">· {t.targetBranch}</span>}
+                              </div>
+                            </button>
+                            {!isRunning && (
+                              <div className="kanban-card-quick-actions">
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  style={{ inlineSize: 24, blockSize: 24, color: "var(--rose)" }}
+                                  title="删除任务（需二次确认）"
+                                  aria-label={`删除任务：${t.title}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onRequestDeleteTask(t.id);
+                                  }}
+                                >
+                                  <Trash2 size={13} aria-hidden="true" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </section>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
     </>
