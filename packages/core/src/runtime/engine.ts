@@ -2,8 +2,8 @@ import {checkFiles,combine,withFiles} from "./attachments.ts";
 import type { Attachment } from "@personal-agent/shared";
 import * as direct from "./direct.ts";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
-import { join, resolve as resolvePath } from "node:path";
+import { lstatSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import {
   buildApprovalPatternKey,
   classifyVerifyCommand,
@@ -127,6 +127,22 @@ export function detectReadOnlyConstraint(text: string): boolean {
   return /(不要改代码|先别改代码|别改代码|不改代码|别动代码|不要修改|别修改|不修改文件|先出方案|只出方案|支出方案|先给方案|只给方案|只分析|只看代码|只做分析|只读|don't modify|do not modify|no code changes|read[\s-]?only)/.test(
     t
   );
+}
+
+// Validate existing ancestors too, including symlinks on a not-yet-created file.
+function withinWorkspace(root: string, candidate: string) {
+  const base = realpathSync(root);
+  let path = resolvePath(root, candidate);
+  while (path !== root && path !== dirname(path)) {
+    try {
+      if (lstatSync(path, {throwIfNoEntry:false})) {
+        const real = realpathSync(path);
+        return real === base || real.startsWith(base + "/");
+      }
+    } catch { return false; }
+    path = dirname(path);
+  }
+  return path === root;
 }
 
 export function isAnalysisRequest(text: string): boolean {
@@ -721,7 +737,7 @@ export class TaskRuntimeEngine {
     if (patch.defaultApprovalPolicy && !current.isGitRepo) {
       if (patch.defaultApprovalPolicy === "auto_workspace" || patch.defaultApprovalPolicy === "full_auto") {
         throw new Error(
-          `普通目录「${current.name}」（非 Git 仓库）没有独立分支隔离，禁止启用「隔离区自动」或「完全跳过审批」。`
+          `普通目录「${current.name}」（非 Git 仓库）没有独立分支隔离，禁止启用「工作区自动审批」或「完全跳过审批」。`
         );
       }
     }
@@ -1203,7 +1219,7 @@ export class TaskRuntimeEngine {
         modelId: resolvedWire.wireModelId,
         reasoningEffort: resolvedWire.wireEffort,
         permLevel: effectivePermLevel,
-        approvalPolicy: isDirect ? "strict" : effectiveApprovalPolicy,
+        approvalPolicy: isDirect && effectiveApprovalPolicy !== "auto_workspace" ? "strict" : effectiveApprovalPolicy,
         resumeSessionId: isDirect ? undefined : opts.resumeSessionId,
         logFilePath,
         onRuntimeInfo: (info) => {
@@ -1251,6 +1267,7 @@ export class TaskRuntimeEngine {
           });
           const evalRes = evaluateApprovalByPolicy({
             directProposal: isDirect,
+            isWorkspacePath: path => withinWorkspace(cwd, path),
             policy: livePolicy,
             permLevel: effectivePermLevel,
             isGitRepo: Boolean(project?.isGitRepo),

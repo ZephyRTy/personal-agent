@@ -30,9 +30,9 @@ export const APPROVAL_POLICY_OPTIONS: Array<{
   },
   {
     value: "auto_workspace",
-    label: "隔离区自动（红线拦截）",
-    shortLabel: "隔离区自动",
-    description: "仅限 Git 独立分支：工作区内常规操作自动通过并留账，仅拦截高危命令与越界路径",
+    label: "工作区自动审批",
+    shortLabel: "工作区自动审批",
+    description: "Git 直接开发和隔离开发均适用。常规查询、编辑、构建和测试自动通过并留账，删除、越界和未知命令需确认。",
     requiresGitIsolation: true,
   },
   {

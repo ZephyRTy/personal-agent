@@ -354,3 +354,35 @@ test("只读目录检查允许丢弃 stderr，真实重定向和未知复合命�
     assert.equal(check(cmd),"auto_deny",cmd);
   }
 });
+
+test("工作区自动审批在直接开发和隔离开发中对同一操作作出一致决定", () => {
+  for (const directProposal of [true, false]) {
+    const base = {
+      directProposal, isGitRepo:true, worktreePath:"/tmp/demo", policy:"auto_workspace" as const,
+      permLevel:"worktree_write" as const, taskAllowPatterns:new Set(["cmd:git worktree","cmd:git log","tool:delete_file"]),
+    };
+    const shell = (cmd:string) => evaluateApprovalByPolicy({
+      ...base,toolName:"run_command",toolSummary:cmd,toolArgs:{CommandLine:cmd},
+    }).decision;
+    for (const cmd of [
+      "git worktree list", "git worktree list --porcelain", "git log --all -n 15 --oneline --decorate",
+      "git branch -a && git worktree list", "git status -s && git log -n 5 --oneline",
+      "git diff main..feature/m202 -- apps/desktop/src/components/SettingsSheet.tsx",
+      'grep -rn "授权写入原目录" apps/ packages/ 2>/dev/null || true',
+      'rg "abc|xyz" src | head -n 5', "find . -maxdepth 4 -not -path '*/node_modules*' -type f",
+      "npm run build:desktop", "npm test", "pnpm typecheck", "npm run typecheck && npm test",
+    ]) assert.equal(shell(cmd),"auto_allow",cmd);
+    for (const cmd of [
+      "git push origin main", "git reset --hard", "git worktree remove feature", "git worktree prune",
+      "git log --all && git push", "git status; rm -rf src", "git log --output=../bad",
+      "git worktree list | sh", "rm important.md", "sudo npm test", "find . -delete",
+      "cat ../../secret", "touch /tmp/foreign", "npm publish", "echo secret > /tmp/out",
+      "git status && unknown", "rg --pre cat src", "git worktree list && sudo ls",
+    ]) assert.equal(shell(cmd),"require_user",cmd);
+    for (const [toolName,path,expected] of [
+      ["write_to_file","src/new.ts","auto_allow"],["edit_file","/tmp/demo/page.ts","auto_allow"],
+      ["delete_file","src/page.ts","require_user"],["edit_file","../outside","require_user"],
+      ["write_to_file","/tmp/demo/.git/config","require_user"],
+    ]) assert.equal(evaluateApprovalByPolicy({...base,toolName,toolSummary:path,toolArgs:{TargetFile:path}}).decision,expected);
+  }
+});

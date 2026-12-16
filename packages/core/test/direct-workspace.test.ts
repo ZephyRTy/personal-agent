@@ -244,3 +244,47 @@ for (const mode of ["direct", "isolated"] as const) {
     if (mode === "isolated") assert.equal(readFileSync(join(updated.worktreePath!, "page"),"utf8"),"updated");
   });
 }
+
+for (const mode of ["direct", "isolated"] as const) {
+  test(`workspace auto approval in ${mode}: real root, ledger, scoped edits and risky actions`, async t => {
+    const {root,temp} = fixture(t);
+    const store = new HarnessStore(join(temp,"db"));
+    const registry = new ExecutorRegistry();
+    const mock = new AgyAcpAdapter();
+    registry.register(mock);
+    const rt = new TaskRuntimeEngine({dataDir:temp,store,registry});
+    t.after(async () => {await rt.shutdownAll(); store.close();});
+    const project = rt.registerProject({rootPath:root,name:"policy",scopePartition:"personal",defaultExecutorId:mock.id});
+    rt.updateProject(project.id,{directAuthorized:true,defaultDeliveryMode:mode,defaultApprovalPolicy:"auto_workspace"});
+    mock.startRun = async req => {
+      assert.equal(req.approvalPolicy,"auto_workspace");
+      symlinkSync(temp,join(req.cwd,"outside-link"));
+      const check = async (id:string,toolName:string,toolArgs:Record<string,string>,auto:boolean) => {
+        const decision = req.onPermissionRequest({
+          externalRequestId:id,toolName,toolArgs,toolSummary:id,
+          options:[{optionId:"allow",name:"允许",kind:"allow_once"},{optionId:"deny",name:"拒绝",kind:"reject_once"}],
+        });
+        const entry = store.listApprovals(req.taskId).find(a=>a.externalRequestId===id)!;
+        assert.equal(entry.status,auto?"auto_approved_by_policy":"pending",id);
+        if (!auto) rt.resolveApproval(entry.id,{runId:req.runId,decision:"reject_once"});
+        assert.equal((await decision).optionId,auto?"allow":"deny");
+      };
+      await check("query","run_command",{CommandLine:"git branch -a && git worktree list"},true);
+      await check("log","run_command",{CommandLine:"git log --all -n 15 --oneline --decorate"},true);
+      await check("build","commandExecution",{command:"npm run build",cwd:req.cwd},true);
+      await check("write","write_to_file",{TargetFile:join(req.cwd,"ok.ts")},true);
+      await check("outside","edit_file",{path:"outside-link/new.ts"},false);
+      await check("remove","delete_file",{path:"page"},false);
+      await check("push","run_command",{CommandLine:"git push origin main"},false);
+      return {
+        requestCancel(){},
+        done:Promise.resolve({stopReason:"completed" as const,summary:"ok"}),
+        confirmStop: async () => ({confirmed:true,method:"already_exited" as const,cancelSent:false,confirmedAt:new Date().toISOString()}),
+      };
+    };
+    const {task} = await rt.createAndStartTask({projectId:project.id,title:"approval",goal:"verify policy"});
+    for(let i=0;i<60 && store.getTask(task.id)?.activeRunId;i++) await wait(50);
+    assert.equal(store.listApprovals(task.id).length,7);
+    assert.equal(store.getTask(task.id)?.status,"failed");
+  });
+}

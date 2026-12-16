@@ -29,6 +29,7 @@ export interface ApprovalEvaluationInput {
   toolArgs: Record<string, unknown>;
   taskAllowPatterns?: Set<string>;
   directProposal?: boolean;
+  isWorkspacePath?: (path: string) => boolean;
 }
 
 export interface ApprovalEvaluationResult {
@@ -119,6 +120,7 @@ export function resolveEffectiveApprovalPolicy(input: {
 function extractCommandString(toolSummary: string, toolArgs: Record<string, unknown>): string {
   const direct =
     (typeof toolArgs.command === "string" && toolArgs.command) ||
+    (Array.isArray(toolArgs.command) ? toolArgs.command.map(String).join(" ") : "") ||
     (typeof toolArgs.cmd === "string" && toolArgs.cmd) ||
     (Array.isArray(toolArgs.argv) ? toolArgs.argv.map(String).join(" ") : "") ||
     (typeof toolArgs.CommandLine === "string" && toolArgs.CommandLine) ||
@@ -129,7 +131,7 @@ function extractCommandString(toolSummary: string, toolArgs: Record<string, unkn
 
 function extractCandidatePaths(toolArgs: Record<string, unknown>): string[] {
   const paths: string[] = [];
-  for (const key of ["path", "filePath", "file_path", "targetPath", "cwd", "grantRoot", "dir", "directory"]) {
+  for (const key of ["path", "filePath", "file_path", "targetPath", "cwd", "grantRoot", "dir", "directory", "TargetFile", "AbsolutePath", "Cwd", "DirectoryPath", "Path", "source", "destination", "newPath", "oldPath"]) {
     const val = toolArgs[key];
     if (typeof val === "string" && val.trim()) paths.push(val.trim());
   }
@@ -142,12 +144,73 @@ function extractCandidatePaths(toolArgs: Record<string, unknown>): string[] {
 }
 
 function isPathOutsideWorkspace(candidatePath: string, worktreePath: string): boolean {
+  if (/^(?:~|\$|[a-zA-Z]:|file:)/.test(candidatePath)) return true;
   const cleanRoot = normalizePosixPath(worktreePath).replace(/\/+$/, "");
   const cleanCandidate = candidatePath.startsWith("/")
     ? normalizePosixPath(candidatePath)
     : normalizePosixPath(`${cleanRoot}/${candidatePath}`);
   if (cleanCandidate === cleanRoot) return false;
   return !cleanCandidate.startsWith(`${cleanRoot}/`);
+}
+
+// Parse a small subset of shell syntax. Keep quoted search expressions intact,
+// and require confirmation if any stage or expansion is ambiguous.
+function commandStages(raw: string): string[][] | null {
+  if (/[\n\r$\x60]/.test(raw)) return null;
+  const stages: string[][] = [[]];
+  let rest = raw.trim();
+  while (rest) {
+    const token = /^(?:2>\s*\/dev\/null(?=\s|$)|&&|\|\||\||"[^"\\]*(?:\\\|[^"\\]*)*"|'[^']*'|[^\s"';&|<>\\(){}]+)/.exec(rest)?.[0];
+    if (!token) return null;
+    rest = rest.slice(token.length);
+    const stage = stages[stages.length-1];
+    if (token === "||") return stage.length && rest.trim() === "true" ? stages : null;
+    if (token === "&&" || token === "|") {
+      if (!stage.length) return null;
+      stages.push([]);
+    } else {
+      if (rest && !/^[\s|&]/.test(rest)) return null;
+      if (!token.startsWith("2>")) stage.push(token.replace(/^(['"])(.*)\1$/, "$2"));
+    }
+    rest = rest.trimStart();
+  }
+  return stages;
+}
+
+function routineCommand(raw: string, root: string, checkPath?: (path: string) => boolean): boolean {
+  const stages = commandStages(raw);
+  if (!stages) return false;
+  return stages.every(words => {
+    const text = words.join(" ");
+    const args = words.slice(1);
+    for (const arg of args) {
+      const path = arg.replace(/^--?[\w-]+=/,"");
+      if (/^-[a-zA-Z]+(?:\/|\.\.\/)/.test(path)) return false;
+      if (/^~|(?:^|\/)\.\.(?:\/|$)/.test(path) || isPathOutsideWorkspace(path,root) || (checkPath && !checkPath(path))) return false;
+    }
+    if (args.some(a => /^(?:--(?:outDir|outFile|outputFile|output-dir|cache-dir|build-dir|target-dir|rootDir)|--(?:require|import|loader|eval|script-shell|config|exec|pre|ext-diff|textconv))(?:=|$)/i.test(a))) return false;
+    if (/(?:^|\s)(?:--(?:output|pre|exec|ext-diff|textconv|open-files-in-pager|upload-pack|config|prefix|cwd|directory|git-dir|work-tree|paginate|format-command|help)|-(?:exec|execdir|delete|ok|okdir|fprint|fprint0|fprintf|fls|files0-from))(?:=|\s|$)/i.test(text)) return false;
+    switch (words[0]) {
+      case "git":
+        if (args[0] === "worktree") return args[1] === "list" && args.slice(2).every(a => /^(--porcelain|--verbose|-v|-z)$/.test(a));
+        if (args[0] === "branch") return args.slice(1).every(a => /^(?:-[arvl]+|--(?:all|list|show-current|remotes|verbose))$/.test(a));
+        return /^(?:status|diff|log|show|rev-parse|ls-files|ls-tree|grep|blame|describe|shortlog|rev-list)$/.test(args[0] ?? "") &&
+          !args.some(a => /^(?:--no-index|--output|--ext-diff|--textconv|--open-files-in-pager|-O)/.test(a));
+      case "npm": case "pnpm": case "yarn": case "bun":
+        if (args[0] === "--workspace" && args[1]) args.splice(0,2);
+        return /^(?:run(?:-script)? )?(?:test|build|typecheck|type-check|lint|check|verify)(?::[\w-]+)*(?: |$)/.test(args.join(" ")) &&
+          !args.some(a => /^(?:--(?:script-shell|prefix|cwd|config|dir|global)|-[Cg])/.test(a));
+      case "tsc": case "vitest": case "jest": case "pytest": return true;
+      case "node": return args[0] === "--test";
+      case "go": case "cargo": return /^(test|check|build)$/.test(args[0] ?? "");
+      case "sed": return args[0] === "-n" && /^\d+(?:,\d+)?p$/.test(args[1] ?? "");
+      case "sort": return !args.some(a => /^-\w*o|^--(?:compress-program|output)/.test(a));
+      case "rg": case "grep": case "find": case "ls": case "pwd": case "wc":
+      case "cat": case "head": case "tail": case "which": case "stat": case "echo":
+        return true;
+      default: return false;
+    }
+  });
 }
 
 export function buildApprovalPatternKey(
@@ -264,6 +327,24 @@ export function evaluateApprovalByPolicy(input: ApprovalEvaluationInput): Approv
     };
   }
 
+  // Same workspace contract for both delivery modes. Check before legacy
+  // direct defaults and prefix grants so a prior grant cannot expand the scope.
+  if (input.policy === "auto_workspace" && input.permLevel === "worktree_write" && input.isGitRepo) {
+    const root = input.worktreePath;
+    const paths = extractCandidatePaths(input.toolArgs);
+    const outside = !root || paths.some(p => input.isWorkspacePath && !input.isWorkspacePath(p));
+    const hasTarget = paths.some(path => path !== input.toolArgs.cwd && path !== input.toolArgs.Cwd);
+    const destructive = /delete|remove|unlink|rename|move/i.test(input.toolName) ||
+      /^(?:delete|remove|unlink|rename|move)$/i.test(String(input.toolArgs.operation ?? input.toolArgs.action ?? "")) ||
+      paths.some(path => /(?:^|\/)\.git(?:\/|$)/i.test(path) && isWriteTool);
+    const allowed = !outside && !destructive && (isShellTool
+      ? routineCommand(cmd, root, input.isWorkspacePath)
+      : isReadOnlyTool || (isWriteTool && hasTarget));
+    return allowed
+      ? {decision:"auto_allow", reason:"工作区自动审批通过", matchedRule:"policy_auto_workspace", patternKey}
+      : {decision:"require_user", reason:"操作可能删除文件、超出工作区或不属于常规开发命令，请确认", matchedRule:"workspace_review", patternKey};
+  }
+
   // Direct development journals edits through the host. A compound command
   // requires a separate decision, even if its prefix was previously approved.
   if (input.directProposal && (complexShell || isWriteTool)) {
@@ -345,7 +426,7 @@ export function evaluateApprovalByPolicy(input: ApprovalEvaluationInput): Approv
     reason:
       effectivePolicy === "full_auto"
         ? "完全自动模式：隔离沙箱内安全操作自动通过"
-        : "隔离区自动模式：未命中高危黑名单，工作区内操作自动通过",
+        : "工作区自动审批通过",
     matchedRule: effectivePolicy === "full_auto" ? "policy_full_auto" : "policy_auto_workspace",
     patternKey,
   };

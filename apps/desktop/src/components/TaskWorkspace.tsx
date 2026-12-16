@@ -1661,7 +1661,7 @@ export function TaskWorkspace({
                 开启后，后续运行将直接透传 CLI 在 <strong>Git 独立分支沙箱</strong> 内跳过工具审批，不再逐条弹窗确认。
               </p>
               <p style={{ margin: 0 }}>
-                仅影响后续新发起的运行与审批，待处理审批仍需手动处理。日常开发建议优先使用「隔离区自动（红线拦截）」。
+                仅影响后续新发起的运行与审批，待处理审批仍需手动处理。日常开发建议优先使用「工作区自动审批」。
               </p>
             </div>
             <div className="modal-footer" style={{ justifyContent: "flex-end" }}>

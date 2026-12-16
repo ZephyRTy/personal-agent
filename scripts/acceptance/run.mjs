@@ -572,6 +572,8 @@ async function run() {
   record("registered temporary Git project via UI");
   await checkContext(p);
   step = "dispatch";
+  const autoLabel = await page.locator('[aria-label="权限审批方式"] option[value="auto_workspace"]').textContent();
+  check(autoLabel?.trim() === "工作区自动审批", "workspace approval label missing");
   await page
     .locator('[aria-label="权限审批方式"]')
     .selectOption(live ? "auto_workspace" : "strict");
@@ -792,10 +794,13 @@ async function run() {
     await until("direct authorization",async()=> (await api("/api/projects")).projects[0].defaultDeliveryMode==="direct");
     await page.getByRole("button",{name:"超级助理",exact:true}).click();
     check(await page.getByLabel("本次开发模式").inputValue()==="direct","wrong project default");
+    const policy = page.getByLabel("权限审批方式",{exact:true});
+    await policy.selectOption({label:"工作区自动审批"});
+    check(await policy.inputValue()==="auto_workspace","direct workspace approval selection failed");
     await page.locator("#global-composer-input").fill("@codex DIRECTCHECK 修改 guard.txt");
     await page.locator('[aria-label="发送"]').click();
     const directTask=await until("direct task",async()=>(await api("/api/tasks")).tasks.find(t=>t.goal.includes("DIRECTCHECK") && t.status==="ready_for_review"));
-    check(directTask.directRoot===repo && !directTask.worktreePath && read(join(repo,"guard.txt"))==="preview\n","wrong direct workspace");
+    check(directTask.approvalPolicy==="auto_workspace" && directTask.directRoot===repo && !directTask.worktreePath && read(join(repo,"guard.txt"))==="preview\n","wrong direct workspace");
     await page.locator(".sidebar-task-btn").filter({hasText:"DIRECTCHECK"}).first().click();
     await page.getByLabel("直接开发交付").waitFor();
     check(!await page.getByRole("button",{name:"应用改动（不提交）"}).count(),"direct apply button visible");
