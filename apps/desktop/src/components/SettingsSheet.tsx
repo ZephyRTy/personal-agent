@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { DEFAULT_DEEPSEEK_MODEL } from "@personal-agent/shared";
+import { DEFAULT_DEEPSEEK_MODEL, resolveModelEffort } from "@personal-agent/shared";
 import type { ApprovalPolicy, ExecutorConfig, ExecutorModelCatalog, Project } from "@personal-agent/shared";
 import { FolderOpen, FolderPlus, RefreshCw, Trash2 } from "lucide-react";
 import type { HarnessApiClient } from "../lib/client.ts";
@@ -440,6 +440,7 @@ export function SettingsSheet({
                 catalog.find((m) => m.id === ex.defaultModel) ??
                 catalog.find((m) => m.efforts.some((e) => e.wireModelId === ex.defaultModel)) ??
                 (ex.executorId === "direct-llm" && ex.defaultModel ? null : (catalog.find((m) => m.isDefault) ?? catalog[0] ?? null));
+              const effectiveEffort = resolveModelEffort(currentModelObj, ex.defaultModel, savedEffort)?.id ?? "";
 
               const modelNotice = modelNoticeMap[ex.executorId];
               const cooldownLeftSec =
@@ -559,7 +560,7 @@ export function SettingsSheet({
                           onChange={async (e) => {
                             const nextId = e.target.value;
                             const nextM = catalog.find((m) => m.id === nextId);
-                            const nextEffort = nextM?.defaultEffort ?? "";
+                            const nextEffort = resolveModelEffort(nextM, nextId)?.id ?? "";
                             await client.updateExecutor(ex.executorId, {
                               defaultModel: nextId,
                               config: { defaultEffort: nextEffort || null },
@@ -584,7 +585,7 @@ export function SettingsSheet({
                           <select
                             aria-label={`${friendlyExecutorName(ex.executorId)} 默认思考强度`}
                             className="agent-select"
-                            value={savedEffort || currentModelObj.defaultEffort || ""}
+                            value={effectiveEffort}
                             onChange={async (e) => {
                               await client.updateExecutor(ex.executorId, {
                                 defaultModel: currentModelObj.id,

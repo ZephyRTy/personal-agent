@@ -675,14 +675,22 @@ async function run() {
     );
   report.sha256 = hashes(work);
   if (!live) {
+    // Trigger a real failing check in the isolated fixture and decline the override.
+    const alpha = join(work, "alpha.txt");
+    const original = readFileSync(alpha);
+    writeFileSync(alpha, "WRONG\n");
+    await bar.getByRole("button", { name: "运行校验" }).click();
+    await until("failed verification", async () => (await detail()).snapshots[0]?.verificationStatus === "failed");
+    await bar.getByText(/未通过|失败/).first().waitFor();
     const dismissed = page.waitForEvent("dialog").then(async dialog => {
       const message = dialog.message();
       await dialog.dismiss();
-      check(message.includes("尚未通过验证"), "missing verification warning");
+      check(message.includes("校验失败"), "missing verification warning");
     });
     await Promise.all([dismissed, bar.getByRole("button", { name: "应用改动（不提交）" }).click()]);
     verifyFiles(repo, 0);
-    record("unverified apply cancelled");
+    writeFileSync(alpha, original);
+    record("failed verification warned and apply cancelled");
   }
   await bar.getByRole("button", { name: "运行校验" }).click();
   const checked = await until(
@@ -736,6 +744,45 @@ async function run() {
         d.approvals.every(a => a.status !== "pending") && !existsSync(join(d.task.worktreePath, "alpha.txt"));
     });
     record("cancelled pending task, approval expired and process stopped");
+
+    step = "optional verification";
+    const doc = (await api("/api/tasks")).tasks.find(t => t.goal.includes("出一个分析文档"));
+    check(doc?.worktreePath && !existsSync(join(repo, "analysis.md")), "document missing or applied early");
+    const docPath = "/api/tasks/" + doc.id;
+    const before = await api(docPath);
+    check(before.snapshots[0]?.verificationStatus === "unverified", "expected unverified document");
+    const expected = read(join(doc.worktreePath, "analysis.md"));
+    await page.locator(".sidebar-task-btn").filter({ hasText: doc.title }).first().click();
+    const dialogs = [];
+    const reject = async dialog => { dialogs.push(dialog.message()); await dialog.dismiss(); };
+    page.on("dialog", reject);
+    try {
+      await bar.getByRole("button", { name: "应用改动（不提交）" }).click();
+      await until("direct apply", async () => dialogs.length || (await api(docPath)).task.status === "archived");
+      check(!dialogs.length && read(join(repo, "analysis.md")) === expected, "unverified apply interrupted");
+      check(git(repo, "rev-parse", "HEAD") === report.baseline, "unexpected commit");
+    } finally {
+      page.off("dialog", reject);
+    }
+    record("unverified document applied without extra prompt or commit");
+
+    step = "AGY effort settings";
+    await api("/api/executors/agy-acp", {
+      defaultModel: "gemini-4-neon-low", config: { defaultEffort: null },
+    }, "PATCH");
+    await page.reload();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    const effort = page.getByLabel("AGY 默认思考强度", { exact: true });
+    check(await effort.inputValue() === "low", "AGY legacy variant displayed as catalog default");
+    await effort.selectOption("medium");
+    await until("AGY medium persisted", async () => {
+      const agy = (await api("/api/executors")).executors.find(e => e.executorId === "agy-acp");
+      return agy.defaultModel === "gemini-4-neon" && agy.config.defaultEffort === "medium";
+    });
+    await page.reload();
+    await page.getByRole("button", { name: "设置", exact: true }).click();
+    check(await effort.inputValue() === "medium", "AGY medium lost after reload");
+    record("AGY legacy low displayed and medium persisted across reload");
   }
 }
 async function cleanup() {

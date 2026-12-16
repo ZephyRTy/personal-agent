@@ -400,8 +400,8 @@ export function TaskWorkspace({
         const captured = await client.captureSnapshot(task.id);
         snap = captured.snapshot;
       }
-      if (latestSnapshot?.verificationStatus !== "verified_pass" &&
-          !window.confirm("当前改动尚未通过验证。仍要应用到本地工作区吗？")) return;
+      if (latestSnapshot?.verificationStatus === "failed" &&
+          !window.confirm("最近一次校验失败。仍要应用到本地工作区吗？")) return;
       await client.applySnapshot(task.id, snap.id);
       setNotice({ tone: "sage", text: "已将改动应用到本地工作区（未自动 commit），你可以在 IDE 中继续微调或提交。" });
       onToggleRightPanel(false);
@@ -431,8 +431,8 @@ export function TaskWorkspace({
         const captured = await client.captureSnapshot(task.id);
         snap = captured.snapshot;
       }
-      if (latestSnapshot?.verificationStatus !== "verified_pass" &&
-          !window.confirm("当前改动尚未通过验证。仍要合并到目标分支吗？")) return;
+      if (latestSnapshot?.verificationStatus === "failed" &&
+          !window.confirm("最近一次校验失败。仍要合并到目标分支吗？")) return;
       await client.mergeSnapshot(task.id, snap.id);
       setNotice({ tone: "sage", text: `已将改动合并回 ${task.targetBranch ?? "目标分支"}，任务已完成。` });
       onToggleRightPanel(false);

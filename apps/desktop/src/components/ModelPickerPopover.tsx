@@ -1,3 +1,4 @@
+import { resolveModelEffort } from "@personal-agent/shared";
 import { useEffect, useRef, useState } from "react";
 import type { ExecutorConfig, ExecutorModelCatalog, ModelCatalogEntry } from "@personal-agent/shared";
 import { ChevronDown, RefreshCw, Sparkles } from "lucide-react";
@@ -47,6 +48,9 @@ export function ModelPickerPopover({
   const effectiveModelId = modelId || activeExec?.defaultModel || "";
   const activeModel = findMatchingModel(models, effectiveModelId);
   const efforts = activeModel?.efforts ?? [];
+  const configured = activeExec?.config?.defaultEffort;
+  const explicit = reasoningEffort || (!modelId && typeof configured === "string" ? configured : "");
+  const activeEff = resolveModelEffort(activeModel, effectiveModelId, explicit)?.id ?? explicit;
 
   useEffect(() => {
     if (!open) return;
@@ -81,7 +85,7 @@ export function ModelPickerPopover({
     : [
         friendlyExecutorName(executorId),
         activeModel?.displayName ?? (modelId || ""),
-        reasoningEffort ? friendlyEffortLabel(reasoningEffort).split(" ")[0] : "",
+        activeEff ? friendlyEffortLabel(activeEff).split(" ")[0] : "",
       ]
         .filter(Boolean)
         .join(" · ");
@@ -140,10 +144,9 @@ export function ModelPickerPopover({
                     onClick={() => {
                       const nextModels = getCatalogModels(ex);
                       const def = findMatchingModel(nextModels, ex.defaultModel ?? "");
-                      const defEffort =
-                        typeof ex.config?.defaultEffort === "string"
-                          ? ex.config.defaultEffort
-                          : (def?.defaultEffort ?? "");
+                      const saved = ex.config?.defaultEffort;
+                      const explicit = typeof saved === "string" ? saved : "";
+                      const defEffort = resolveModelEffort(def, ex.defaultModel, explicit)?.id ?? explicit;
                       onChange({
                         executorId: ex.executorId,
                         modelId: def?.id ?? ex.defaultModel ?? "",
@@ -191,10 +194,7 @@ export function ModelPickerPopover({
                           type="button"
                           className={`model-picker-item ${selected ? "active" : ""}`}
                           onClick={() => {
-                            const nextEffort =
-                              m.efforts.some((e) => e.id === reasoningEffort)
-                                ? reasoningEffort
-                                : (m.defaultEffort ?? m.efforts[0]?.id ?? "");
+                            const nextEffort = resolveModelEffort(m, m.id, selected ? activeEff : reasoningEffort)?.id ?? "";
                             onChange({
                               executorId,
                               modelId: m.id,
@@ -225,7 +225,6 @@ export function ModelPickerPopover({
                   </div>
                   <div className="model-picker-chips">
                     {efforts.map((eff) => {
-                      const activeEff = reasoningEffort || activeModel?.defaultEffort || "";
                       const selected = activeEff.toLowerCase() === eff.id.toLowerCase();
                       return (
                         <button

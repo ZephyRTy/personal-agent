@@ -7,6 +7,7 @@ import {
   pickHandoffCandidates,
   resolveEffectiveApprovalPolicy,
   resolveWireModelAndEffort,
+  resolveModelEffort,
   selectExecutorByPolicy,
 } from "../src/index.ts";
 
@@ -26,6 +27,12 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)
   const agyModels = parseAgyModelsOutput(agyOut);
   const neon = agyModels.find((m) => m.id === "gemini-4-neon")!;
   assert.ok(neon);
+  for (const strength of ["low", "medium", "high", "xhigh"]) {
+    const id = neon.id + "-" + strength;
+    assert.equal(resolveModelEffort(neon, id, "")?.id, strength);
+    assert.equal(resolveWireModelAndEffort({ catalog: agyModels, fallbackModelId: id }).wireModelId, id);
+  }
+  assert.equal(resolveModelEffort(neon, "gemini-4-neon-low", "Medium")?.id, "medium");
   assert.equal(neon.displayName, "Gemini 4 Neon");
   assert.deepEqual(
     neon.efforts.map((e) => e.id),
@@ -85,6 +92,12 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)
     ],
   });
   assert.equal(codexModels.length, 2);
+  const sol = codexModels[1];
+  assert.equal(resolveModelEffort(sol, sol.id)?.id, "medium");
+  assert.equal(resolveModelEffort(sol, sol.id, "high")?.id, "high");
+  assert.equal(resolveWireModelAndEffort({catalog: codexModels, fallbackModelId: sol.id}).wireEffort, "medium");
+  const alias = { ...sol, id: "alias" };
+  assert.equal(resolveModelEffort(alias, sol.id)?.id, "medium");
   const resolvedCodex = resolveWireModelAndEffort({
     catalog: codexModels,
     modelId: "gpt-6.3-astra",

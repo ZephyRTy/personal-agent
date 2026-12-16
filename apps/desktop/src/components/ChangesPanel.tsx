@@ -110,8 +110,8 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
         const captured = await client.captureSnapshot(task.id);
         snapId = captured.snapshot.id;
       }
-      if (latestSnapshot?.verificationStatus !== "verified_pass" &&
-          !window.confirm("当前改动尚未通过验证。仍要应用到本地工作区吗？")) return;
+      if (latestSnapshot?.verificationStatus === "failed" &&
+          !window.confirm("最近一次校验失败。仍要应用到本地工作区吗？")) return;
       await client.applySnapshot(task.id, snapId);
       await onRefresh();
       onClose();
@@ -135,8 +135,8 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
         const captured = await client.captureSnapshot(task.id);
         snapId = captured.snapshot.id;
       }
-      if (latestSnapshot?.verificationStatus !== "verified_pass" &&
-          !window.confirm("当前改动尚未通过验证。仍要合并到目标分支吗？")) return;
+      if (latestSnapshot?.verificationStatus === "failed" &&
+          !window.confirm("最近一次校验失败。仍要合并到目标分支吗？")) return;
       await client.mergeSnapshot(task.id, snapId);
       await onRefresh();
       onClose();

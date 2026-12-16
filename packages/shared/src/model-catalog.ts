@@ -183,6 +183,23 @@ export function normalizeCodexModelList(rawData: unknown): ModelCatalogEntry[] {
   return entries;
 }
 
+/** Only a unique variant can encode effort. Codex uses one ID for several efforts. */
+export function resolveModelEffort(
+  model: ModelCatalogEntry | null | undefined,
+  modelId?: string | null,
+  explicit?: string | null,
+): ModelEffortOption | undefined {
+  if (!model?.efforts.length) return undefined;
+  const requested = explicit?.trim().toLowerCase();
+  const selected = model.efforts.find(e => e.id.toLowerCase() === requested);
+  if (selected) return selected;
+  if (modelId && modelId !== model.id) {
+    const variants = model.efforts.filter(e => e.wireModelId === modelId);
+    if (variants.length === 1) return variants[0];
+  }
+  return model.efforts.find(e => e.id === model.defaultEffort) ?? model.efforts[0];
+}
+
 /**
  * Resolves a user's selected (modelId, reasoningEffort) against the executor's official model catalog
  * into concrete wire parameters for that adapter.
@@ -197,58 +214,18 @@ export function resolveWireModelAndEffort(input: {
   const requestedModel = input.modelId?.trim() || input.fallbackModelId?.trim() || null;
   const requestedEffort = input.reasoningEffort?.trim().toLowerCase() || null;
 
-  if (!requestedModel) {
-    const def = catalog.find((m) => m.isDefault) ?? catalog[0];
-    if (!def) return { wireModelId: null, wireEffort: requestedEffort };
-    if (def.efforts.length > 0) {
-      const eff =
-        (requestedEffort ? def.efforts.find((e) => e.id.toLowerCase() === requestedEffort) : null) ??
-        (def.defaultEffort ? def.efforts.find((e) => e.id === def.defaultEffort) : null) ??
-        def.efforts[0];
-      return {
-        wireModelId: eff.wireModelId ?? def.wireModelId ?? def.id,
-        wireEffort: eff.wireEffort ?? null,
-      };
-    }
-    return { wireModelId: def.wireModelId ?? def.id, wireEffort: null };
+  const model = requestedModel
+    ? catalog.find(m => m.id === requestedModel) ??
+      catalog.find(m => m.efforts.some(e => e.wireModelId === requestedModel))
+    : catalog.find(m => m.isDefault) ?? catalog[0];
+  if (model) {
+    const effort = resolveModelEffort(model, requestedModel, requestedEffort);
+    return {
+      wireModelId: effort?.wireModelId ?? model.wireModelId ?? model.id,
+      wireEffort: effort?.wireEffort ?? null,
+    };
   }
 
-  // 1. Exact base model match
-  const baseMatch = catalog.find((m) => m.id === requestedModel);
-  if (baseMatch) {
-    if (baseMatch.efforts.length > 0) {
-      const eff =
-        (requestedEffort ? baseMatch.efforts.find((e) => e.id.toLowerCase() === requestedEffort) : null) ??
-        (baseMatch.defaultEffort ? baseMatch.efforts.find((e) => e.id === baseMatch.defaultEffort) : null) ??
-        baseMatch.efforts[0];
-      return {
-        wireModelId: eff.wireModelId ?? baseMatch.wireModelId ?? baseMatch.id,
-        wireEffort: eff.wireEffort ?? null,
-      };
-    }
-    return { wireModelId: baseMatch.wireModelId ?? baseMatch.id, wireEffort: null };
-  }
-
-  // 2. Wire variant match (e.g. saved defaultModel is already `gemini-4-neon-low`, and user selected `high`)
-  for (const entry of catalog) {
-    const existingVariant = entry.efforts.find((e) => e.wireModelId === requestedModel);
-    if (existingVariant) {
-      if (requestedEffort) {
-        const overridden = entry.efforts.find((e) => e.id.toLowerCase() === requestedEffort);
-        if (overridden) {
-          return {
-            wireModelId: overridden.wireModelId ?? entry.wireModelId ?? entry.id,
-            wireEffort: overridden.wireEffort ?? null,
-          };
-        }
-      }
-      return {
-        wireModelId: existingVariant.wireModelId ?? requestedModel,
-        wireEffort: existingVariant.wireEffort ?? null,
-      };
-    }
-  }
-
-  // 3. Direct pass-through (e.g. custom OpenAI-compatible model or offline fallback)
+  // Direct pass-through (e.g. custom OpenAI-compatible model or offline fallback)
   return { wireModelId: requestedModel, wireEffort: requestedEffort };
 }

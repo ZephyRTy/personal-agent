@@ -1,5 +1,11 @@
 #!/usr/bin/env node
 // Isolated ACP brain. No filesystem or network tools.
+if (process.argv.includes("models")) {
+  for (const level of ["Low", "Medium", "High"]) {
+    console.log(`gemini-4-neon-${level.toLowerCase()}\tGemini 4 Neon (${level})`);
+  }
+  process.exit(0);
+}
 if (!process.argv.includes("acp")) process.exit(1);
 const send = message => console.log(JSON.stringify({jsonrpc:"2.0", ...message}));
 require("node:readline").createInterface({input:process.stdin}).on("line", line => {
