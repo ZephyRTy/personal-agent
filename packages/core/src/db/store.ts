@@ -1,6 +1,7 @@
 import {
   selectPermissionOption,
   type Approval,
+  type ApprovalPolicy,
   type Artifact,
   type AssistantMessageRecord,
   type CommandRouteResult,
@@ -37,7 +38,11 @@ function mapProject(r: Row): Project {
     defaultBranch: r.default_branch ?? null,
     scopePartition: r.scope_partition,
     defaultExecutorId: r.default_executor_id,
+    defaultModel: r.default_model ?? null,
+    defaultEffort: r.default_effort ?? null,
     defaultPermLevel: r.default_perm_level,
+    defaultApprovalPolicy: (r.default_approval_policy as ApprovalPolicy) ?? "on_request",
+    autoRouteEnabled: r.auto_route_enabled === undefined ? true : Boolean(r.auto_route_enabled),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -54,6 +59,8 @@ function mapTask(r: Row): Task {
     nextStep: r.next_step ?? null,
     status: r.status,
     permLevel: r.perm_level,
+    approvalPolicy: (r.approval_policy as ApprovalPolicy) ?? "on_request",
+    reasoningEffort: r.reasoning_effort ?? null,
     targetBranch: r.target_branch ?? null,
     baseCommit: r.base_commit ?? null,
     worktreeBranch: r.worktree_branch ?? null,
@@ -72,6 +79,7 @@ function mapRun(r: Row): Run {
     leaseVersion: Number(r.lease_version),
     executorId: r.executor_id,
     modelId: r.model_id ?? null,
+    reasoningEffort: r.reasoning_effort ?? null,
     externalSessionId: r.external_session_id ?? null,
     pid: r.pid !== null && r.pid !== undefined ? Number(r.pid) : null,
     stopState: r.stop_state,
@@ -262,17 +270,21 @@ export class HarnessStore {
   createProject(
     input: Omit<CreateProjectInput, "defaultPermLevel"> & {
       defaultPermLevel: PermissionLevel;
+      defaultApprovalPolicy?: ApprovalPolicy;
+      autoRouteEnabled?: boolean;
       isGitRepo: boolean;
       defaultBranch: string | null;
     }
   ): Project {
     const id = createId("prj");
     const ts = nowIso();
+    const defaultApprovalPolicy: ApprovalPolicy =
+      input.defaultApprovalPolicy ?? (input.isGitRepo ? "on_request" : "strict");
     this.db
       .prepare(
         `INSERT INTO projects
-          (id, name, root_path, is_git_repo, default_branch, scope_partition, default_executor_id, default_perm_level, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          (id, name, root_path, is_git_repo, default_branch, scope_partition, default_executor_id, default_model, default_effort, default_perm_level, default_approval_policy, auto_route_enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -282,7 +294,11 @@ export class HarnessStore {
         input.defaultBranch,
         input.scopePartition,
         input.defaultExecutorId,
+        input.defaultModel ?? null,
+        input.defaultEffort ?? null,
         input.defaultPermLevel,
+        defaultApprovalPolicy,
+        input.autoRouteEnabled === false ? 0 : 1,
         ts,
         ts
       );
@@ -316,7 +332,11 @@ export class HarnessStore {
     patch: {
       name?: string;
       defaultExecutorId?: string;
+      defaultModel?: string | null;
+      defaultEffort?: string | null;
       defaultPermLevel?: PermissionLevel;
+      defaultApprovalPolicy?: ApprovalPolicy;
+      autoRouteEnabled?: boolean;
       scopePartition?: "work" | "personal";
     }
   ): Project | null {
@@ -326,13 +346,23 @@ export class HarnessStore {
     this.db
       .prepare(
         `UPDATE projects
-         SET name = ?, default_executor_id = ?, default_perm_level = ?, scope_partition = ?, updated_at = ?
+         SET name = ?, default_executor_id = ?, default_model = ?, default_effort = ?, default_perm_level = ?, default_approval_policy = ?, auto_route_enabled = ?, scope_partition = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
         patch.name ?? current.name,
         patch.defaultExecutorId ?? current.defaultExecutorId,
+        patch.defaultModel !== undefined ? patch.defaultModel : (current.defaultModel ?? null),
+        patch.defaultEffort !== undefined ? patch.defaultEffort : (current.defaultEffort ?? null),
         patch.defaultPermLevel ?? current.defaultPermLevel,
+        patch.defaultApprovalPolicy ?? current.defaultApprovalPolicy,
+        patch.autoRouteEnabled !== undefined
+          ? patch.autoRouteEnabled
+            ? 1
+            : 0
+          : current.autoRouteEnabled
+            ? 1
+            : 0,
         patch.scopePartition ?? current.scopePartition,
         ts,
         id
@@ -349,6 +379,8 @@ export class HarnessStore {
     goal: string;
     constraints?: string[];
     permLevel?: PermissionLevel;
+    approvalPolicy?: ApprovalPolicy;
+    reasoningEffort?: string | null;
   }): { deduplicated: boolean; task: Task; event: HarnessEvent } {
     const result = this.database.transaction(() => {
       if (input.idempotencyKey) {
@@ -366,8 +398,8 @@ export class HarnessStore {
       this.db
         .prepare(
           `INSERT INTO tasks
-            (id, project_id, title, goal, constraints_json, completed_json, next_step, status, perm_level, lease_version, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, '[]', NULL, 'queued', ?, 0, ?, ?)`
+            (id, project_id, title, goal, constraints_json, completed_json, next_step, status, perm_level, approval_policy, reasoning_effort, lease_version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, '[]', NULL, 'queued', ?, ?, ?, 0, ?, ?)`
         )
         .run(
           id,
@@ -376,6 +408,8 @@ export class HarnessStore {
           input.goal,
           JSON.stringify(input.constraints ?? []),
           input.permLevel ?? "worktree_write",
+          input.approvalPolicy ?? "on_request",
+          input.reasoningEffort ?? null,
           ts,
           ts
         );
@@ -457,19 +491,29 @@ export class HarnessStore {
 
   updateTaskBrief(
     taskId: string,
-    patch: { constraints?: string[]; completedItems?: string[]; nextStep?: string | null }
+    patch: {
+      constraints?: string[];
+      completedItems?: string[];
+      nextStep?: string | null;
+      approvalPolicy?: ApprovalPolicy;
+      reasoningEffort?: string | null;
+    }
   ): Task {
     const current = this.getTask(taskId);
     if (!current) throw new Error(`Task not found: ${taskId}`);
     const ts = nowIso();
     this.db
       .prepare(
-        `UPDATE tasks SET constraints_json = ?, completed_json = ?, next_step = ?, updated_at = ? WHERE id = ?`
+        `UPDATE tasks
+         SET constraints_json = ?, completed_json = ?, next_step = ?, approval_policy = ?, reasoning_effort = ?, updated_at = ?
+         WHERE id = ?`
       )
       .run(
         JSON.stringify(patch.constraints ?? current.constraints),
         JSON.stringify(patch.completedItems ?? current.completedItems),
         patch.nextStep !== undefined ? patch.nextStep : current.nextStep,
+        patch.approvalPolicy ?? current.approvalPolicy,
+        patch.reasoningEffort !== undefined ? patch.reasoningEffort : (current.reasoningEffort ?? null),
         ts,
         taskId
       );
@@ -567,7 +611,12 @@ export class HarnessStore {
 
   startRun(
     taskId: string,
-    input: { executorId: string; modelId?: string | null; logFilePath?: string | null }
+    input: {
+      executorId: string;
+      modelId?: string | null;
+      reasoningEffort?: string | null;
+      logFilePath?: string | null;
+    }
   ): { task: Task; run: Run; event: HarnessEvent } {
     const res = this.database.transaction(() => {
       const task = this.getTask(taskId);
@@ -590,10 +639,19 @@ export class HarnessStore {
       this.db
         .prepare(
           `INSERT INTO runs
-            (id, task_id, lease_version, executor_id, model_id, stop_state, log_file_path, started_at)
-           VALUES (?, ?, ?, ?, ?, 'running', ?, ?)`
+            (id, task_id, lease_version, executor_id, model_id, reasoning_effort, stop_state, log_file_path, started_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)`
         )
-        .run(runId, taskId, nextLease, input.executorId, input.modelId ?? null, input.logFilePath ?? null, ts);
+        .run(
+          runId,
+          taskId,
+          nextLease,
+          input.executorId,
+          input.modelId ?? null,
+          input.reasoningEffort ?? null,
+          input.logFilePath ?? null,
+          ts
+        );
 
       this.db
         .prepare(
@@ -608,6 +666,7 @@ export class HarnessStore {
         payload: {
           executorId: input.executorId,
           modelId: input.modelId ?? null,
+          reasoningEffort: input.reasoningEffort ?? null,
           leaseVersion: nextLease,
         },
       });
@@ -916,7 +975,12 @@ export class HarnessStore {
         outcome = selectPermissionOption(approval.options, input.decision);
         if (outcome.outcome === "selected") {
           selectedOptionId = outcome.optionId;
-          status = input.decision === "allow_once" ? "approved_once" : "rejected";
+          status =
+            input.decision === "allow_for_task"
+              ? "approved_for_task"
+              : input.decision === "allow_once"
+                ? "approved_once"
+                : "rejected";
         } else {
           status = "cancelled_fail_closed";
           rejectReason = outcome.reason;
@@ -948,6 +1012,65 @@ export class HarnessStore {
         },
       });
       return { approval: this.getApproval(approvalId)!, outcome, event: ev };
+    });
+    this.emit(res.event);
+    return res;
+  }
+
+  recordAutoResolvedApproval(input: {
+    taskId: string;
+    runId: string;
+    externalRequestId: string;
+    toolName: string;
+    toolSummary: string;
+    toolArgs: Record<string, unknown>;
+    options: PermissionOption[];
+    status: "auto_approved_by_policy" | "rejected" | "cancelled_fail_closed";
+    selectedOptionId: string | null;
+    reason: string;
+    matchedRule?: string;
+  }): { approval: Approval; event: HarnessEvent } {
+    const res = this.database.transaction(() => {
+      const id = createId("apr");
+      const ts = nowIso();
+      this.db
+        .prepare(
+          `INSERT INTO approvals
+            (id, task_id, run_id, external_request_id, tool_name, tool_summary, tool_args_json, options_json, status, selected_option_id, reject_reason, created_at, resolved_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          input.taskId,
+          input.runId,
+          input.externalRequestId,
+          input.toolName,
+          input.toolSummary,
+          JSON.stringify(input.toolArgs),
+          JSON.stringify(input.options),
+          input.status,
+          input.selectedOptionId,
+          input.reason,
+          ts,
+          ts
+        );
+
+      const ev = this.appendEvent({
+        taskId: input.taskId,
+        runId: input.runId,
+        eventType: "approval_resolved",
+        payload: {
+          approvalId: id,
+          toolName: input.toolName,
+          toolSummary: input.toolSummary,
+          status: input.status,
+          selectedOptionId: input.selectedOptionId,
+          reason: input.reason,
+          matchedRule: input.matchedRule ?? null,
+          automated: true,
+        },
+      });
+      return { approval: this.getApproval(id)!, event: ev };
     });
     this.emit(res.event);
     return res;
@@ -1262,6 +1385,7 @@ export class HarnessStore {
     text: string;
     executorId?: string;
     modelId?: string;
+    reasoningEffort?: string;
     permLevelOverride?: PermissionLevel;
   }): {
     id: string;
@@ -1269,6 +1393,7 @@ export class HarnessStore {
     text: string;
     executorId?: string;
     modelId?: string;
+    reasoningEffort?: string;
     permLevelOverride?: PermissionLevel;
     createdAt: string;
   } {
@@ -1277,8 +1402,8 @@ export class HarnessStore {
     this.db
       .prepare(
         `INSERT INTO queued_supplements
-          (id, task_id, text, executor_id, model_id, perm_level_override, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`
+          (id, task_id, text, executor_id, model_id, reasoning_effort, perm_level_override, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
       )
       .run(
         id,
@@ -1286,6 +1411,7 @@ export class HarnessStore {
         input.text,
         input.executorId ?? null,
         input.modelId ?? null,
+        input.reasoningEffort ?? null,
         input.permLevelOverride ?? null,
         createdAt
       );
@@ -1295,6 +1421,7 @@ export class HarnessStore {
       text: input.text,
       executorId: input.executorId,
       modelId: input.modelId,
+      reasoningEffort: input.reasoningEffort,
       permLevelOverride: input.permLevelOverride,
       createdAt,
     };
@@ -1305,6 +1432,7 @@ export class HarnessStore {
     text: string;
     executorId?: string;
     modelId?: string;
+    reasoningEffort?: string;
     permLevelOverride?: PermissionLevel;
     createdAt: string;
   }> {
@@ -1318,6 +1446,7 @@ export class HarnessStore {
       text: String(r.text),
       executorId: (r.executor_id as string | null) ?? undefined,
       modelId: (r.model_id as string | null) ?? undefined,
+      reasoningEffort: (r.reasoning_effort as string | null) ?? undefined,
       permLevelOverride: (r.perm_level_override as PermissionLevel | null) ?? undefined,
       createdAt: String(r.created_at),
     }));
@@ -1328,6 +1457,7 @@ export class HarnessStore {
     text: string;
     executorId?: string;
     modelId?: string;
+    reasoningEffort?: string;
     permLevelOverride?: PermissionLevel;
     createdAt: string;
   }> {

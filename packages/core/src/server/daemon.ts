@@ -14,6 +14,7 @@ import {
   ResolveApprovalInputSchema,
   SubmitCommandInputSchema,
   UpdateProjectInputSchema,
+  UpdateTaskPolicyInputSchema,
   VerifyTaskInputSchema,
   type WsServerMessage,
 } from "@personal-agent/shared";
@@ -290,6 +291,12 @@ export class CoreDaemonServer {
         sendJson(res, 200, { executors: this.runtime.store.listExecutorConfigs() });
         return;
       }
+      const refreshModels = path.match(/^\/api\/executors\/([^/]+)\/models\/refresh$/);
+      if (method === "POST" && refreshModels) {
+        const out = await this.runtime.refreshExecutorModels(refreshModels[1]);
+        sendJson(res, 200, out);
+        return;
+      }
       const healthExec = path.match(/^\/api\/executors\/([^/]+)\/health$/);
       if (method === "POST" && healthExec) {
         const adapter = this.runtime.registry.get(healthExec[1]);
@@ -391,6 +398,13 @@ export class CoreDaemonServer {
       // Tasks
       if (method === "GET" && path === "/api/tasks") {
         sendJson(res, 200, { tasks: this.runtime.store.listTasks() });
+        return;
+      }
+      const taskPolicy = path.match(/^\/api\/tasks\/([^/]+)\/policy$/);
+      if (method === "PATCH" && taskPolicy) {
+        const body = UpdateTaskPolicyInputSchema.parse(await readJsonBody(req));
+        const task = this.runtime.updateTaskApprovalPolicy(taskPolicy[1], body.approvalPolicy);
+        sendJson(res, 200, { task });
         return;
       }
       const taskUndelivered = path.match(/^\/api\/tasks\/([^/]+)\/undelivered$/);

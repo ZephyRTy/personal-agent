@@ -1,0 +1,304 @@
+import type { ApprovalPolicy, PermissionLevel } from "./schemas.ts";
+
+function normalizePosixPath(input: string): string {
+  const isAbs = input.startsWith("/");
+  const parts = input.replace(/\\/g, "/").split("/");
+  const stack: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (!isAbs) {
+        stack.push("..");
+      }
+    } else {
+      stack.push(part);
+    }
+  }
+  return (isAbs ? "/" : "") + stack.join("/");
+}
+
+export interface ApprovalEvaluationInput {
+  policy: ApprovalPolicy;
+  permLevel: PermissionLevel;
+  isGitRepo: boolean;
+  worktreePath?: string | null;
+  toolName: string;
+  toolSummary: string;
+  toolArgs: Record<string, unknown>;
+  taskAllowPatterns?: Set<string>;
+}
+
+export interface ApprovalEvaluationResult {
+  decision: "auto_allow" | "require_user" | "auto_deny";
+  reason: string;
+  matchedRule?: string;
+  /** Stable key used when user clicks "allow_for_task" so similar safe calls match within this task only */
+  patternKey: string;
+}
+
+const WRITE_TOOL_NAME_PATTERN =
+  /(write|edit|patch|apply|create_file|delete_file|remove_file|rename|move|mkdir|file_change|filechange)/i;
+
+const READ_ONLY_TOOL_NAME_PATTERN =
+  /^(read|read_file|view_file|list_dir|find|grep|search|glob|ls|cat|head|tail|stat|inspect)/i;
+
+const SHELL_TOOL_NAME_PATTERN =
+  /(shell|bash|zsh|exec|command|terminal|run_command|commandexecution)/i;
+
+/**
+ * Hard high-risk command blacklist (intercepted even in `auto_workspace`).
+ * Never auto-approves destructive, remote-mutating, privilege-escalating, or out-of-workspace operations.
+ */
+const HIGH_RISK_COMMAND_RULES: Array<{ rule: string; pattern: RegExp }> = [
+  { rule: "git_push", pattern: /\bgit\s+(?:-[^\s]+\s+)*push\b/i },
+  { rule: "git_force_reset", pattern: /\bgit\s+(?:-[^\s]+\s+)*(?:reset\s+--hard|clean\s+-[^\s]*f[^\s]*d|branch\s+-D\s+(?:main|master)\b)/i },
+  { rule: "privilege_escalation", pattern: /(?:^|[;&|]\s*)(?:sudo|su|doas)\b/i },
+  { rule: "destructive_rm", pattern: /\brm\s+[^\n]*-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r)\b[^\n]*(?:\s+\/(?:\s|$|\*)|\s+~(?:\/|\s|$)|\s+\.\.(?:\/|\s|$))/i },
+  { rule: "disk_or_system_mutation", pattern: /\b(?:mkfs|dd\s+if=|fdisk|diskutil\s+erase|shutdown|reboot|launchctl|killall)\b/i },
+  { rule: "package_publish", pattern: /\b(?:npm|pnpm|yarn)\s+publish\b/i },
+  { rule: "global_package_install", pattern: /\b(?:npm|pnpm)\s+(?:i|install|add)\s+(?:[^\n]*\s)?(?:-g|--global)\b|\bbrew\s+(?:install|uninstall|upgrade)\b/i },
+  { rule: "remote_network_write", pattern: /\b(?:curl|wget)\b[^\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--request\s*(?:POST|PUT|PATCH|DELETE)|-d\s|--data|--upload-file|\|\s*(?:sh|bash|zsh)\b)/i },
+  { rule: "sensitive_system_path", pattern: /(?:~\/\.ssh|~\/\.aws|~\/\.gnupg|\/etc\/|\/System\/|\/Library\/Launch)/i },
+];
+
+const READ_ONLY_SHELL_SAFE_PREFIX =
+  /^(?:ls|pwd|cat|head|tail|wc|rg|grep|find|which|echo|git\s+(?:status|diff|log|show|branch|rev-parse))\b/i;
+
+const SHELL_WRITE_METACHARS = /(?:>>?|<<|\btee\b|\bsed\s+-i\b|\bmv\b|\bcp\b|\brm\b|\bmkdir\b|\btouch\b|\bchmod\b|\bchown\b|\bgit\s+(?:add|commit|checkout|switch|reset|merge|rebase|push|pull)\b)/i;
+
+/**
+ * Enforces safety ceilings on approvalPolicy:
+ * - Non-Git directories cannot use `auto_workspace` or `full_auto` (capped at `on_request`).
+ * - Read-only tasks never gain write privileges regardless of policy.
+ */
+export function resolveEffectiveApprovalPolicy(input: {
+  requested?: ApprovalPolicy | null;
+  taskPolicy?: ApprovalPolicy | null;
+  projectPolicy?: ApprovalPolicy | null;
+  globalPolicy?: ApprovalPolicy | null;
+  isGitRepo: boolean;
+}): ApprovalPolicy {
+  const chosen =
+    input.requested ?? input.taskPolicy ?? input.projectPolicy ?? input.globalPolicy ?? "on_request";
+  if (!input.isGitRepo && (chosen === "auto_workspace" || chosen === "full_auto")) {
+    return "on_request";
+  }
+  return chosen;
+}
+
+function extractCommandString(toolSummary: string, toolArgs: Record<string, unknown>): string {
+  const direct =
+    (typeof toolArgs.command === "string" && toolArgs.command) ||
+    (typeof toolArgs.cmd === "string" && toolArgs.cmd) ||
+    (Array.isArray(toolArgs.argv) ? toolArgs.argv.map(String).join(" ") : "") ||
+    (typeof toolArgs.commandLine === "string" && toolArgs.commandLine) ||
+    "";
+  return (direct || toolSummary || "").trim();
+}
+
+function extractCandidatePaths(toolArgs: Record<string, unknown>): string[] {
+  const paths: string[] = [];
+  for (const key of ["path", "filePath", "file_path", "targetPath", "cwd", "grantRoot", "dir", "directory"]) {
+    const val = toolArgs[key];
+    if (typeof val === "string" && val.trim()) paths.push(val.trim());
+  }
+  if (Array.isArray(toolArgs.paths)) {
+    for (const p of toolArgs.paths) {
+      if (typeof p === "string" && p.trim()) paths.push(p.trim());
+    }
+  }
+  return paths;
+}
+
+function isPathOutsideWorkspace(candidatePath: string, worktreePath: string): boolean {
+  const cleanRoot = normalizePosixPath(worktreePath).replace(/\/+$/, "");
+  const cleanCandidate = candidatePath.startsWith("/")
+    ? normalizePosixPath(candidatePath)
+    : normalizePosixPath(`${cleanRoot}/${candidatePath}`);
+  if (cleanCandidate === cleanRoot) return false;
+  return !cleanCandidate.startsWith(`${cleanRoot}/`);
+}
+
+export function buildApprovalPatternKey(
+  toolName: string,
+  toolSummary: string,
+  toolArgs: Record<string, unknown>
+): string {
+  const normalizedTool = toolName.trim().toLowerCase() || "tool";
+  if (SHELL_TOOL_NAME_PATTERN.test(normalizedTool)) {
+    const cmd = extractCommandString(toolSummary, toolArgs);
+    const tokens = cmd.split(/\s+/).filter(Boolean);
+    const prefix = tokens.slice(0, Math.min(2, tokens.length)).join(" ").toLowerCase();
+    return prefix ? `cmd:${prefix}` : `tool:${normalizedTool}`;
+  }
+  return `tool:${normalizedTool}`;
+}
+
+export function matchHighRiskBlacklist(
+  toolName: string,
+  toolSummary: string,
+  toolArgs: Record<string, unknown>,
+  worktreePath?: string | null
+): { hit: boolean; rule?: string; reason?: string } {
+  const cmd = extractCommandString(toolSummary, toolArgs);
+
+  // 1. Check explicit path arguments escaping the task workspace
+  if (worktreePath) {
+    for (const p of extractCandidatePaths(toolArgs)) {
+      if (isPathOutsideWorkspace(p, worktreePath)) {
+        return {
+          hit: true,
+          rule: "outside_workspace_path",
+          reason: `目标路径超出任务工作区范围（${p}）`,
+        };
+      }
+    }
+  }
+
+  // 2. Check high-risk command patterns
+  const haystack = `${toolName} ${cmd}`.trim();
+  for (const item of HIGH_RISK_COMMAND_RULES) {
+    if (item.pattern.test(haystack)) {
+      return {
+        hit: true,
+        rule: item.rule,
+        reason: `命中高危命令拦截规则（${item.rule}）`,
+      };
+    }
+  }
+
+  // 3. Detect explicit out-of-workspace absolute path in shell command
+  if (worktreePath && SHELL_TOOL_NAME_PATTERN.test(toolName)) {
+    const absPaths = cmd.match(/(?:^|\s)(\/(?:Users|etc|var|opt|System|Library|root|home)\/[^\s'"]+)/g) ?? [];
+    for (const rawMatch of absPaths) {
+      const candidate = rawMatch.trim();
+      if (isPathOutsideWorkspace(candidate, worktreePath)) {
+        return {
+          hit: true,
+          rule: "outside_workspace_command_path",
+          reason: `命令涉及任务工作区外路径（${candidate}）`,
+        };
+      }
+    }
+  }
+
+  return { hit: false };
+}
+
+/**
+ * Evaluates an incoming tool permission request against:
+ * 1) read_only ceiling (always fail-closed for writes),
+ * 2) hard high-risk blacklist (always intercepts),
+ * 3) per-task "allow_for_task" pattern ledger,
+ * 4) active approvalPolicy (`strict` | `on_request` | `auto_workspace` | `full_auto`).
+ */
+export function evaluateApprovalByPolicy(input: ApprovalEvaluationInput): ApprovalEvaluationResult {
+  const patternKey = buildApprovalPatternKey(input.toolName, input.toolSummary, input.toolArgs);
+  const isWriteTool = WRITE_TOOL_NAME_PATTERN.test(input.toolName);
+  const isShellTool = SHELL_TOOL_NAME_PATTERN.test(input.toolName);
+  const isReadOnlyTool = READ_ONLY_TOOL_NAME_PATTERN.test(input.toolName) && !isWriteTool && !isShellTool;
+  const cmd = extractCommandString(input.toolSummary, input.toolArgs);
+
+  // Layer 1: B03 read_only ceiling — never allow file edits or mutating shell commands
+  if (input.permLevel === "read_only") {
+    if (isWriteTool) {
+      return {
+        decision: "auto_deny",
+        reason: "当前任务为只读模式，已自动拒绝文件写入操作",
+        matchedRule: "read_only_write_blocked",
+        patternKey,
+      };
+    }
+    if (isShellTool && (!READ_ONLY_SHELL_SAFE_PREFIX.test(cmd) || SHELL_WRITE_METACHARS.test(cmd))) {
+      return {
+        decision: "auto_deny",
+        reason: "当前任务为只读模式，已自动拒绝可能产生写入副作用的命令",
+        matchedRule: "read_only_shell_blocked",
+        patternKey,
+      };
+    }
+  }
+
+  // Layer 2: Hard high-risk blacklist — ALWAYS requires explicit human confirmation
+  const blacklist = matchHighRiskBlacklist(input.toolName, input.toolSummary, input.toolArgs, input.worktreePath);
+  if (blacklist.hit) {
+    return {
+      decision: "require_user",
+      reason: blacklist.reason ?? "命中高危操作黑名单，需要你人工确认",
+      matchedRule: blacklist.rule,
+      patternKey,
+    };
+  }
+
+  // Layer 3: Task-scoped "allow_for_task" previously approved by the user
+  if (input.taskAllowPatterns?.has(patternKey)) {
+    return {
+      decision: "auto_allow",
+      reason: `已按本任务同类放行规则自动通过（${patternKey}）`,
+      matchedRule: "task_allow_pattern",
+      patternKey,
+    };
+  }
+
+  // Layer 4: Effective approval policy (respect non-Git ceiling)
+  const effectivePolicy = resolveEffectiveApprovalPolicy({
+    requested: input.policy,
+    isGitRepo: input.isGitRepo,
+  });
+
+  if (effectivePolicy === "strict") {
+    if (isReadOnlyTool) {
+      return {
+        decision: "auto_allow",
+        reason: "只读工具调用自动通过",
+        matchedRule: "read_only_tool",
+        patternKey,
+      };
+    }
+    return {
+      decision: "require_user",
+      reason: "每步确认模式：写文件与命令执行均需确认",
+      matchedRule: "policy_strict",
+      patternKey,
+    };
+  }
+
+  if (effectivePolicy === "on_request") {
+    if (isReadOnlyTool) {
+      return {
+        decision: "auto_allow",
+        reason: "只读工具调用自动通过",
+        matchedRule: "read_only_tool",
+        patternKey,
+      };
+    }
+    if (isWriteTool && input.isGitRepo && input.worktreePath) {
+      return {
+        decision: "auto_allow",
+        reason: "高风险确认模式：独立 Worktree 内文件编辑自动通过",
+        matchedRule: "on_request_worktree_edit",
+        patternKey,
+      };
+    }
+    return {
+      decision: "require_user",
+      reason: "高风险确认模式：命令执行或敏感操作需你确认",
+      matchedRule: "policy_on_request",
+      patternKey,
+    };
+  }
+
+  // `auto_workspace` (or `full_auto` if any callback still reaches Harness):
+  // Blacklist already passed above -> auto-approve safe workspace operations with full audit record
+  return {
+    decision: "auto_allow",
+    reason:
+      effectivePolicy === "full_auto"
+        ? "完全自动模式：隔离沙箱内安全操作自动通过"
+        : "隔离区自动模式：未命中高危黑名单，工作区内操作自动通过",
+    matchedRule: effectivePolicy === "full_auto" ? "policy_full_auto" : "policy_auto_workspace",
+    patternKey,
+  };
+}

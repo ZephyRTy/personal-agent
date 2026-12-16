@@ -2,12 +2,21 @@ import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  buildApprovalPatternKey,
   classifyVerifyCommand,
   detectExecutorDirective,
+  evaluateApprovalByPolicy,
   narrowPermissionLevel,
+  resolveEffectiveApprovalPolicy,
+  resolveWireModelAndEffort,
+  selectPermissionOption,
   type AppendTaskInput,
   type Approval,
+  type ApprovalPolicy,
   type CreateProjectInput,
+  type ExecutorConfig,
+  type ExecutorModelCatalog,
+  type ModelCatalogEntry,
   type PermissionDecision,
   type PermissionLevel,
   type PermissionOutcome,
@@ -74,6 +83,7 @@ export interface QueuedSupplement {
   text: string;
   executorId?: string;
   modelId?: string;
+  reasoningEffort?: string;
   permLevelOverride?: PermissionLevel;
   createdAt: string;
 }
@@ -96,6 +106,7 @@ export class TaskRuntimeEngine {
   public readonly scratchReadOnlyDir: string;
 
   private activeRuns = new Map<string, ActiveRunContext>(); // keyed by taskId (covers both starting & running)
+  private taskAllowPatterns = new Map<string, Set<string>>(); // task-scoped "allow_for_task" patterns (never leak across tasks or restarts)
   private streamListeners = new Set<StreamDeltaListener>();
 
   constructor(opts: TaskRuntimeOptions) {
@@ -172,16 +183,87 @@ export class TaskRuntimeEngine {
     // U03: Non-Git directories cannot use worktree isolation, so default to read_only unless explicitly opted in
     const resolvedDefaultPerm: PermissionLevel =
       input.defaultPermLevel ?? (gitInfo.isGitRepo ? "worktree_write" : "read_only");
+    const resolvedApprovalPolicy = resolveEffectiveApprovalPolicy({
+      requested: input.defaultApprovalPolicy ?? (gitInfo.isGitRepo ? "on_request" : "strict"),
+      isGitRepo: gitInfo.isGitRepo,
+    });
     return this.store.createProject({
       ...input,
       defaultPermLevel: resolvedDefaultPerm,
+      defaultApprovalPolicy: resolvedApprovalPolicy,
       isGitRepo: gitInfo.isGitRepo,
       defaultBranch: gitInfo.defaultBranch,
     });
   }
 
   updateProject(projectId: string, patch: UpdateProjectInput): Project | null {
+    const current = this.store.getProject(projectId);
+    if (!current) return null;
+    if (patch.defaultApprovalPolicy && !current.isGitRepo) {
+      if (patch.defaultApprovalPolicy === "auto_workspace" || patch.defaultApprovalPolicy === "full_auto") {
+        throw new Error(
+          `普通目录「${current.name}」（非 Git 仓库）没有独立分支隔离，禁止启用「隔离区自动」或「完全跳过审批」。`
+        );
+      }
+    }
     return this.store.updateProject(projectId, patch);
+  }
+
+  updateTaskApprovalPolicy(taskId: string, policy: ApprovalPolicy): Task {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    const isGitRepo = Boolean(project?.isGitRepo);
+    if (!isGitRepo && (policy === "auto_workspace" || policy === "full_auto")) {
+      throw new Error("非 Git 普通目录无独立工作区隔离，最高仅支持「高风险确认」或「每步确认」。");
+    }
+    const updated = this.store.updateTaskBrief(taskId, { approvalPolicy: policy });
+    this.store.appendEvent({
+      taskId,
+      runId: task.activeRunId,
+      eventType: "task_state_changed",
+      payload: {
+        reason: "approval_policy_changed",
+        fromPolicy: task.approvalPolicy,
+        toPolicy: policy,
+      },
+    });
+    return updated;
+  }
+
+  async refreshExecutorModels(executorId: string): Promise<{
+    executor: ExecutorConfig;
+    catalog: ExecutorModelCatalog;
+  }> {
+    const adapter = this.registry.get(executorId);
+    if (!adapter) throw new Error(`Unknown executor: ${executorId}`);
+    const current = this.store.getExecutorConfig(executorId);
+    if (!current) throw new Error(`Executor config not found: ${executorId}`);
+
+    const fetched = adapter.fetchModels
+      ? await adapter.fetchModels()
+      : { source: "fallback" as const, models: [] as ModelCatalogEntry[] };
+
+    const catalog: ExecutorModelCatalog = {
+      executorId,
+      source: fetched.source,
+      fetchedAt: new Date().toISOString(),
+      models: fetched.models,
+    };
+
+    const updated = this.store.upsertExecutorConfig({
+      executorId: current.executorId,
+      displayName: current.displayName,
+      enabled: current.enabled,
+      maxConcurrency: current.maxConcurrency,
+      defaultModel: current.defaultModel,
+      config: {
+        ...current.config,
+        modelCatalog: catalog,
+      },
+      capabilities: adapter.capabilities,
+    });
+    return { executor: updated, catalog };
   }
 
   // ---------- Task Creation & Dispatch ----------
@@ -194,13 +276,20 @@ export class TaskRuntimeEngine {
     constraints?: string[];
     executorId?: string;
     modelId?: string | null;
+    reasoningEffort?: string | null;
     permLevel?: PermissionLevel;
+    approvalPolicy?: ApprovalPolicy;
     autoStart?: boolean;
   }): Promise<{ deduplicated: boolean; task: Task; run: Run | null }> {
     const project = input.projectId ? this.store.getProject(input.projectId) : null;
     const permLevel =
       input.permLevel ?? project?.defaultPermLevel ?? (project?.isGitRepo ? "worktree_write" : "read_only");
     const executorId = input.executorId ?? project?.defaultExecutorId ?? "agy-acp";
+    const approvalPolicy = resolveEffectiveApprovalPolicy({
+      requested: input.approvalPolicy,
+      projectPolicy: project?.defaultApprovalPolicy ?? null,
+      isGitRepo: Boolean(project?.isGitRepo),
+    });
 
     const created = this.store.createTaskWithEvent({
       idempotencyKey: input.idempotencyKey,
@@ -209,6 +298,8 @@ export class TaskRuntimeEngine {
       goal: input.goal,
       constraints: input.constraints,
       permLevel,
+      approvalPolicy,
+      reasoningEffort: input.reasoningEffort ?? project?.defaultEffort ?? null,
     });
 
     if (created.deduplicated) {
@@ -230,7 +321,9 @@ export class TaskRuntimeEngine {
 
     const run = await this.dispatchRun(task.id, {
       executorId,
-      modelId: input.modelId,
+      modelId: input.modelId ?? project?.defaultModel ?? undefined,
+      reasoningEffort: input.reasoningEffort ?? project?.defaultEffort ?? undefined,
+      approvalPolicy,
       prompt: this.buildInitialPrompt(task),
     });
 
@@ -254,9 +347,11 @@ export class TaskRuntimeEngine {
     opts: {
       executorId: string;
       modelId?: string | null;
+      reasoningEffort?: string | null;
       prompt: string;
       resumeSessionId?: string | null;
       permLevelOverride?: PermissionLevel;
+      approvalPolicy?: ApprovalPolicy;
     }
   ): Promise<Run> {
     const task = this.store.getTask(taskId);
@@ -328,9 +423,27 @@ export class TaskRuntimeEngine {
     const cwd = task.worktreePath ?? project?.rootPath ?? this.scratchReadOnlyDir;
     const logFilePath = join(this.logsDir, `${taskId}-${Date.now()}.log`);
 
+    const savedCatalog = (execCfg?.config?.modelCatalog as ExecutorModelCatalog | undefined)?.models ?? [];
+    const configuredDefaultEffort =
+      typeof execCfg?.config?.defaultEffort === "string" ? execCfg.config.defaultEffort : null;
+    const requestedEffort = opts.reasoningEffort ?? task.reasoningEffort ?? configuredDefaultEffort;
+    const resolvedWire = resolveWireModelAndEffort({
+      catalog: savedCatalog,
+      modelId: opts.modelId ?? null,
+      reasoningEffort: requestedEffort,
+      fallbackModelId: execCfg?.defaultModel ?? adapter.defaultModel,
+    });
+    const effectiveApprovalPolicy = resolveEffectiveApprovalPolicy({
+      requested: opts.approvalPolicy,
+      taskPolicy: task.approvalPolicy,
+      projectPolicy: project?.defaultApprovalPolicy ?? null,
+      isGitRepo: Boolean(project?.isGitRepo),
+    });
+
     const started = this.store.startRun(taskId, {
       executorId: adapter.id,
-      modelId: opts.modelId ?? execCfg?.defaultModel ?? adapter.defaultModel,
+      modelId: resolvedWire.wireModelId,
+      reasoningEffort: resolvedWire.wireEffort ?? requestedEffort,
       logFilePath,
     });
     const run = started.run;
@@ -364,8 +477,10 @@ export class TaskRuntimeEngine {
         runId: run.id,
         cwd,
         prompt: opts.prompt,
-        modelId: run.modelId,
+        modelId: resolvedWire.wireModelId,
+        reasoningEffort: resolvedWire.wireEffort ?? requestedEffort,
         permLevel: effectivePermLevel,
+        approvalPolicy: effectiveApprovalPolicy,
         resumeSessionId: opts.resumeSessionId,
         logFilePath,
         onRuntimeInfo: (info) => {
@@ -397,6 +512,59 @@ export class TaskRuntimeEngine {
           if (ctx.stopRequested) {
             return { outcome: "cancelled", reason: `task_${ctx.stopNextStatus ?? "cancelled"}` };
           }
+          // Read live task approvalPolicy so mid-task policy toggles take effect immediately
+          const liveTask = this.store.getTask(taskId);
+          const livePolicy = resolveEffectiveApprovalPolicy({
+            requested: liveTask?.approvalPolicy ?? effectiveApprovalPolicy,
+            isGitRepo: Boolean(project?.isGitRepo),
+          });
+          const evalRes = evaluateApprovalByPolicy({
+            policy: livePolicy,
+            permLevel: effectivePermLevel,
+            isGitRepo: Boolean(project?.isGitRepo),
+            worktreePath: liveTask?.worktreePath ?? project?.rootPath ?? null,
+            toolName: payload.toolName,
+            toolSummary: payload.toolSummary,
+            toolArgs: payload.toolArgs,
+            taskAllowPatterns: this.taskAllowPatterns.get(taskId),
+          });
+
+          if (evalRes.decision === "auto_allow") {
+            const wireOutcome = selectPermissionOption(payload.options, "allow_once");
+            this.store.recordAutoResolvedApproval({
+              taskId,
+              runId: run.id,
+              externalRequestId: payload.externalRequestId,
+              toolName: payload.toolName,
+              toolSummary: payload.toolSummary,
+              toolArgs: payload.toolArgs,
+              options: payload.options,
+              status: wireOutcome.outcome === "selected" ? "auto_approved_by_policy" : "cancelled_fail_closed",
+              selectedOptionId: wireOutcome.outcome === "selected" ? wireOutcome.optionId : null,
+              reason: wireOutcome.outcome === "selected" ? evalRes.reason : wireOutcome.reason,
+              matchedRule: evalRes.matchedRule,
+            });
+            return wireOutcome;
+          }
+
+          if (evalRes.decision === "auto_deny") {
+            const wireOutcome = selectPermissionOption(payload.options, "reject_once");
+            this.store.recordAutoResolvedApproval({
+              taskId,
+              runId: run.id,
+              externalRequestId: payload.externalRequestId,
+              toolName: payload.toolName,
+              toolSummary: payload.toolSummary,
+              toolArgs: payload.toolArgs,
+              options: payload.options,
+              status: wireOutcome.outcome === "selected" ? "rejected" : "cancelled_fail_closed",
+              selectedOptionId: wireOutcome.outcome === "selected" ? wireOutcome.optionId : null,
+              reason: evalRes.reason,
+              matchedRule: evalRes.matchedRule,
+            });
+            return wireOutcome;
+          }
+
           const { approval } = this.store.createApproval({
             taskId,
             runId: run.id,
@@ -545,6 +713,20 @@ export class TaskRuntimeEngine {
     input: { runId: string; decision: PermissionDecision; reason?: string }
   ): { approval: Approval; outcome: PermissionOutcome } {
     const resolved = this.store.resolveApproval(approvalId, input);
+    // Record task-scoped "allow_for_task" pattern strictly within this task's in-memory set
+    if (input.decision === "allow_for_task" && resolved.approval.status === "approved_for_task") {
+      const key = buildApprovalPatternKey(
+        resolved.approval.toolName,
+        resolved.approval.toolSummary,
+        resolved.approval.toolArgs
+      );
+      let set = this.taskAllowPatterns.get(resolved.approval.taskId);
+      if (!set) {
+        set = new Set<string>();
+        this.taskAllowPatterns.set(resolved.approval.taskId, set);
+      }
+      set.add(key);
+    }
     const ctx = this.activeRuns.get(resolved.approval.taskId);
     if (ctx && ctx.runId === resolved.approval.runId) {
       const waiter = ctx.pendingApprovalResolvers.get(approvalId);
@@ -658,6 +840,7 @@ export class TaskRuntimeEngine {
   }
 
   async cancelTask(taskId: string, reason = "user_cancelled"): Promise<StopEvidence | null> {
+    this.taskAllowPatterns.delete(taskId);
     this.store.supersedePendingSupplements(taskId);
     return this.stopActiveRun(taskId, "cancelled", reason);
   }
@@ -706,12 +889,20 @@ export class TaskRuntimeEngine {
       executorId: executorId ?? null,
     });
 
+    if (opts.approvalPolicy) {
+      this.updateTaskApprovalPolicy(taskId, opts.approvalPolicy);
+    }
+    if (opts.reasoningEffort !== undefined) {
+      this.store.updateTaskBrief(taskId, { reasoningEffort: opts.reasoningEffort });
+    }
+
     if (shouldQueue) {
       this.store.enqueueSupplement({
         taskId,
         text: opts.text,
         executorId,
         modelId: opts.modelId,
+        reasoningEffort: opts.reasoningEffort,
         permLevelOverride: effectivePermOverride,
       });
       const refreshed = this.store.getTask(taskId)!;
@@ -731,8 +922,10 @@ export class TaskRuntimeEngine {
     const run = await this.handoffOrResumeTask(taskId, {
       executorId,
       modelId: opts.modelId,
+      reasoningEffort: opts.reasoningEffort,
       additionalInstruction: opts.text,
       permLevelOverride: effectivePermOverride,
+      approvalPolicy: opts.approvalPolicy,
     });
     const supersededQueuedCount = this.store.supersedeSupplementsByIds(pendingIdsToSupersede);
     return {
@@ -752,8 +945,10 @@ export class TaskRuntimeEngine {
     opts: {
       executorId?: string;
       modelId?: string | null;
+      reasoningEffort?: string | null;
       additionalInstruction?: string;
       permLevelOverride?: PermissionLevel;
+      approvalPolicy?: ApprovalPolicy;
       forceFreshSession?: boolean;
     }
   ): Promise<Run> {
@@ -761,6 +956,10 @@ export class TaskRuntimeEngine {
     if (!task) throw new Error(`Task not found: ${taskId}`);
     if (task.status === "archived" || task.status === "cancelled") {
       throw new Error("该任务已归档或已取消，无法继续执行；请在超级助理中基于最新分支发起新任务。");
+    }
+
+    if (opts.approvalPolicy) {
+      this.updateTaskApprovalPolicy(taskId, opts.approvalPolicy);
     }
 
     // Validate permission ceiling before stopping or dispatching (B03)
@@ -779,6 +978,7 @@ export class TaskRuntimeEngine {
     let resolvedPermOverride = opts.permLevelOverride;
     let resolvedExecutorOverride = opts.executorId;
     let resolvedModelOverride = opts.modelId;
+    let resolvedEffortOverride = opts.reasoningEffort;
     let pendingIdsToConsume: string[] = [];
     if (!resolvedInstruction) {
       const pending = this.store.listPendingSupplements(taskId);
@@ -788,6 +988,7 @@ export class TaskRuntimeEngine {
         const last = pending[pending.length - 1];
         if (!resolvedExecutorOverride) resolvedExecutorOverride = last.executorId;
         if (!resolvedModelOverride) resolvedModelOverride = last.modelId;
+        if (!resolvedEffortOverride) resolvedEffortOverride = last.reasoningEffort;
         if (!resolvedPermOverride && pending.some((p) => p.permLevelOverride === "read_only")) {
           resolvedPermOverride = "read_only";
         }
@@ -813,7 +1014,7 @@ export class TaskRuntimeEngine {
 
     const prompt = canResumeNative
       ? resolvedInstruction ?? "Continue the task from where you left off."
-      : this.buildHandoffBrief(this.store.getTask(taskId)!, resolvedInstruction);
+      : this.buildHandoffBrief(this.store.getTask(taskId)!, resolvedInstruction, prevRun);
 
     if (!canResumeNative) {
       const briefWrite = writeArtifactAtomic(
@@ -840,9 +1041,11 @@ export class TaskRuntimeEngine {
     const run = await this.dispatchRun(taskId, {
       executorId: targetExecutorId,
       modelId: resolvedModelOverride,
+      reasoningEffort: resolvedEffortOverride,
       prompt,
       resumeSessionId: canResumeNative ? prevRun!.externalSessionId : null,
       permLevelOverride: resolvedPermOverride,
+      approvalPolicy: opts.approvalPolicy,
     });
     if (pendingIdsToConsume.length > 0) {
       this.store.markSupplementsConsumed(pendingIdsToConsume);
@@ -1166,6 +1369,7 @@ export class TaskRuntimeEngine {
       this.worktrees.removeWorktree(project.rootPath, wt, { forceDiscard: false });
       this.store.clearWorktree(taskId, "completed_no_changes");
     }
+    this.taskAllowPatterns.delete(taskId);
     return this.store.transitionTaskStatus(taskId, "archived", { reason: "user_completed" }).task;
   }
 
@@ -1231,6 +1435,7 @@ export class TaskRuntimeEngine {
       );
     }
 
+    this.taskAllowPatterns.delete(taskId);
     this.store.supersedePendingSupplements(taskId);
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
     if (project && task.worktreePath && task.worktreeBranch) {
@@ -1260,6 +1465,7 @@ export class TaskRuntimeEngine {
       );
     }
 
+    this.taskAllowPatterns.delete(taskId);
     this.store.supersedePendingSupplements(taskId);
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
     if (project && task.worktreePath && task.worktreeBranch) {
@@ -1288,20 +1494,43 @@ export class TaskRuntimeEngine {
     return lines.join("\n\n");
   }
 
-  private buildHandoffBrief(task: Task, additionalInstruction?: string): string {
+  private buildHandoffBrief(task: Task, additionalInstruction?: string, prevRun?: Run | null): string {
     const lines = [
       "You are taking over an existing task in this workspace from a previous run/executor.",
       `Task Title: ${task.title}`,
       `Original Goal: ${task.goal}`,
     ];
+    if (prevRun) {
+      lines.push(
+        `Previous Run: executor=${prevRun.executorId}${prevRun.modelId ? ` (${prevRun.modelId})` : ""}${
+          prevRun.errorMessage ? ` | Stopped with error: ${prevRun.errorMessage.slice(0, 300)}` : ""
+        }`
+      );
+      if (prevRun.resultSummary) {
+        lines.push(`Previous Executor Summary (self-report, verify against disk):\n${prevRun.resultSummary.slice(0, 800)}`);
+      }
+    }
     if (task.constraints.length > 0) {
-      lines.push("Constraints:\n" + task.constraints.map((c) => `- ${c}`).join("\n"));
+      lines.push("Constraints (MUST preserve):\n" + task.constraints.map((c) => `- ${c}`).join("\n"));
     }
     if (task.completedItems.length > 0) {
       lines.push("Completed Items:\n" + task.completedItems.map((c) => `- ${c}`).join("\n"));
     }
     if (task.nextStep && task.nextStep !== additionalInstruction && !additionalInstruction?.includes(task.nextStep)) {
       lines.push(`Next Step: ${task.nextStep}`);
+    }
+    const approvals = this.store.listApprovals(task.id);
+    const rejectedOrExpired = approvals.filter(
+      (a) => a.status === "rejected" || a.status === "cancelled_fail_closed" || a.status === "expired"
+    );
+    if (rejectedOrExpired.length > 0) {
+      lines.push(
+        "Unconfirmed / Rejected Operations (DO NOT blindly repeat without confirmation):\n" +
+          rejectedOrExpired
+            .slice(0, 5)
+            .map((a) => `- [${a.status}] ${a.toolSummary}${a.rejectReason ? ` (${a.rejectReason})` : ""}`)
+            .join("\n")
+      );
     }
     if (task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
       try {

@@ -1,4 +1,60 @@
-import { formatVerificationLabel, type TaskStatus, type VerificationStatus } from "@personal-agent/shared";
+import {
+  formatVerificationLabel,
+  friendlyEffortLabel,
+  type ApprovalPolicy,
+  type TaskStatus,
+  type VerificationStatus,
+} from "@personal-agent/shared";
+
+export const APPROVAL_POLICY_OPTIONS: Array<{
+  value: ApprovalPolicy;
+  label: string;
+  shortLabel: string;
+  description: string;
+  requiresGitIsolation: boolean;
+}> = [
+  {
+    value: "strict",
+    label: "每步确认",
+    shortLabel: "每步确认",
+    description: "写文件与执行命令都弹出审批卡",
+    requiresGitIsolation: false,
+  },
+  {
+    value: "on_request",
+    label: "高风险确认（推荐）",
+    shortLabel: "高风险确认",
+    description: "隔离区内文件编辑自动通过，执行命令与敏感操作需确认",
+    requiresGitIsolation: false,
+  },
+  {
+    value: "auto_workspace",
+    label: "隔离区自动（红线拦截）",
+    shortLabel: "隔离区自动",
+    description: "仅限 Git 独立分支：工作区内常规操作自动通过并留账，仅拦截高危命令与越界路径",
+    requiresGitIsolation: true,
+  },
+  {
+    value: "full_auto",
+    label: "完全跳过审批（高危）",
+    shortLabel: "跳过审批",
+    description: "仅限 Git 独立分支沙箱：直接透传 CLI 跳过审批，不推荐用于主力分支",
+    requiresGitIsolation: true,
+  },
+];
+
+export function friendlyApprovalPolicyLabel(policy?: ApprovalPolicy | null): string {
+  return APPROVAL_POLICY_OPTIONS.find((p) => p.value === policy)?.shortLabel ?? "高风险确认";
+}
+
+export function approvalPolicyTone(policy?: ApprovalPolicy | null): "neutral" | "amber" | "rose" | "blue" {
+  if (policy === "full_auto") return "rose";
+  if (policy === "auto_workspace") return "amber";
+  if (policy === "strict") return "blue";
+  return "neutral";
+}
+
+export { friendlyEffortLabel };
 
 /**
  * U05: Single source of truth for grouping tasks across Sidebar, Kanban Board, and project badges.
@@ -101,12 +157,23 @@ export function friendlyEventSummary(eventType: string, payload: Record<string, 
       return "派发了子代理任务";
     case "task_supplemented":
       return payload.queued ? "已排队追加一条补充说明" : "已立即补充新要求";
-    case "run_started":
-      return `${friendlyExecutorName(String(payload.executorId ?? ""))} 开始处理`;
+    case "run_started": {
+      const modelNote = payload.modelId ? ` · ${String(payload.modelId)}` : "";
+      const effortNote = payload.reasoningEffort ? ` (${friendlyEffortLabel(String(payload.reasoningEffort))})` : "";
+      return `${friendlyExecutorName(String(payload.executorId ?? ""))}${modelNote}${effortNote} 开始处理`;
+    }
+    case "route_decision":
+      return payload.reason ? `自动分流：${String(payload.reason)}` : null;
     case "approval_requested":
       return `等待你的确认：${String(payload.toolSummary ?? payload.toolName ?? "敏感操作")}`;
     case "approval_resolved":
-      return payload.status === "approved_once" ? "你已允许执行这次操作" : "已拒绝本次操作";
+      if (payload.status === "auto_approved_by_policy") {
+        return `规则自动放行：${String(payload.toolSummary ?? payload.toolName ?? "安全操作")}`;
+      }
+      if (payload.status === "approved_for_task") {
+        return "你已允许并设为本任务放行同类操作";
+      }
+      return payload.status === "approved_once" ? "你已允许执行这次操作" : `已拒绝本次操作${payload.reason ? `（${String(payload.reason)}）` : ""}`;
     case "cancel_requested":
       return "已请求暂停/停止当前操作";
     case "handoff_started":

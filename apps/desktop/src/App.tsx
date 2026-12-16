@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createLatestRequestGuard,
+  type ApprovalPolicy,
   type ExecutorConfig,
   type PermissionDecision,
   type Project,
@@ -76,6 +77,11 @@ export function App() {
   const [assistantDraftByScope, setAssistantDraftByScope] = useState<Record<string, string>>({});
   const [assistantReadOnlyByScope, setAssistantReadOnlyByScope] = useState<Record<string, boolean>>({});
   const [assistantExecutorByScope, setAssistantExecutorByScope] = useState<Record<string, string>>({});
+  const [assistantModelByScope, setAssistantModelByScope] = useState<Record<string, string>>({});
+  const [assistantEffortByScope, setAssistantEffortByScope] = useState<Record<string, string>>({});
+  const [assistantApprovalPolicyByScope, setAssistantApprovalPolicyByScope] = useState<
+    Record<string, ApprovalPolicy | "">
+  >({});
   const [streamLogs, setStreamLogs] = useState<Record<string, string[]>>({});
   const [liveTextByRun, setLiveTextByRun] = useState<Record<string, string>>({});
   const [draftByTask, setDraftByTask] = useState<Record<string, string>>({});
@@ -496,8 +502,11 @@ export function App() {
       text: string;
       projectId?: string;
       executorId?: string;
+      modelId?: string;
+      reasoningEffort?: string;
       taskId?: string;
       permLevel?: "read_only" | "worktree_write";
+      approvalPolicy?: ApprovalPolicy;
       forceNewTask?: boolean;
       scopeLabel: string;
       resolvedEntryId?: string;
@@ -521,7 +530,10 @@ export function App() {
             requestMeta: {
               projectId: payload.projectId,
               executorId: payload.executorId,
+              modelId: payload.modelId,
+              reasoningEffort: payload.reasoningEffort,
               permLevel: payload.permLevel,
+              approvalPolicy: payload.approvalPolicy,
             },
           },
         ];
@@ -555,9 +567,18 @@ export function App() {
   );
 
   const handleResolveApproval = useCallback(
-    async (approvalId: string, runId: string, decision: PermissionDecision) => {
+    async (approvalId: string, runId: string, decision: PermissionDecision, reason?: string) => {
       if (!client) return;
-      await client.resolveApproval(approvalId, { runId, decision });
+      await client.resolveApproval(approvalId, { runId, decision, reason });
+      await refreshAll(client);
+    },
+    [client, refreshAll]
+  );
+
+  const handleRefreshExecutorModels = useCallback(
+    async (executorId: string) => {
+      if (!client) return;
+      await client.refreshExecutorModels(executorId);
       await refreshAll(client);
     },
     [client, refreshAll]
@@ -645,9 +666,18 @@ export function App() {
               setAssistantReadOnlyByScope((prev) => ({ ...prev, [assistantScopeKey]: val }))
             }
             executorId={assistantExecutorByScope[assistantScopeKey] ?? ""}
-            onChangeExecutorId={(val) =>
-              setAssistantExecutorByScope((prev) => ({ ...prev, [assistantScopeKey]: val }))
+            modelId={assistantModelByScope[assistantScopeKey] ?? ""}
+            reasoningEffort={assistantEffortByScope[assistantScopeKey] ?? ""}
+            onChangeModelSelection={({ executorId: ex, modelId: m, reasoningEffort: ef }) => {
+              setAssistantExecutorByScope((prev) => ({ ...prev, [assistantScopeKey]: ex }));
+              setAssistantModelByScope((prev) => ({ ...prev, [assistantScopeKey]: m }));
+              setAssistantEffortByScope((prev) => ({ ...prev, [assistantScopeKey]: ef }));
+            }}
+            approvalPolicy={assistantApprovalPolicyByScope[assistantScopeKey] ?? ""}
+            onChangeApprovalPolicy={(val) =>
+              setAssistantApprovalPolicyByScope((prev) => ({ ...prev, [assistantScopeKey]: val }))
             }
+            onRefreshModels={handleRefreshExecutorModels}
             feed={assistantFeed}
             attachedTask={liveAttachedTask}
             onAttachTask={(task) =>
@@ -693,6 +723,7 @@ export function App() {
             onRequestDiscard={() => void openDestructiveConfirm("discard", taskDetail.task.id)}
             onRequestDelete={() => void openDestructiveConfirm("delete", taskDetail.task.id)}
             onResolveApproval={handleResolveApproval}
+            onRefreshModels={handleRefreshExecutorModels}
           />
         )}
 

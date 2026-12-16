@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { EventSchema, PermissionLevelSchema, TaskSchema } from "./schemas.ts";
+import { ApprovalPolicySchema, EventSchema, PermissionLevelSchema, TaskSchema } from "./schemas.ts";
 
 export const SubmitCommandInputSchema = z.object({
   idempotencyKey: z.string().min(1),
@@ -8,7 +8,9 @@ export const SubmitCommandInputSchema = z.object({
   taskId: z.string().optional(),
   executorId: z.string().optional(),
   modelId: z.string().optional(),
+  reasoningEffort: z.string().optional(),
   permLevel: PermissionLevelSchema.optional(),
+  approvalPolicy: ApprovalPolicySchema.optional(),
   constraints: z.array(z.string()).optional(),
   forceNewTask: z.boolean().optional(),
   source: z.enum(["assistant", "task"]).optional(),
@@ -26,7 +28,9 @@ export const AppendTaskInputSchema = z.object({
   mode: z.enum(["interrupt", "queue"]).default("interrupt"),
   executorId: z.string().optional(),
   modelId: z.string().optional(),
+  reasoningEffort: z.string().optional(),
   permLevelOverride: PermissionLevelSchema.optional(),
+  approvalPolicy: ApprovalPolicySchema.optional(),
   addAsConstraint: z.boolean().default(false),
 });
 export type AppendTaskInput = z.infer<typeof AppendTaskInputSchema>;
@@ -89,10 +93,15 @@ export type AssistantMessageRecord = z.infer<typeof AssistantMessageRecordSchema
 
 export const ResolveApprovalInputSchema = z.object({
   runId: z.string().min(1),
-  decision: z.enum(["allow_once", "reject_once"]),
+  decision: z.enum(["allow_once", "allow_for_task", "reject_once"]),
   reason: z.string().optional(),
 });
 export type ResolveApprovalInput = z.infer<typeof ResolveApprovalInputSchema>;
+
+export const UpdateTaskPolicyInputSchema = z.object({
+  approvalPolicy: ApprovalPolicySchema,
+});
+export type UpdateTaskPolicyInput = z.infer<typeof UpdateTaskPolicyInputSchema>;
 
 export const MergeTaskInputSchema = z.object({
   snapshotId: z.string().min(1),
@@ -125,8 +134,10 @@ export type UndeliveredSummary = z.infer<typeof UndeliveredSummarySchema>;
 export const HandoffTaskInputSchema = z.object({
   executorId: z.string().min(1),
   modelId: z.string().optional(),
+  reasoningEffort: z.string().optional(),
   additionalInstruction: z.string().optional(),
   permLevelOverride: PermissionLevelSchema.optional(),
+  approvalPolicy: ApprovalPolicySchema.optional(),
   forceFreshSession: z.boolean().optional(),
 });
 export type HandoffTaskInput = z.infer<typeof HandoffTaskInputSchema>;

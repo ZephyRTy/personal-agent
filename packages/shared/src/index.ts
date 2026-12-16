@@ -4,3 +4,6 @@ export * from "./protocol.ts";
 export * from "./request-guard.ts";
 export * from "./verification.ts";
 export * from "./executor-intent.ts";
+export * from "./model-routing.ts";
+export * from "./approval-policy.ts";
+export * from "./model-catalog.ts";

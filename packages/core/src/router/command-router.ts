@@ -1,6 +1,7 @@
 import {
   detectExecutorDirective,
   executorForAlias,
+  selectExecutorByPolicy,
   type CommandRouteResult,
   type PermissionLevel,
   type SubmitCommandInput,
@@ -298,7 +299,9 @@ export class CommandRouter {
         mode: "queue",
         executorId: explicitExecutorId,
         modelId: input.modelId,
+        reasoningEffort: input.reasoningEffort,
         permLevelOverride: input.permLevel,
+        approvalPolicy: input.approvalPolicy,
         addAsConstraint: detectReadOnlyConstraint(anchors.cleanText),
       });
       const res: CommandRouteResult = {
@@ -403,7 +406,9 @@ export class CommandRouter {
               mode: "queue",
               executorId: explicitExecutorId,
               modelId: input.modelId,
+              reasoningEffort: input.reasoningEffort,
               permLevelOverride: input.permLevel ?? decision.permLevel ?? undefined,
+              approvalPolicy: input.approvalPolicy,
               addAsConstraint: Boolean(decision.addAsConstraint || detectReadOnlyConstraint(anchors.cleanText)),
             });
             const res: CommandRouteResult = {
@@ -484,7 +489,8 @@ export class CommandRouter {
             decision.suggestedTitle || deriveReadableTitle(anchors.cleanText),
             input.permLevel ?? decision.permLevel ?? inferInitialPermLevel(anchors.cleanText),
             scopeKey,
-            reqEpoch
+            reqEpoch,
+            decision.suggestedExecutorId ?? undefined
           );
         }
       }
@@ -515,7 +521,9 @@ export class CommandRouter {
           mode: "queue",
           executorId: explicitExecutorId,
           modelId: input.modelId,
+          reasoningEffort: input.reasoningEffort,
           permLevelOverride: input.permLevel,
+          approvalPolicy: input.approvalPolicy,
           addAsConstraint: true,
         });
         const res: CommandRouteResult = {
@@ -572,6 +580,47 @@ export class CommandRouter {
     );
   }
 
+  private resolveAutoExecutor(
+    cleanText: string,
+    projectId: string | null,
+    permLevel: PermissionLevel | undefined,
+    suggestedExecutorId?: string
+  ): { executorId: string; reason: string; category: string } {
+    const project = projectId ? this.runtime.store.getProject(projectId) : null;
+    if (project && project.autoRouteEnabled === false) {
+      return {
+        executorId: project.defaultExecutorId,
+        reason: `项目「${project.name}」已关闭自动分流，固定使用默认助理 ${project.defaultExecutorId}`,
+        category: "project_fixed_default",
+      };
+    }
+    const effectivePerm: PermissionLevel =
+      permLevel ?? project?.defaultPermLevel ?? (project?.isGitRepo ? "worktree_write" : "read_only");
+    const registeredIds = new Set(this.runtime.registry.list().map((a) => a.id));
+    const candidates = this.runtime.store
+      .listExecutorConfigs()
+      .filter((cfg) => registeredIds.has(cfg.executorId))
+      .map((cfg) => ({
+        executorId: cfg.executorId,
+        enabled: cfg.enabled,
+        worktreeWrite: cfg.capabilities.worktreeWrite,
+        cooldownUntil: cfg.cooldownUntil,
+        configured: cfg.executorId === "direct-llm" ? Boolean(this.directLlm?.isConfigured()) : true,
+      }));
+    const decision = selectExecutorByPolicy({
+      text: cleanText,
+      permLevel: effectivePerm,
+      candidates,
+      defaultExecutorId: project?.defaultExecutorId ?? null,
+      suggestedExecutorId: suggestedExecutorId ?? null,
+    });
+    return {
+      executorId: decision.executorId,
+      reason: decision.reason,
+      category: decision.category,
+    };
+  }
+
   private async dispatchNewSubagent(
     input: SubmitCommandInput,
     cleanText: string,
@@ -580,12 +629,16 @@ export class CommandRouter {
     title: string,
     permLevel: PermissionLevel | undefined,
     scopeKey: string,
-    reqEpoch: string
+    reqEpoch: string,
+    suggestedExecutorId?: string
   ): Promise<CommandRouteResult> {
     const initialConstraints = [...(input.constraints ?? [])];
     if (detectReadOnlyConstraint(cleanText) && !initialConstraints.includes(cleanText)) {
       initialConstraints.push(cleanText);
     }
+
+    const autoRouted = executorId ? null : this.resolveAutoExecutor(cleanText, projectId, permLevel, suggestedExecutorId);
+    const chosenExecutorId = executorId ?? autoRouted?.executorId;
 
     const created = await this.runtime.createAndStartTask({
       idempotencyKey: input.idempotencyKey,
@@ -593,10 +646,26 @@ export class CommandRouter {
       title,
       goal: cleanText,
       constraints: initialConstraints,
-      executorId,
+      executorId: chosenExecutorId,
       modelId: input.modelId,
+      reasoningEffort: input.reasoningEffort,
       permLevel,
+      approvalPolicy: input.approvalPolicy,
     });
+
+    if (autoRouted && !created.deduplicated) {
+      this.runtime.store.appendEvent({
+        taskId: created.task.id,
+        runId: created.run?.id ?? null,
+        eventType: "route_decision",
+        payload: {
+          action: "task_created",
+          executorId: autoRouted.executorId,
+          category: autoRouted.category,
+          reason: autoRouted.reason,
+        },
+      });
+    }
 
     this.recordTurn(scopeKey, reqEpoch, cleanText, `已派发子代理「${created.task.title}」(${created.task.id})`);
     return {

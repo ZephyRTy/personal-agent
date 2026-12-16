@@ -1,5 +1,7 @@
 import type {
+  ApprovalPolicy,
   ExecutorCapabilities,
+  ModelCatalogEntry,
   PermissionLevel,
   PermissionOption,
   PermissionOutcome,
@@ -32,7 +34,9 @@ export interface ExecutorRunRequest {
   cwd: string;
   prompt: string;
   modelId?: string | null;
+  reasoningEffort?: string | null;
   permLevel: PermissionLevel;
+  approvalPolicy?: ApprovalPolicy;
   resumeSessionId?: string | null;
   logFilePath: string;
   timeoutMs?: number;
@@ -71,6 +75,7 @@ export interface ExecutorAdapter {
   readonly defaultModel: string | null;
   readonly capabilities: ExecutorCapabilities;
   checkHealth(): Promise<ExecutorHealth>;
+  fetchModels?(): Promise<{ source: "official_live" | "fallback"; models: ModelCatalogEntry[] }>;
   startRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle>;
 }
 

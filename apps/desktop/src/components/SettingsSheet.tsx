@@ -1,8 +1,8 @@
 import { useState } from "react";
-import type { ExecutorConfig, Project } from "@personal-agent/shared";
+import type { ApprovalPolicy, ExecutorConfig, ExecutorModelCatalog, Project } from "@personal-agent/shared";
 import { FolderOpen, FolderPlus, RefreshCw, Trash2 } from "lucide-react";
 import type { HarnessApiClient } from "../lib/client.ts";
-import { friendlyExecutorName } from "../lib/labels.ts";
+import { APPROVAL_POLICY_OPTIONS, friendlyExecutorName } from "../lib/labels.ts";
 
 export type ThemePreference = "light" | "dark" | "system";
 
@@ -37,6 +37,8 @@ export function SettingsSheet({
 }: SettingsSheetProps) {
   const [healthMap, setHealthMap] = useState<Record<string, any>>({});
   const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [refreshingModelsId, setRefreshingModelsId] = useState<string | null>(null);
+  const [modelNoticeMap, setModelNoticeMap] = useState<Record<string, string>>({});
   const [projectError, setProjectError] = useState<string | null>(null);
 
   const directExec = executors.find((e) => e.executorId === "direct-llm");
@@ -83,6 +85,26 @@ export function SettingsSheet({
       setHealthMap((prev) => ({ ...prev, [id]: { available: false, error: err?.message ?? String(err) } }));
     } finally {
       setCheckingId(null);
+    }
+  };
+
+  const refreshModels = async (id: string) => {
+    setRefreshingModelsId(id);
+    setModelNoticeMap((prev) => ({ ...prev, [id]: "" }));
+    try {
+      const res = await client.refreshExecutorModels(id);
+      await onChanged();
+      setModelNoticeMap((prev) => ({
+        ...prev,
+        [id]:
+          res.catalog.models.length > 0
+            ? `已同步 ${res.catalog.models.length} 个官方模型（${res.catalog.source === "official_live" ? "官方实时" : "本地兜底"}）`
+            : "未能拉取到官方模型列表，请检查登录状态",
+      }));
+    } catch (err: any) {
+      setModelNoticeMap((prev) => ({ ...prev, [id]: `刷新失败：${err?.message ?? String(err)}` }));
+    } finally {
+      setRefreshingModelsId(null);
     }
   };
 
@@ -164,7 +186,7 @@ export function SettingsSheet({
                         </div>
                       )}
                     </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
                       <select
                         aria-label={`${p.name} 默认写入权限`}
                         className="agent-select"
@@ -185,6 +207,49 @@ export function SettingsSheet({
                           {p.isGitRepo ? "独立分支可写" : "直接写入原目录（串行）"}
                         </option>
                       </select>
+                      <select
+                        aria-label={`${p.name} 默认审批方式`}
+                        className="agent-select"
+                        value={p.defaultApprovalPolicy}
+                        onChange={async (e) => {
+                          setProjectError(null);
+                          try {
+                            await client.updateProject(p.id, {
+                              defaultApprovalPolicy: e.target.value as ApprovalPolicy,
+                            });
+                            await onChanged();
+                          } catch (err: any) {
+                            setProjectError(err?.message ?? String(err));
+                          }
+                        }}
+                      >
+                        {APPROVAL_POLICY_OPTIONS.map((opt) => {
+                          const disabled = opt.requiresGitIsolation && !p.isGitRepo;
+                          return (
+                            <option key={opt.value} value={opt.value} disabled={disabled}>
+                              审批：{opt.shortLabel}
+                              {disabled ? "（仅 Git）" : ""}
+                            </option>
+                          );
+                        })}
+                      </select>
+                      <button
+                        type="button"
+                        className={`chip-toggle ${p.autoRouteEnabled ? "active" : ""}`}
+                        aria-pressed={p.autoRouteEnabled}
+                        title="开启后按任务类型在 Codex / AGY / DeepSeek 间自动分流"
+                        onClick={async () => {
+                          setProjectError(null);
+                          try {
+                            await client.updateProject(p.id, { autoRouteEnabled: !p.autoRouteEnabled });
+                            await onChanged();
+                          } catch (err: any) {
+                            setProjectError(err?.message ?? String(err));
+                          }
+                        }}
+                      >
+                        {p.autoRouteEnabled ? "自动分流：开" : "自动分流：关"}
+                      </button>
                       {!isCurrent && (
                         <button type="button" className="btn" onClick={() => onSelectProject(p.id)}>
                           切换
@@ -341,58 +406,150 @@ export function SettingsSheet({
           </section>
 
           <section className="clean-section">
-            <div style={{ fontWeight: 600, fontSize: "14px" }}>AI 助理与订阅连接</div>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: "14px" }}>AI 助理、官方模型目录与思考强度</div>
+              <div style={{ fontSize: "12.5px", color: "var(--ink-muted)", marginBlockStart: 2 }}>
+                点击「刷新模型」从各官方订阅/接口实时同步可用模型与思考强度档位
+              </div>
+            </div>
             {executors.map((ex) => {
               const h = healthMap[ex.executorId];
+              const catalog = (ex.config?.modelCatalog as ExecutorModelCatalog | undefined)?.models ?? [];
+              const savedEffort = typeof ex.config?.defaultEffort === "string" ? ex.config.defaultEffort : "";
+              const currentModelObj =
+                catalog.find((m) => m.id === ex.defaultModel) ??
+                catalog.find((m) => m.efforts.some((e) => e.wireModelId === ex.defaultModel)) ??
+                catalog.find((m) => m.isDefault) ??
+                catalog[0] ??
+                null;
+              const modelNotice = modelNoticeMap[ex.executorId];
+              const capBadges = [
+                ex.capabilities.approvalGate ? "双向审批" : null,
+                ex.capabilities.cooperativeCancel ? "协作取消" : null,
+                ex.capabilities.sessionResume ? "会话续跑" : null,
+                ex.capabilities.worktreeWrite ? "独立改代码" : "只读分析",
+              ].filter(Boolean);
+
               return (
-                <div key={ex.executorId} className="clean-row" style={{ alignItems: "flex-start" }}>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span style={{ fontWeight: 500 }}>{friendlyExecutorName(ex.executorId)}</span>
-                      <span style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>{ex.displayName}</span>
-                    </div>
-                    {h && (
-                      <div style={{ fontSize: "12.5px", color: h.available ? "var(--sage)" : "var(--rose)" }}>
-                        {h.available ? `连接正常 · ${h.authSummary ?? ""}` : `未就绪 · ${h.error}`}
+                <div key={ex.executorId} className="clean-row" style={{ alignItems: "flex-start", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, inlineSize: "100%" }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span style={{ fontWeight: 500 }}>{friendlyExecutorName(ex.executorId)}</span>
+                        <span style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>{ex.displayName}</span>
+                        <span className="pill">{ex.capabilities.verifiedLevel}</span>
                       </div>
-                    )}
-                    {h?.quotaSummary && (
-                      <pre className="terminal-mini" style={{ marginBlockStart: 4 }}>
-                        {h.quotaSummary}
-                      </pre>
-                    )}
+                      <div style={{ fontSize: "12px", color: "var(--ink-muted)" }}>{capBadges.join(" · ")}</div>
+                      {h && (
+                        <div style={{ fontSize: "12.5px", color: h.available ? "var(--sage)" : "var(--rose)" }}>
+                          {h.available ? `连接正常 · ${h.authSummary ?? ""}` : `未就绪 · ${h.error}`}
+                        </div>
+                      )}
+                      {modelNotice && (
+                        <div style={{ fontSize: "12px", color: modelNotice.startsWith("刷新失败") ? "var(--rose)" : "var(--sage)" }}>
+                          {modelNotice}
+                        </div>
+                      )}
+                      {h?.quotaSummary && (
+                        <pre className="terminal-mini" style={{ marginBlockStart: 4 }}>
+                          {h.quotaSummary}
+                        </pre>
+                      )}
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      <label style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
+                        并发
+                        <select
+                          aria-label={`${friendlyExecutorName(ex.executorId)} 并发上限`}
+                          className="agent-select"
+                          style={{ marginInlineStart: 6 }}
+                          value={ex.maxConcurrency}
+                          onChange={async (e) => {
+                            await client.updateExecutor(ex.executorId, { maxConcurrency: Number(e.target.value) });
+                            await onChanged();
+                          }}
+                        >
+                          {[1, 2, 3, 4].map((n) => (
+                            <option key={n} value={n}>
+                              {n}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={refreshingModelsId === ex.executorId}
+                        onClick={() => void refreshModels(ex.executorId)}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" />
+                        <span>{refreshingModelsId === ex.executorId ? "拉取中" : "刷新模型"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={checkingId === ex.executorId}
+                        onClick={() => void checkHealth(ex.executorId)}
+                      >
+                        <span>{checkingId === ex.executorId ? "检测中" : "检测"}</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <label style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
-                      并发
-                      <select
-                        aria-label={`${friendlyExecutorName(ex.executorId)} 并发上限`}
-                        className="agent-select"
-                        style={{ marginInlineStart: 6 }}
-                        value={ex.maxConcurrency}
-                        onChange={async (e) => {
-                          await client.updateExecutor(ex.executorId, { maxConcurrency: Number(e.target.value) });
-                          await onChanged();
-                        }}
-                      >
-                        {[1, 2, 3, 4].map((n) => (
-                          <option key={n} value={n}>
-                            {n}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={checkingId === ex.executorId}
-                      onClick={() => void checkHealth(ex.executorId)}
-                    >
-                      <RefreshCw size={13} aria-hidden="true" />
-                      <span>{checkingId === ex.executorId ? "检测中" : "检测"}</span>
-                    </button>
-                  </div>
+                  {catalog.length > 0 && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", inlineSize: "100%" }}>
+                      <label style={{ fontSize: "12px", color: "var(--ink-secondary)", display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span>默认模型</span>
+                        <select
+                          aria-label={`${friendlyExecutorName(ex.executorId)} 默认模型`}
+                          className="agent-select"
+                          value={currentModelObj?.id ?? ""}
+                          onChange={async (e) => {
+                            const nextId = e.target.value;
+                            const nextM = catalog.find((m) => m.id === nextId);
+                            const nextEffort = nextM?.defaultEffort ?? "";
+                            await client.updateExecutor(ex.executorId, {
+                              defaultModel: nextId,
+                              config: { defaultEffort: nextEffort || undefined },
+                            });
+                            await onChanged();
+                          }}
+                        >
+                          {catalog.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.displayName}
+                              {m.isDefault ? "（官方默认）" : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      {currentModelObj && currentModelObj.efforts.length > 0 && (
+                        <label style={{ fontSize: "12px", color: "var(--ink-secondary)", display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <span>默认思考强度</span>
+                          <select
+                            aria-label={`${friendlyExecutorName(ex.executorId)} 默认思考强度`}
+                            className="agent-select"
+                            value={savedEffort || currentModelObj.defaultEffort || ""}
+                            onChange={async (e) => {
+                              await client.updateExecutor(ex.executorId, {
+                                defaultModel: currentModelObj.id,
+                                config: { defaultEffort: e.target.value },
+                              });
+                              await onChanged();
+                            }}
+                          >
+                            {currentModelObj.efforts.map((eff) => (
+                              <option key={eff.id} value={eff.id}>
+                                {eff.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}

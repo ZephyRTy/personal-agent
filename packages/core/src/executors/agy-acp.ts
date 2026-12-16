@@ -2,7 +2,11 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ExecutorCapabilities } from "@personal-agent/shared";
+import {
+  parseAgyModelsOutput,
+  type ExecutorCapabilities,
+  type ModelCatalogEntry,
+} from "@personal-agent/shared";
 import { AcpTransport } from "./acp-transport.ts";
 import type {
   ExecutorAdapter,
@@ -81,6 +85,21 @@ export class AgyAcpAdapter implements ExecutorAdapter {
     };
   }
 
+  async fetchModels(): Promise<{ source: "official_live" | "fallback"; models: ModelCatalogEntry[] }> {
+    const env = buildOfficialAgyEnv();
+    const res = spawnSync("agy", ["--settings", '{"modelProvider":""}', "models"], {
+      env,
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    if (res.status !== 0) {
+      return { source: "fallback", models: [] };
+    }
+    const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
+    const models = parseAgyModelsOutput(combined);
+    return models.length > 0 ? { source: "official_live", models } : { source: "fallback", models: [] };
+  }
+
   async startRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle> {
     ensureAgyHarnessProfile();
     const env = buildOfficialAgyEnv();
@@ -89,19 +108,25 @@ export class AgyAcpAdapter implements ExecutorAdapter {
     let rateLimited = false;
     let replyText = "";
 
+    const useFullAuto = req.permLevel === "worktree_write" && req.approvalPolicy === "full_auto";
+    const acpArgs = [
+      "--settings",
+      '{"modelProvider":""}',
+      "acp",
+      "--stdio",
+      "--sandbox",
+      "--cli_dir_name",
+      AGY_HARNESS_CLI_DIR,
+      "--log-file",
+      req.logFilePath,
+    ];
+    if (useFullAuto) {
+      acpArgs.push("--dangerously-skip-permissions");
+    }
+
     const transport = new AcpTransport({
       command: "agy",
-      args: [
-        "--settings",
-        '{"modelProvider":""}',
-        "acp",
-        "--stdio",
-        "--sandbox",
-        "--cli_dir_name",
-        AGY_HARNESS_CLI_DIR,
-        "--log-file",
-        req.logFilePath,
-      ],
+      args: acpArgs,
       cwd: req.cwd,
       env,
       logFile: req.logFilePath,
@@ -164,8 +189,8 @@ export class AgyAcpAdapter implements ExecutorAdapter {
           await transport.setModel(activeSessionId, targetModel);
         }
         if (activeSessionId) {
-          const modeId = req.permLevel === "read_only" ? "plan" : "default";
-          await transport.setMode(activeSessionId, modeId);
+          const modeId = req.permLevel === "read_only" ? "plan" : useFullAuto ? "auto" : "default";
+          await transport.setMode(activeSessionId, modeId).catch(() => undefined);
         }
 
         prompting = true;

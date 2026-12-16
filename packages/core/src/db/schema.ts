@@ -4,16 +4,20 @@ import { DatabaseSync } from "node:sqlite";
 
 export const SCHEMA_DDL = `
 CREATE TABLE IF NOT EXISTS projects (
-  id                  TEXT PRIMARY KEY,
-  name                TEXT NOT NULL,
-  root_path           TEXT NOT NULL UNIQUE,
-  is_git_repo         INTEGER NOT NULL DEFAULT 0,
-  default_branch      TEXT,
-  scope_partition     TEXT NOT NULL DEFAULT 'work',
-  default_executor_id TEXT NOT NULL DEFAULT 'agy-acp',
-  default_perm_level  TEXT NOT NULL DEFAULT 'worktree_write',
-  created_at          TEXT NOT NULL,
-  updated_at          TEXT NOT NULL
+  id                      TEXT PRIMARY KEY,
+  name                    TEXT NOT NULL,
+  root_path               TEXT NOT NULL UNIQUE,
+  is_git_repo             INTEGER NOT NULL DEFAULT 0,
+  default_branch          TEXT,
+  scope_partition         TEXT NOT NULL DEFAULT 'work',
+  default_executor_id     TEXT NOT NULL DEFAULT 'agy-acp',
+  default_model           TEXT,
+  default_effort          TEXT,
+  default_perm_level      TEXT NOT NULL DEFAULT 'worktree_write',
+  default_approval_policy TEXT NOT NULL DEFAULT 'on_request',
+  auto_route_enabled      INTEGER NOT NULL DEFAULT 1,
+  created_at              TEXT NOT NULL,
+  updated_at              TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -26,6 +30,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   next_step           TEXT,
   status              TEXT NOT NULL,
   perm_level          TEXT NOT NULL DEFAULT 'worktree_write',
+  approval_policy     TEXT NOT NULL DEFAULT 'on_request',
+  reasoning_effort    TEXT,
   target_branch       TEXT,
   base_commit         TEXT,
   worktree_branch     TEXT,
@@ -44,6 +50,7 @@ CREATE TABLE IF NOT EXISTS runs (
   lease_version       INTEGER NOT NULL,
   executor_id         TEXT NOT NULL,
   model_id            TEXT,
+  reasoning_effort    TEXT,
   external_session_id TEXT,
   pid                 INTEGER,
   stop_state          TEXT NOT NULL DEFAULT 'idle',
@@ -147,6 +154,7 @@ CREATE TABLE IF NOT EXISTS queued_supplements (
   text                TEXT NOT NULL,
   executor_id         TEXT,
   model_id            TEXT,
+  reasoning_effort    TEXT,
   perm_level_override TEXT,
   status              TEXT NOT NULL DEFAULT 'pending',
   created_at          TEXT NOT NULL
@@ -171,6 +179,25 @@ export class HarnessDatabase {
       this.db.exec("PRAGMA journal_mode = WAL;");
     }
     this.db.exec(SCHEMA_DDL);
+    this.runIdempotentMigrations();
+  }
+
+  /** Safely adds M2 columns to existing pre-M2 SQLite databases without losing data. */
+  private runIdempotentMigrations(): void {
+    const ensureColumn = (table: string, column: string, definition: string) => {
+      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      }
+    };
+    ensureColumn("projects", "default_model", "TEXT");
+    ensureColumn("projects", "default_effort", "TEXT");
+    ensureColumn("projects", "default_approval_policy", "TEXT NOT NULL DEFAULT 'on_request'");
+    ensureColumn("projects", "auto_route_enabled", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn("tasks", "approval_policy", "TEXT NOT NULL DEFAULT 'on_request'");
+    ensureColumn("tasks", "reasoning_effort", "TEXT");
+    ensureColumn("runs", "reasoning_effort", "TEXT");
+    ensureColumn("queued_supplements", "reasoning_effort", "TEXT");
   }
 
   transaction<T>(fn: () => T): T {

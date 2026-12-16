@@ -1,6 +1,13 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
-import type { ExecutorCapabilities } from "@personal-agent/shared";
+import {
+  normalizeCodexModelList,
+  type ApprovalPolicy,
+  type ExecutorCapabilities,
+  type ModelCatalogEntry,
+  type PermissionOption,
+  type PermissionOutcome,
+} from "@personal-agent/shared";
 import { confirmProcessGroupExit } from "../utils/process.ts";
 import type {
   ExecutorAdapter,
@@ -20,20 +27,61 @@ export function buildOfficialCodexEnv(baseEnv: NodeJS.ProcessEnv = process.env):
   return clean;
 }
 
+function mapCodexApprovalPolicy(
+  permLevel: "read_only" | "worktree_write",
+  policy: ApprovalPolicy | undefined
+): "untrusted" | "on-request" | "never" {
+  if (permLevel === "read_only") return "on-request";
+  if (policy === "strict") return "untrusted";
+  if (policy === "full_auto") return "never";
+  // Both `on_request` and `auto_workspace` route callbacks through Harness policy guard + blacklist
+  return "on-request";
+}
+
+function outcomeToCodexDecision(outcome: PermissionOutcome): "accept" | "decline" | "cancel" {
+  if (outcome.outcome !== "selected") return "cancel";
+  if (outcome.optionId === "accept") return "accept";
+  return "decline";
+}
+
+const CODEX_STANDARD_APPROVAL_OPTIONS: PermissionOption[] = [
+  { optionId: "accept", name: "允许这次", kind: "allow_once" },
+  { optionId: "decline", name: "拒绝这次", kind: "reject_once" },
+];
+
+export interface CodexAdapterOptions {
+  /** Defaults to duplex `app-server`; can be set to `exec` for legacy single-turn compatibility. */
+  transportMode?: "app-server" | "exec";
+}
+
+/**
+ * M2 Upgraded Codex Adapter:
+ * - Uses `codex app-server` v2 JSON-RPC 2.0 duplex protocol over stdio by default.
+ * - Unlocks real-time command & fileChange approvals, cooperative `turn/interrupt`,
+ *   native `thread/resume`, official `model/list`, and per-turn `effort` reasoning control.
+ * - Retains `codex-exec` id for seamless backwards compatibility with existing configs & `@codex` aliases.
+ */
 export class CodexExecAdapter implements ExecutorAdapter {
   public readonly id = "codex-exec";
-  public readonly displayName = "Codex CLI (ChatGPT 订阅)";
+  public readonly displayName = "Codex (ChatGPT 订阅 · App Server)";
   public readonly defaultModel: string | null = null;
-  public readonly capabilities: ExecutorCapabilities = {
-    streaming: true,
-    approvalGate: false, // Unlocked once upgraded to codex app-server duplex protocol in M2
-    cooperativeCancel: false,
-    sessionResume: false,
-    worktreeWrite: true,
-    structuredOutput: false,
-    quotaQuery: false,
-    verifiedLevel: "verified",
-  };
+  public readonly capabilities: ExecutorCapabilities;
+  private readonly transportMode: "app-server" | "exec";
+
+  constructor(opts: CodexAdapterOptions = {}) {
+    this.transportMode = opts.transportMode ?? "app-server";
+    const duplex = this.transportMode === "app-server";
+    this.capabilities = {
+      streaming: true,
+      approvalGate: duplex,
+      cooperativeCancel: duplex,
+      sessionResume: duplex,
+      worktreeWrite: true,
+      structuredOutput: false,
+      quotaQuery: false,
+      verifiedLevel: "verified",
+    };
+  }
 
   async checkHealth(): Promise<ExecutorHealth> {
     const env = buildOfficialCodexEnv();
@@ -57,7 +105,519 @@ export class CodexExecAdapter implements ExecutorAdapter {
     };
   }
 
+  async fetchModels(): Promise<{ source: "official_live" | "fallback"; models: ModelCatalogEntry[] }> {
+    const env = buildOfficialCodexEnv();
+    const child = spawn("codex", ["app-server"], {
+      env,
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let exited = false;
+    let exitCode: number | null = null;
+    let exitSignal: string | null = null;
+    child.once("exit", (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+    });
+
+    try {
+      const result = await new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("codex model/list timed out")), 15_000);
+        const rl = createInterface({ input: child.stdout });
+        const send = (payload: Record<string, unknown>) => {
+          if (!exited) child.stdin.write(JSON.stringify(payload) + "\n");
+        };
+
+        rl.on("line", (line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          let msg: any;
+          try {
+            msg = JSON.parse(trimmed);
+          } catch {
+            return;
+          }
+          if (msg.id === 1) {
+            if (msg.error) {
+              clearTimeout(timer);
+              reject(new Error(msg.error.message ?? "codex initialize failed"));
+              return;
+            }
+            send({ jsonrpc: "2.0", method: "initialized" });
+            send({ jsonrpc: "2.0", id: 2, method: "model/list", params: { limit: 50, includeHidden: false } });
+          } else if (msg.id === 2) {
+            clearTimeout(timer);
+            if (msg.error) {
+              reject(new Error(msg.error.message ?? "codex model/list failed"));
+            } else {
+              resolve(msg.result);
+            }
+          }
+        });
+
+        child.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.once("exit", () => {
+          clearTimeout(timer);
+          reject(new Error("codex app-server exited before returning model/list"));
+        });
+
+        send({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            clientInfo: { name: "personal-agent-harness", title: "Personal Agent Harness", version: "0.1.0" },
+            capabilities: null,
+          },
+        });
+      });
+
+      const models = normalizeCodexModelList(result);
+      if (models.length > 0) {
+        return { source: "official_live", models };
+      }
+      return { source: "fallback", models: [] };
+    } catch {
+      return { source: "fallback", models: [] };
+    } finally {
+      await confirmProcessGroupExit({
+        pid: child.pid,
+        isExited: () => exited,
+        getExitInfo: () => ({ exitCode, exitSignal }),
+        cancelSent: true,
+        onBeforeTerm: () => child.stdin.end(),
+      }).catch(() => undefined);
+    }
+  }
+
   async startRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle> {
+    if (this.transportMode === "exec") {
+      return this.startLegacyExecRun(req);
+    }
+    return this.startAppServerRun(req);
+  }
+
+  private async startAppServerRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle> {
+    const env = buildOfficialCodexEnv();
+    const sandbox = req.permLevel === "read_only" ? "read-only" : "workspace-write";
+    const approvalPolicy = mapCodexApprovalPolicy(req.permLevel, req.approvalPolicy);
+
+    const child: ChildProcessWithoutNullStreams = spawn("codex", ["app-server"], {
+      cwd: req.cwd,
+      env,
+      detached: process.platform !== "win32",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    req.onRuntimeInfo?.({ pid: child.pid });
+
+    let exited = false;
+    let exitCode: number | null = null;
+    let exitSignal: string | null = null;
+    let cancelSent = false;
+    let rateLimited = false;
+    let nextId = 1;
+    let activeThreadId: string | null = null;
+    let activeTurnId: string | null = null;
+    let deltaText = "";
+    let fallbackItemText = "";
+    let stderrBuf = "";
+    const startedAt = Date.now();
+
+    const pendingRpc = new Map<
+      number,
+      { resolve: (val: any) => void; reject: (err: Error) => void; method: string; timer?: NodeJS.Timeout }
+    >();
+
+    let resolveTurnDone!: (res: { status: string; errorMessage?: string }) => void;
+    let turnResolved = false;
+    const turnCompletedPromise = new Promise<{ status: string; errorMessage?: string }>((resolve) => {
+      resolveTurnDone = (val) => {
+        if (!turnResolved) {
+          turnResolved = true;
+          resolve(val);
+        }
+      };
+    });
+
+    const sendRaw = (payload: Record<string, unknown>) => {
+      if (exited || child.stdin.destroyed) {
+        throw new Error("Codex app-server process is not running");
+      }
+      child.stdin.write(JSON.stringify(payload) + "\n");
+    };
+
+    const rpcRequest = (method: string, params: Record<string, unknown>, timeoutMs = 30_000): Promise<any> => {
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        const timer =
+          timeoutMs > 0
+            ? setTimeout(() => {
+                pendingRpc.delete(id);
+                reject(new Error(`Codex app-server ${method} timed out after ${timeoutMs}ms`));
+              }, timeoutMs)
+            : undefined;
+        pendingRpc.set(id, { resolve, reject, method, timer });
+        try {
+          sendRaw({ jsonrpc: "2.0", id, method, params });
+        } catch (err) {
+          if (timer) clearTimeout(timer);
+          pendingRpc.delete(id);
+          reject(err as Error);
+        }
+      });
+    };
+
+    const handleServerRequest = async (msg: any) => {
+      const id = msg.id;
+      const method = String(msg.method ?? "");
+      const params = (msg.params ?? {}) as Record<string, any>;
+
+      if (method === "item/commandExecution/requestApproval") {
+        const command = typeof params.command === "string" ? params.command : "";
+        const reason = typeof params.reason === "string" ? params.reason : "";
+        const externalRequestId = String(params.approvalId ?? params.itemId ?? id);
+        let outcome: PermissionOutcome;
+        try {
+          outcome = await req.onPermissionRequest({
+            externalRequestId,
+            toolName: "commandExecution",
+            toolSummary: command || reason || "运行命令",
+            toolArgs: {
+              command,
+              cwd: params.cwd ?? req.cwd,
+              reason: reason || undefined,
+              kind: params.kind ?? "command",
+            },
+            options: CODEX_STANDARD_APPROVAL_OPTIONS,
+          });
+        } catch {
+          outcome = { outcome: "cancelled", reason: "approval_callback_error" };
+        }
+        if (!exited) {
+          sendRaw({ jsonrpc: "2.0", id, result: { decision: outcomeToCodexDecision(outcome) } });
+        }
+        return;
+      }
+
+      if (method === "item/fileChange/requestApproval") {
+        // Hard B03 fail-closed guard in read_only mode
+        if (req.permLevel === "read_only") {
+          if (!exited) sendRaw({ jsonrpc: "2.0", id, result: { decision: "decline" } });
+          return;
+        }
+        const reason = typeof params.reason === "string" ? params.reason : "";
+        const grantRoot = typeof params.grantRoot === "string" ? params.grantRoot : undefined;
+        let outcome: PermissionOutcome;
+        try {
+          outcome = await req.onPermissionRequest({
+            externalRequestId: String(params.itemId ?? id),
+            toolName: "fileChange",
+            toolSummary: reason || (grantRoot ? `修改目录文件 (${grantRoot})` : "修改工作区文件"),
+            toolArgs: {
+              reason: reason || undefined,
+              grantRoot,
+              cwd: req.cwd,
+            },
+            options: CODEX_STANDARD_APPROVAL_OPTIONS,
+          });
+        } catch {
+          outcome = { outcome: "cancelled", reason: "approval_callback_error" };
+        }
+        if (!exited) {
+          sendRaw({ jsonrpc: "2.0", id, result: { decision: outcomeToCodexDecision(outcome) } });
+        }
+        return;
+      }
+
+      if (method === "execCommandApproval" || method === "applyPatchApproval") {
+        if (method === "applyPatchApproval" && req.permLevel === "read_only") {
+          if (!exited) sendRaw({ jsonrpc: "2.0", id, result: { decision: "denied" } });
+          return;
+        }
+        let outcome: PermissionOutcome;
+        try {
+          outcome = await req.onPermissionRequest({
+            externalRequestId: String(params.callId ?? id),
+            toolName: method,
+            toolSummary: String(params.reason ?? params.command ?? method),
+            toolArgs: params,
+            options: CODEX_STANDARD_APPROVAL_OPTIONS,
+          });
+        } catch {
+          outcome = { outcome: "cancelled", reason: "approval_callback_error" };
+        }
+        if (!exited) {
+          sendRaw({
+            jsonrpc: "2.0",
+            id,
+            result: { decision: outcome.outcome === "selected" && outcome.optionId === "accept" ? "approved" : "denied" },
+          });
+        }
+        return;
+      }
+
+      // Fail-closed for any unsupported interactive/permission request
+      if (method === "item/permissions/requestApproval") {
+        if (!exited) sendRaw({ jsonrpc: "2.0", id, result: { permissions: {}, scope: "turn" } });
+        return;
+      }
+      if (!exited) {
+        sendRaw({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Unsupported Codex client request (fail-closed): ${method}` },
+        });
+      }
+    };
+
+    const handleNotification = (msg: any) => {
+      const method = String(msg.method ?? "");
+      const params = (msg.params ?? {}) as Record<string, any>;
+
+      if (method === "item/agentMessage/delta") {
+        if (activeThreadId && params.threadId && params.threadId !== activeThreadId) return;
+        if (activeTurnId && params.turnId && params.turnId !== activeTurnId) return;
+        const delta = String(params.delta ?? "");
+        if (delta) {
+          deltaText += delta;
+          req.onStream({ channel: "text", data: { text: delta } });
+        }
+        return;
+      }
+
+      if (method === "item/completed") {
+        if (activeThreadId && params.threadId && params.threadId !== activeThreadId) return;
+        const item = params.item as Record<string, any> | undefined;
+        if (item?.type === "agentMessage" && typeof item.text === "string") {
+          fallbackItemText = item.text;
+          if (!deltaText) {
+            req.onStream({ channel: "text", data: { text: item.text } });
+          }
+        } else if (item) {
+          req.onStream({ channel: "tool_update", data: item });
+        }
+        return;
+      }
+
+      if (method === "item/started" || method === "command/exec/outputDelta" || method === "turn/diff/updated") {
+        req.onStream({ channel: "tool_update", data: { method, ...params } });
+        return;
+      }
+
+      if (method === "error") {
+        const errMsg = String(params.error?.message ?? JSON.stringify(params.error ?? "Codex error"));
+        if (/429|rate.?limit|quota|usage.?limit/i.test(errMsg)) {
+          rateLimited = true;
+          req.onDiagnostic?.({ code: 429, kind: "rate_limited", rawLine: errMsg });
+        } else {
+          req.onDiagnostic?.({ kind: "upstream_error", rawLine: errMsg });
+        }
+        req.onStream({ channel: "diagnostic", data: { message: errMsg, willRetry: Boolean(params.willRetry) } });
+        return;
+      }
+
+      if (method === "turn/completed") {
+        if (activeThreadId && params.threadId && params.threadId !== activeThreadId) return;
+        const turn = params.turn as Record<string, any> | undefined;
+        if (activeTurnId && turn?.id && turn.id !== activeTurnId) return;
+        const status = String(turn?.status ?? "completed");
+        const errMsg = turn?.error?.message ? String(turn.error.message) : undefined;
+        if (errMsg && /429|rate.?limit|quota|usage.?limit/i.test(errMsg)) {
+          rateLimited = true;
+          req.onDiagnostic?.({ code: 429, kind: "rate_limited", rawLine: errMsg });
+        }
+        resolveTurnDone({ status, errorMessage: errMsg });
+      }
+    };
+
+    const rl = createInterface({ input: child.stdout });
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let msg: any;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        req.onStream({ channel: "terminal", data: { text: trimmed } });
+        return;
+      }
+
+      if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
+        const pending = pendingRpc.get(msg.id);
+        if (!pending) return;
+        pendingRpc.delete(msg.id);
+        if (pending.timer) clearTimeout(pending.timer);
+        if (msg.error) {
+          pending.reject(new Error(`Codex ${pending.method} error (${msg.error.code}): ${msg.error.message}`));
+        } else {
+          pending.resolve(msg.result);
+        }
+        return;
+      }
+
+      if (msg.id !== undefined && typeof msg.method === "string") {
+        handleServerRequest(msg).catch((err) => {
+          req.onStream({ channel: "terminal", data: { text: `[codex approval handler error] ${String(err)}` } });
+        });
+        return;
+      }
+
+      if (typeof msg.method === "string") {
+        handleNotification(msg);
+      }
+    });
+
+    child.stderr.on("data", (chunk) => {
+      const text = chunk.toString();
+      stderrBuf += text;
+      if (/429|rate.?limit|quota/i.test(text)) {
+        rateLimited = true;
+        req.onDiagnostic?.({ code: 429, kind: "rate_limited", rawLine: text.trim() });
+      }
+      req.onStream({ channel: "terminal", data: { text } });
+    });
+
+    child.once("exit", (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+      for (const [id, pending] of pendingRpc.entries()) {
+        if (pending.timer) clearTimeout(pending.timer);
+        pending.reject(
+          new Error(`Codex app-server exited (code=${code}, signal=${signal}) while awaiting ${pending.method} (id=${id})`)
+        );
+      }
+      pendingRpc.clear();
+      resolveTurnDone({
+        status: cancelSent ? "interrupted" : code === 0 ? "completed" : "failed",
+        errorMessage: code === 0 ? undefined : stderrBuf.trim() || `Codex app-server exited with code ${code}`,
+      });
+    });
+
+    const timeoutMs = req.timeoutMs ?? 240_000;
+    const done: Promise<ExecutorRunResult> = (async () => {
+      let turnTimer: NodeJS.Timeout | undefined;
+      try {
+        await rpcRequest("initialize", {
+          clientInfo: { name: "personal-agent-harness", title: "Personal Agent Harness", version: "0.1.0" },
+          capabilities: null,
+        });
+        sendRaw({ jsonrpc: "2.0", method: "initialized" });
+
+        const threadParams: Record<string, unknown> = {
+          cwd: req.cwd,
+          sandbox,
+          approvalPolicy,
+        };
+        if (req.modelId) threadParams.model = req.modelId;
+
+        let threadRes: any = null;
+        if (req.resumeSessionId) {
+          try {
+            threadRes = await rpcRequest("thread/resume", {
+              ...threadParams,
+              threadId: req.resumeSessionId,
+              excludeTurns: true,
+            });
+          } catch {
+            threadRes = null;
+          }
+        }
+        if (!threadRes) {
+          threadRes = await rpcRequest("thread/start", threadParams);
+        }
+
+        activeThreadId = String(threadRes?.thread?.id ?? "");
+        if (!activeThreadId) {
+          throw new Error("Codex app-server did not return a thread id");
+        }
+        req.onRuntimeInfo?.({ pid: child.pid, externalSessionId: activeThreadId });
+
+        const turnParams: Record<string, unknown> = {
+          threadId: activeThreadId,
+          input: [{ type: "text", text: req.prompt, text_elements: [] }],
+          cwd: req.cwd,
+          approvalPolicy,
+        };
+        if (req.modelId) turnParams.model = req.modelId;
+        if (req.reasoningEffort) turnParams.effort = req.reasoningEffort;
+
+        const turnRes = await rpcRequest("turn/start", turnParams);
+        activeTurnId = turnRes?.turn?.id ? String(turnRes.turn.id) : null;
+
+        const timeoutPromise = new Promise<{ status: string; errorMessage?: string }>((resolve) => {
+          turnTimer = setTimeout(() => {
+            cancelSent = true;
+            if (activeThreadId && activeTurnId && !exited) {
+              rpcRequest("turn/interrupt", { threadId: activeThreadId, turnId: activeTurnId }, 3000).catch(() => undefined);
+            }
+            resolve({ status: "failed", errorMessage: `Codex app-server turn timed out after ${timeoutMs}ms` });
+          }, timeoutMs);
+        });
+
+        const outcome = await Promise.race([turnCompletedPromise, timeoutPromise]);
+        if (turnTimer) clearTimeout(turnTimer);
+
+        const summary = (deltaText || fallbackItemText).trim();
+        const isRateLimited =
+          rateLimited || Boolean(outcome.errorMessage && /429|rate.?limit|quota/i.test(outcome.errorMessage));
+        const stopReason: ExecutorRunResult["stopReason"] =
+          cancelSent || outcome.status === "interrupted"
+            ? "cancelled"
+            : isRateLimited
+              ? "rate_limited"
+              : outcome.status === "failed"
+                ? "failed"
+                : "completed";
+
+        return {
+          stopReason,
+          summary,
+          errorMessage: outcome.errorMessage,
+          usage: { durationMs: Date.now() - startedAt },
+        };
+      } catch (err: any) {
+        if (turnTimer) clearTimeout(turnTimer);
+        const msg = err?.message ?? String(err);
+        const isRateLimited = rateLimited || /429|rate.?limit|quota/i.test(msg);
+        return {
+          stopReason: cancelSent ? "cancelled" : isRateLimited ? "rate_limited" : "failed",
+          summary: (deltaText || fallbackItemText).trim(),
+          errorMessage: msg,
+          usage: { durationMs: Date.now() - startedAt },
+        };
+      }
+    })();
+
+    return {
+      pid: child.pid,
+      done,
+      requestCancel: () => {
+        cancelSent = true;
+        if (activeThreadId && activeTurnId && !exited) {
+          rpcRequest("turn/interrupt", { threadId: activeThreadId, turnId: activeTurnId }, 3000).catch(() => undefined);
+        }
+      },
+      confirmStop: () =>
+        confirmProcessGroupExit({
+          pid: child.pid,
+          isExited: () => exited,
+          getExitInfo: () => ({ exitCode, exitSignal }),
+          cancelSent,
+          onBeforeTerm: () => {
+            if (!child.stdin.destroyed) child.stdin.end();
+          },
+        }),
+    };
+  }
+
+  private async startLegacyExecRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle> {
     const env = buildOfficialCodexEnv();
     const sandbox = req.permLevel === "read_only" ? "read-only" : "workspace-write";
     const args = ["exec", "--json", "--ignore-user-config", "-C", req.cwd, "-s", sandbox];

@@ -6,6 +6,9 @@ export type ScopePartition = z.infer<typeof ScopePartitionSchema>;
 export const PermissionLevelSchema = z.enum(["read_only", "worktree_write"]);
 export type PermissionLevel = z.infer<typeof PermissionLevelSchema>;
 
+export const ApprovalPolicySchema = z.enum(["strict", "on_request", "auto_workspace", "full_auto"]);
+export type ApprovalPolicy = z.infer<typeof ApprovalPolicySchema>;
+
 export const TaskStatusSchema = z.enum([
   "queued",
   "running",
@@ -55,7 +58,11 @@ export const ProjectSchema = z.object({
   defaultBranch: z.string().nullable(),
   scopePartition: ScopePartitionSchema,
   defaultExecutorId: z.string(),
+  defaultModel: z.string().nullable().optional(),
+  defaultEffort: z.string().nullable().optional(),
   defaultPermLevel: PermissionLevelSchema,
+  defaultApprovalPolicy: ApprovalPolicySchema.default("on_request"),
+  autoRouteEnabled: z.boolean().default(true),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -66,14 +73,22 @@ export const CreateProjectInputSchema = z.object({
   rootPath: z.string().min(1),
   scopePartition: ScopePartitionSchema.default("work"),
   defaultExecutorId: z.string().default("agy-acp"),
+  defaultModel: z.string().nullable().optional(),
+  defaultEffort: z.string().nullable().optional(),
   defaultPermLevel: PermissionLevelSchema.optional(),
+  defaultApprovalPolicy: ApprovalPolicySchema.optional(),
+  autoRouteEnabled: z.boolean().optional(),
 });
 export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>;
 
 export const UpdateProjectInputSchema = z.object({
   name: z.string().min(1).optional(),
   defaultExecutorId: z.string().min(1).optional(),
+  defaultModel: z.string().nullable().optional(),
+  defaultEffort: z.string().nullable().optional(),
   defaultPermLevel: PermissionLevelSchema.optional(),
+  defaultApprovalPolicy: ApprovalPolicySchema.optional(),
+  autoRouteEnabled: z.boolean().optional(),
   scopePartition: ScopePartitionSchema.optional(),
 });
 export type UpdateProjectInput = z.infer<typeof UpdateProjectInputSchema>;
@@ -88,6 +103,8 @@ export const TaskSchema = z.object({
   nextStep: z.string().nullable(),
   status: TaskStatusSchema,
   permLevel: PermissionLevelSchema,
+  approvalPolicy: ApprovalPolicySchema.default("on_request"),
+  reasoningEffort: z.string().nullable().optional(),
   targetBranch: z.string().nullable(),
   baseCommit: z.string().nullable(),
   worktreeBranch: z.string().nullable(),
@@ -126,6 +143,7 @@ export const RunSchema = z.object({
   leaseVersion: z.number().int().nonnegative(),
   executorId: z.string(),
   modelId: z.string().nullable(),
+  reasoningEffort: z.string().nullable().optional(),
   externalSessionId: z.string().nullable(),
   pid: z.number().int().nullable(),
   stopState: RunStopStateSchema,
@@ -180,6 +198,8 @@ export type PermissionOption = z.infer<typeof PermissionOptionSchema>;
 export const ApprovalStatusSchema = z.enum([
   "pending",
   "approved_once",
+  "approved_for_task",
+  "auto_approved_by_policy",
   "rejected",
   "cancelled_fail_closed",
   "expired",

@@ -1,4 +1,4 @@
-import type { ExecutorCapabilities } from "@personal-agent/shared";
+import type { ExecutorCapabilities, ModelCatalogEntry } from "@personal-agent/shared";
 import type {
   ExecutorAdapter,
   ExecutorHealth,
@@ -75,6 +75,42 @@ export class DirectLlmAdapter implements ExecutorAdapter {
       available: true,
       authSummary: `API configured (${this.baseUrl}, model=${this.defaultModel})`,
     };
+  }
+
+  async fetchModels(): Promise<{ source: "official_live" | "fallback"; models: ModelCatalogEntry[] }> {
+    const fallbackModels: ModelCatalogEntry[] = [
+      { id: this.defaultModel, displayName: this.defaultModel, efforts: [], wireModelId: this.defaultModel, isDefault: true },
+      ...(this.defaultModel !== "deepseek-reasoner"
+        ? [{ id: "deepseek-reasoner", displayName: "DeepSeek Reasoner (深度思考)", efforts: [], wireModelId: "deepseek-reasoner" }]
+        : []),
+    ];
+    if (!this.isConfigured()) {
+      return { source: "fallback", models: fallbackModels };
+    }
+    try {
+      const res = await fetch(`${this.baseUrl}/models`, {
+        headers: { Authorization: `Bearer ${this.apiKey}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return { source: "fallback", models: fallbackModels };
+      const json = (await res.json()) as { data?: Array<{ id?: string }> };
+      const ids = Array.isArray(json?.data)
+        ? json.data.map((m) => String(m?.id ?? "").trim()).filter(Boolean)
+        : [];
+      if (ids.length === 0) return { source: "fallback", models: fallbackModels };
+      return {
+        source: "official_live",
+        models: ids.map((id) => ({
+          id,
+          displayName: id,
+          efforts: [],
+          wireModelId: id,
+          isDefault: id === this.defaultModel,
+        })),
+      };
+    } catch {
+      return { source: "fallback", models: fallbackModels };
+    }
   }
 
   async completeJson<T = Record<string, unknown>>(systemPrompt: string, userPrompt: string, model?: string): Promise<T | null> {

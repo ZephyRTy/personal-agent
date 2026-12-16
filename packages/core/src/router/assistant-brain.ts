@@ -12,6 +12,7 @@ export interface AssistantBrainDecision {
   targetTaskId?: string | null;
   control?: "pause" | "resume" | "cancel" | null;
   suggestedTitle?: string | null;
+  suggestedExecutorId?: string | null;
   permLevel?: PermissionLevel | null;
   addAsConstraint?: boolean;
   confidence?: number;
@@ -55,6 +56,7 @@ const BRAIN_SYSTEM_PROMPT = `你是本地研发工作台的「超级助理」（
 5. "new_task"：只有当用户明确要求针对项目仓库或外部需求链接做实质性工作（分析需求文档、排查代码、写代码、修 Bug、补测试、重构等）时才派发新子代理。
    - 必须提供简洁可读的中文 suggestedTitle（绝不要把原始 URL 当标题，例如把飞书链接需求概括为「分析飞书文档需求」）。
    - 若主要是调研/阅读/分析/出方案，设 permLevel="read_only"；若明确要改代码/修 Bug/实现功能，设 permLevel="worktree_write"。
+   - 可选填写 suggestedExecutorId：核心后端/并发排障/严格测试/独立审计建议 "codex-exec"；全仓分析/前端 UI/文档与常规开发建议 "agy-acp"；纯只读轻量文案/方案对比建议 "direct-llm"。
 
 输出 JSON Schema（字段缺失可省略或置 null）：
 {
@@ -63,6 +65,7 @@ const BRAIN_SYSTEM_PROMPT = `你是本地研发工作台的「超级助理」（
   "targetTaskId": "已有任务 ID 或 null",
   "control": "pause" | "resume" | "cancel" | null,
   "suggestedTitle": "新任务简洁中文标题",
+  "suggestedExecutorId": "agy-acp" | "codex-exec" | "direct-llm" | "opencode-acp" | null,
   "permLevel": "read_only" | "worktree_write" | null,
   "addAsConstraint": true | false,
   "confidence": 0.0 ~ 1.0,
@@ -133,6 +136,7 @@ function normalizeDecision(obj: Record<string, unknown>, providerLabel: string):
     targetTaskId: typeof obj.targetTaskId === "string" ? obj.targetTaskId : null,
     control,
     suggestedTitle: typeof obj.suggestedTitle === "string" ? obj.suggestedTitle.trim() : null,
+    suggestedExecutorId: typeof obj.suggestedExecutorId === "string" ? obj.suggestedExecutorId.trim() : null,
     permLevel: perm,
     addAsConstraint: Boolean(obj.addAsConstraint),
     confidence: typeof obj.confidence === "number" ? obj.confidence : undefined,

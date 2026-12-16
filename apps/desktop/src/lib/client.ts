@@ -1,11 +1,13 @@
 import type {
   AppendTaskInput,
   Approval,
+  ApprovalPolicy,
   Artifact,
   AssistantMessageRecord,
   CommandRouteResult,
   CreateProjectInput,
   ExecutorConfig,
+  ExecutorModelCatalog,
   HarnessEvent,
   PermissionDecision,
   Project,
@@ -144,6 +146,12 @@ export class HarnessApiClient {
   checkExecutorHealth(id: string) {
     return this.request<{ health: any; capabilities: any }>("POST", `/api/executors/${id}/health`);
   }
+  refreshExecutorModels(id: string) {
+    return this.request<{ executor: ExecutorConfig; catalog: ExecutorModelCatalog }>(
+      "POST",
+      `/api/executors/${id}/models/refresh`
+    );
+  }
   updateExecutor(
     id: string,
     patch: { enabled?: boolean; maxConcurrency?: number; defaultModel?: string | null; config?: Record<string, unknown> }
@@ -202,13 +210,18 @@ export class HarnessApiClient {
   cancelTask(id: string) {
     return this.request<{ task: Task }>("POST", `/api/tasks/${id}/cancel`);
   }
+  updateTaskPolicy(id: string, approvalPolicy: ApprovalPolicy) {
+    return this.request<{ task: Task }>("PATCH", `/api/tasks/${id}/policy`, { approvalPolicy });
+  }
   handoffTask(
     id: string,
     body: {
       executorId: string;
       modelId?: string;
+      reasoningEffort?: string;
       additionalInstruction?: string;
       permLevelOverride?: "read_only" | "worktree_write";
+      approvalPolicy?: ApprovalPolicy;
       forceFreshSession?: boolean;
     }
   ) {
@@ -253,7 +266,10 @@ export class HarnessApiClient {
     );
   }
 
-  resolveApproval(approvalId: string, body: { runId: string; decision: PermissionDecision; reason?: string }) {
+  resolveApproval(
+    approvalId: string,
+    body: { runId: string; decision: PermissionDecision; reason?: string }
+  ) {
     return this.request<{ approval: Approval; outcome: any }>("POST", `/api/approvals/${approvalId}/resolve`, body);
   }
 

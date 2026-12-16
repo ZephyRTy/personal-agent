@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { detectExecutorDirective, type ExecutorConfig, type PermissionDecision, type Project } from "@personal-agent/shared";
 import {
+  detectExecutorDirective,
+  pickHandoffCandidates,
+  type ApprovalPolicy,
+  type ExecutorConfig,
+  type PermissionDecision,
+  type Project,
+} from "@personal-agent/shared";
+import {
+  ArrowLeftRight,
   ArrowUp,
   Check,
   CheckCircle2,
@@ -13,6 +21,7 @@ import {
   MoreHorizontal,
   Pause,
   Play,
+  RefreshCw,
   ShieldCheck,
   Terminal,
   Trash2,
@@ -20,6 +29,10 @@ import {
 } from "lucide-react";
 import type { HarnessApiClient, TaskDetailPayload } from "../lib/client.ts";
 import {
+  APPROVAL_POLICY_OPTIONS,
+  approvalPolicyTone,
+  friendlyApprovalPolicyLabel,
+  friendlyEffortLabel,
   friendlyEventSummary,
   friendlyExecutorName,
   friendlyMergeAdvice,
@@ -28,6 +41,7 @@ import {
   statusTone,
 } from "../lib/labels.ts";
 import { MarkdownContent } from "./MarkdownContent.tsx";
+import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
 
 interface TaskWorkspaceProps {
   client: HarnessApiClient;
@@ -44,7 +58,8 @@ interface TaskWorkspaceProps {
   onRefresh: () => Promise<void>;
   onRequestDiscard: () => void;
   onRequestDelete: () => void;
-  onResolveApproval: (approvalId: string, runId: string, decision: PermissionDecision) => Promise<void>;
+  onResolveApproval: (approvalId: string, runId: string, decision: PermissionDecision, reason?: string) => Promise<void>;
+  onRefreshModels: (executorId: string) => Promise<void>;
 }
 
 interface ThreadItem {
@@ -73,14 +88,19 @@ export function TaskWorkspace({
   onRequestDiscard,
   onRequestDelete,
   onResolveApproval,
+  onRefreshModels,
 }: TaskWorkspaceProps) {
   const { task, runs, approvals, snapshots, events, queuedSupplements = [] } = detail;
 
   const [selectedExecutor, setSelectedExecutor] = useState<string>("");
+  const [selectedModel, setSelectedModel] = useState<string>("");
+  const [selectedEffort, setSelectedEffort] = useState<string>(task.reasoningEffort ?? "");
   const [appendMode, setAppendMode] = useState<"interrupt" | "queue">("queue");
   const [readOnlyFollowUp, setReadOnlyFollowUp] = useState(false);
   const [sending, setSending] = useState(false);
+  const [handingOff, setHandingOff] = useState(false);
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
+  const [rejectReasonByApproval, setRejectReasonByApproval] = useState<Record<string, string>>({});
   const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; badge: string } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -105,12 +125,27 @@ export function TaskWorkspace({
   const isClosed = task.status === "archived" || task.status === "cancelled";
 
   const collaborators = useMemo(() => {
-    const names = Array.from(new Set(runs.map((r) => friendlyExecutorName(r.executorId))));
-    return names.length > 0 ? names.join(" & ") : friendlyExecutorName(project?.defaultExecutorId);
+    const ordered: string[] = [];
+    for (const r of runs.slice().reverse()) {
+      const name = friendlyExecutorName(r.executorId);
+      if (ordered[ordered.length - 1] !== name) ordered.push(name);
+    }
+    return ordered.length > 0 ? ordered.join(" → ") : friendlyExecutorName(project?.defaultExecutorId);
   }, [runs, project?.defaultExecutorId]);
 
+  const latestRun = runs[0] ?? null;
   const activeExecutorId =
-    selectedExecutor || detectExecutorDirective(draft) || runs[0]?.executorId || project?.defaultExecutorId || "agy-acp";
+    selectedExecutor || detectExecutorDirective(draft) || latestRun?.executorId || project?.defaultExecutorId || "agy-acp";
+
+  const handoffAlternatives = useMemo(
+    () =>
+      pickHandoffCandidates({
+        currentExecutorId: latestRun?.executorId ?? null,
+        permLevel: task.permLevel,
+        executors,
+      }),
+    [latestRun?.executorId, task.permLevel, executors]
+  );
 
   // Build natural chronological dialogue turns from task goal + supplemented instructions + runs
   const threadItems = useMemo<ThreadItem[]>(() => {
@@ -199,6 +234,8 @@ export function TaskWorkspace({
         text: trimmed,
         mode: effectiveMode,
         executorId: selectedExecutor || undefined,
+        modelId: selectedModel || undefined,
+        reasoningEffort: selectedEffort || undefined,
         permLevelOverride: readOnlyFollowUp ? "read_only" : undefined,
         addAsConstraint: readOnlyFollowUp,
       });
@@ -322,6 +359,40 @@ export function TaskWorkspace({
   const handleOpenIde = async () => {
     try {
       await client.openInIde(task.id, defaultIde);
+    } catch (err: any) {
+      setNotice({ tone: "rose", text: err?.message ?? String(err) });
+    }
+  };
+
+  const handleHandoffToExecutor = async (targetExecutorId: string, forceFreshSession: boolean) => {
+    setHandingOff(true);
+    setNotice(null);
+    try {
+      await client.handoffTask(task.id, {
+        executorId: targetExecutorId,
+        forceFreshSession,
+      });
+      setNotice({
+        tone: "sage",
+        text: `已基于独立任务档案与实时改动交接给 ${friendlyExecutorName(targetExecutorId)} 继续推进。`,
+      });
+      await onRefresh();
+    } catch (err: any) {
+      setNotice({ tone: "rose", text: err?.message ?? String(err) });
+    } finally {
+      setHandingOff(false);
+    }
+  };
+
+  const handleChangeApprovalPolicy = async (nextPolicy: ApprovalPolicy) => {
+    setNotice(null);
+    try {
+      await client.updateTaskPolicy(task.id, nextPolicy);
+      setNotice({
+        tone: nextPolicy === "full_auto" ? "amber" : "sage",
+        text: `已将本任务权限审批方式切换为「${friendlyApprovalPolicyLabel(nextPolicy)}」，对后续工具调用立即生效。`,
+      });
+      await onRefresh();
     } catch (err: any) {
       setNotice({ tone: "rose", text: err?.message ?? String(err) });
     }
@@ -532,9 +603,48 @@ export function TaskWorkspace({
               )}
               <span className="meta-sep">·</span>
               <span>协作助理 {collaborators}</span>
+              {latestRun?.modelId && (
+                <>
+                  <span className="meta-sep">·</span>
+                  <span>
+                    {latestRun.modelId}
+                    {latestRun.reasoningEffort ? ` (${friendlyEffortLabel(latestRun.reasoningEffort).split(" ")[0]})` : ""}
+                  </span>
+                </>
+              )}
               <span className="meta-sep">·</span>
               <span className={`pill ${statusTone(task.status)}`}>{friendlyStatusLabel(task.status)}</span>
-              {task.permLevel === "read_only" && <span className="pill amber">只读分析</span>}
+              {task.permLevel === "read_only" ? (
+                <span className="pill amber">只读分析</span>
+              ) : (
+                <select
+                  aria-label="本任务审批方式"
+                  className="agent-select"
+                  style={{
+                    fontSize: "11.5px",
+                    padding: "2px 6px",
+                    color:
+                      approvalPolicyTone(task.approvalPolicy) === "rose"
+                        ? "var(--rose)"
+                        : approvalPolicyTone(task.approvalPolicy) === "amber"
+                          ? "var(--amber)"
+                          : undefined,
+                  }}
+                  disabled={isClosed}
+                  value={task.approvalPolicy}
+                  onChange={(e) => void handleChangeApprovalPolicy(e.target.value as ApprovalPolicy)}
+                >
+                  {APPROVAL_POLICY_OPTIONS.map((opt) => {
+                    const disabled = opt.requiresGitIsolation && !project?.isGitRepo;
+                    return (
+                      <option key={opt.value} value={opt.value} disabled={disabled}>
+                        审批：{opt.shortLabel}
+                        {disabled ? "（仅 Git）" : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
             </div>
 
             {task.constraints.length > 0 && (
@@ -547,6 +657,52 @@ export function TaskWorkspace({
               </div>
             )}
           </header>
+
+          {/* M2 T05: One-Click Handoff / Recovery Bar on Rate Limit or Failure */}
+          {!isRunning && (task.status === "rate_limited" || task.status === "failed") && (
+            <section
+              className={`delivery-bar ${task.status === "rate_limited" ? "amber" : "rose"}`}
+              aria-label="异常接管与跨执行器交接"
+            >
+              <div className="delivery-bar-text" style={{ flexDirection: "column", alignItems: "flex-start", gap: 3 }}>
+                <span style={{ fontWeight: 600 }}>
+                  {task.status === "rate_limited"
+                    ? `${friendlyExecutorName(latestRun?.executorId)} 触发限流冷却，已安全停止并保留全部改动`
+                    : `${friendlyExecutorName(latestRun?.executorId)} 上一轮执行失败，已保留现场与工作区`}
+                </span>
+                {latestRun?.errorMessage && (
+                  <span style={{ fontSize: "12.5px", color: "var(--ink-secondary)" }}>
+                    原因：{latestRun.errorMessage.slice(0, 180)}
+                  </span>
+                )}
+              </div>
+              <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
+                {handoffAlternatives.slice(0, 2).map((alt, idx) => (
+                  <button
+                    key={alt.executorId}
+                    type="button"
+                    className={`btn ${idx === 0 ? "btn-primary" : ""}`}
+                    disabled={handingOff}
+                    onClick={() => void handleHandoffToExecutor(alt.executorId, true)}
+                  >
+                    <ArrowLeftRight size={13} aria-hidden="true" />
+                    <span>{handingOff ? "交接中…" : `一键切到 ${friendlyExecutorName(alt.executorId)} 继续`}</span>
+                  </button>
+                ))}
+                {latestRun?.executorId && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={handingOff}
+                    onClick={() => void handleHandoffToExecutor(latestRun.executorId, false)}
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                    <span>原助理重试</span>
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
 
           {/* Calm Delivery Summary Bar when actual file changes exist */}
           {task.status === "ready_for_review" && hasFileChanges && (
@@ -720,37 +876,66 @@ export function TaskWorkspace({
                 {Object.keys(apr.toolArgs).length > 0 && (
                   <pre className="approval-code">{JSON.stringify(apr.toolArgs, null, 2)}</pre>
                 )}
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={resolvingApprovalId === apr.id}
-                    onClick={async () => {
-                      setResolvingApprovalId(apr.id);
-                      try {
-                        await onResolveApproval(apr.id, apr.runId, "allow_once");
-                      } finally {
-                        setResolvingApprovalId(null);
-                      }
-                    }}
-                  >
-                    允许这次
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={resolvingApprovalId === apr.id}
-                    onClick={async () => {
-                      setResolvingApprovalId(apr.id);
-                      try {
-                        await onResolveApproval(apr.id, apr.runId, "reject_once");
-                      } finally {
-                        setResolvingApprovalId(null);
-                      }
-                    }}
-                  >
-                    拒绝这次
-                  </button>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <input
+                    type="text"
+                    className="field-input"
+                    style={{ fontSize: "12.5px" }}
+                    placeholder="可选：拒绝时填写修正意见（例如：别跑全量测试，只跑单元测试）"
+                    value={rejectReasonByApproval[apr.id] ?? ""}
+                    onChange={(e) =>
+                      setRejectReasonByApproval((prev) => ({ ...prev, [apr.id]: e.target.value }))
+                    }
+                  />
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={resolvingApprovalId === apr.id}
+                      onClick={async () => {
+                        setResolvingApprovalId(apr.id);
+                        try {
+                          await onResolveApproval(apr.id, apr.runId, "allow_once");
+                        } finally {
+                          setResolvingApprovalId(null);
+                        }
+                      }}
+                    >
+                      允许这次
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={resolvingApprovalId === apr.id}
+                      title="仅在当前任务内自动放行同类安全操作，换任务或重启后自动失效"
+                      onClick={async () => {
+                        setResolvingApprovalId(apr.id);
+                        try {
+                          await onResolveApproval(apr.id, apr.runId, "allow_for_task");
+                        } finally {
+                          setResolvingApprovalId(null);
+                        }
+                      }}
+                    >
+                      本任务放行同类
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={resolvingApprovalId === apr.id}
+                      onClick={async () => {
+                        setResolvingApprovalId(apr.id);
+                        try {
+                          const reason = rejectReasonByApproval[apr.id]?.trim() || undefined;
+                          await onResolveApproval(apr.id, apr.runId, "reject_once", reason);
+                        } finally {
+                          setResolvingApprovalId(null);
+                        }
+                      }}
+                    >
+                      拒绝这次
+                    </button>
+                  </div>
                 </div>
               </section>
             ))}
@@ -926,20 +1111,18 @@ export function TaskWorkspace({
             </div>
 
             <div className="composer-tools">
-              <select
-                aria-label="选择本次响应的助理"
-                className="agent-select"
-                value={activeExecutorId}
-                onChange={(e) => setSelectedExecutor(e.target.value)}
-              >
-                {executors
-                  .filter((ex) => ex.enabled)
-                  .map((ex) => (
-                    <option key={ex.executorId} value={ex.executorId}>
-                      {friendlyExecutorName(ex.executorId)}
-                    </option>
-                  ))}
-              </select>
+              <ModelPickerPopover
+                executors={executors}
+                executorId={activeExecutorId}
+                modelId={selectedModel || latestRun?.modelId || ""}
+                reasoningEffort={selectedEffort}
+                onChange={({ executorId: ex, modelId: m, reasoningEffort: ef }) => {
+                  setSelectedExecutor(ex);
+                  setSelectedModel(m);
+                  setSelectedEffort(ef);
+                }}
+                onRefreshModels={onRefreshModels}
+              />
               <button
                 type="button"
                 className="send-circle-btn"

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
+import type { ApprovalPolicy, CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
 import {
   ArrowUp,
   ArrowUpRight,
@@ -11,8 +11,14 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { friendlyExecutorName, friendlyStatusLabel, statusTone } from "../lib/labels.ts";
+import {
+  APPROVAL_POLICY_OPTIONS,
+  friendlyApprovalPolicyLabel,
+  friendlyStatusLabel,
+  statusTone,
+} from "../lib/labels.ts";
 import { MarkdownContent } from "./MarkdownContent.tsx";
+import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
 
 export interface GlobalFeedEntry {
   id: string;
@@ -24,7 +30,10 @@ export interface GlobalFeedEntry {
   requestMeta?: {
     projectId?: string;
     executorId?: string;
+    modelId?: string;
+    reasoningEffort?: string;
     permLevel?: "read_only" | "worktree_write";
+    approvalPolicy?: ApprovalPolicy;
   };
   disambiguationResolved?: boolean;
 }
@@ -41,7 +50,12 @@ interface GlobalAssistantViewProps {
   readOnlyMode: boolean;
   onChangeReadOnlyMode: (val: boolean) => void;
   executorId: string;
-  onChangeExecutorId: (val: string) => void;
+  modelId: string;
+  reasoningEffort: string;
+  onChangeModelSelection: (next: { executorId: string; modelId: string; reasoningEffort: string }) => void;
+  approvalPolicy: ApprovalPolicy | "";
+  onChangeApprovalPolicy: (val: ApprovalPolicy | "") => void;
+  onRefreshModels: (executorId: string) => Promise<void>;
   feed: GlobalFeedEntry[];
   attachedTask: { id: string; title: string } | null;
   onAttachTask: (task: Task) => void;
@@ -55,8 +69,11 @@ interface GlobalAssistantViewProps {
     text: string;
     projectId?: string;
     executorId?: string;
+    modelId?: string;
+    reasoningEffort?: string;
     taskId?: string;
     permLevel?: "read_only" | "worktree_write";
+    approvalPolicy?: ApprovalPolicy;
     forceNewTask?: boolean;
     scopeLabel: string;
     resolvedEntryId?: string;
@@ -83,7 +100,12 @@ export function GlobalAssistantView({
   readOnlyMode,
   onChangeReadOnlyMode,
   executorId,
-  onChangeExecutorId,
+  modelId,
+  reasoningEffort,
+  onChangeModelSelection,
+  approvalPolicy,
+  onChangeApprovalPolicy,
+  onRefreshModels,
   feed,
   attachedTask,
   onAttachTask,
@@ -117,6 +139,11 @@ export function GlobalAssistantView({
   const projectNameById = (projectId: string | null | undefined) =>
     projectId ? projects.find((p) => p.id === projectId)?.name ?? null : null;
 
+  const projectSupportsIsolation = Boolean(effectiveScope === "project" && activeProject?.isGitRepo);
+  const effectiveApprovalPolicy: ApprovalPolicy =
+    approvalPolicy ||
+    (effectiveScope === "project" && activeProject ? activeProject.defaultApprovalPolicy : "on_request");
+
   const handleSend = async () => {
     const trimmed = draft.trim();
     if (!trimmed || sending) return;
@@ -129,7 +156,10 @@ export function GlobalAssistantView({
         projectId: effectiveScope === "project" && activeProject ? activeProject.id : undefined,
         taskId: attachedTask?.id,
         executorId: executorId || undefined,
+        modelId: modelId || undefined,
+        reasoningEffort: reasoningEffort || undefined,
         permLevel: readOnlyMode ? "read_only" : undefined,
+        approvalPolicy: approvalPolicy || undefined,
         scopeLabel,
       });
     } catch (err: any) {
@@ -434,7 +464,10 @@ export function GlobalAssistantView({
                                     taskId: c.taskId,
                                     projectId: entry.requestMeta?.projectId,
                                     executorId: entry.requestMeta?.executorId,
+                                    modelId: entry.requestMeta?.modelId,
+                                    reasoningEffort: entry.requestMeta?.reasoningEffort,
                                     permLevel: entry.requestMeta?.permLevel,
+                                    approvalPolicy: entry.requestMeta?.approvalPolicy,
                                     scopeLabel: entry.scopeLabel,
                                     resolvedEntryId: entry.id,
                                   })
@@ -457,7 +490,10 @@ export function GlobalAssistantView({
                                   text: entry.inputText,
                                   projectId: entry.requestMeta?.projectId,
                                   executorId: entry.requestMeta?.executorId,
+                                  modelId: entry.requestMeta?.modelId,
+                                  reasoningEffort: entry.requestMeta?.reasoningEffort,
                                   permLevel: entry.requestMeta?.permLevel,
+                                  approvalPolicy: entry.requestMeta?.approvalPolicy,
                                   forceNewTask: true,
                                   scopeLabel: entry.scopeLabel,
                                   resolvedEntryId: entry.id,
@@ -535,33 +571,61 @@ export function GlobalAssistantView({
             />
           </div>
 
-          <div className="composer-subbar">
-            <button
-              type="button"
-              className={`chip-toggle ${readOnlyMode ? "active" : ""}`}
-              aria-pressed={readOnlyMode}
-              onClick={() => onChangeReadOnlyMode(!readOnlyMode)}
+          {effectiveApprovalPolicy === "full_auto" && !readOnlyMode && (
+            <div
+              className="composer-context-bar"
+              style={{ background: "var(--rose-bg, #fff1f2)", borderColor: "var(--rose)", color: "var(--rose)" }}
             >
-              <ShieldCheck size={13} aria-hidden="true" />
-              <span>仅分析不改代码</span>
-            </button>
+              <span>高危提示：当前已选择「完全跳过审批」，仅限 Git 独立分支沙箱内执行，不会逐条弹窗确认。</span>
+            </div>
+          )}
+
+          <div className="composer-subbar">
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className={`chip-toggle ${readOnlyMode ? "active" : ""}`}
+                aria-pressed={readOnlyMode}
+                onClick={() => onChangeReadOnlyMode(!readOnlyMode)}
+              >
+                <ShieldCheck size={13} aria-hidden="true" />
+                <span>仅分析不改代码</span>
+              </button>
+
+              {!readOnlyMode && (
+                <select
+                  aria-label="权限审批方式"
+                  className="agent-select"
+                  title="选择工具调用与命令执行的权限审批方式"
+                  value={approvalPolicy}
+                  onChange={(e) => onChangeApprovalPolicy(e.target.value as ApprovalPolicy | "")}
+                >
+                  <option value="">
+                    审批：{friendlyApprovalPolicyLabel(effectiveScope === "project" ? activeProject?.defaultApprovalPolicy : "on_request")}（默认）
+                  </option>
+                  {APPROVAL_POLICY_OPTIONS.map((opt) => {
+                    const disabled = opt.requiresGitIsolation && !projectSupportsIsolation;
+                    return (
+                      <option key={opt.value} value={opt.value} disabled={disabled}>
+                        {opt.shortLabel}
+                        {disabled ? "（仅 Git 仓库）" : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
+            </div>
 
             <div className="composer-tools">
-              <select
-                aria-label="指定助理"
-                className="agent-select"
-                value={executorId}
-                onChange={(e) => onChangeExecutorId(e.target.value)}
-              >
-                <option value="">自动选择</option>
-                {executors
-                  .filter((ex) => ex.enabled)
-                  .map((ex) => (
-                    <option key={ex.executorId} value={ex.executorId}>
-                      {friendlyExecutorName(ex.executorId)}
-                    </option>
-                  ))}
-              </select>
+              <ModelPickerPopover
+                executors={executors}
+                allowAuto
+                executorId={executorId}
+                modelId={modelId}
+                reasoningEffort={reasoningEffort}
+                onChange={onChangeModelSelection}
+                onRefreshModels={onRefreshModels}
+              />
               <button
                 type="button"
                 className="send-circle-btn"

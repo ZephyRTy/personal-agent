@@ -1,6 +1,6 @@
 import type { PermissionLevel, PermissionOption } from "./schemas.ts";
 
-export type PermissionDecision = "allow_once" | "reject_once";
+export type PermissionDecision = "allow_once" | "allow_for_task" | "reject_once";
 
 /**
  * B03: Enforces task permission level as a strict upper bound.
@@ -37,7 +37,9 @@ export function selectPermissionOption(
     return { outcome: "cancelled", reason: "empty_permission_options" };
   }
 
-  if (decision === "allow_once") {
+  // Both `allow_once` and `allow_for_task` strictly map to wire `allow_once` (never `allow_always`);
+  // task-scoped reuse is governed strictly inside Harness per-task memory and expires with the task.
+  if (decision === "allow_once" || decision === "allow_for_task") {
     const exact = options.find(
       (o) => o.kind === "allow_once" && typeof o.optionId === "string" && o.optionId.length > 0
     );

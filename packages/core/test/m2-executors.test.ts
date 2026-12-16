@@ -1,0 +1,460 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  CodexExecAdapter,
+  CommandRouter,
+  ExecutorRegistry,
+  HarnessStore,
+  TaskRuntimeEngine,
+  type ExecutorAdapter,
+  type ExecutorRunResult,
+} from "../src/index.ts";
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function createRepo(repoDir: string, branch = "main"): void {
+  mkdirSync(join(repoDir, "src"), { recursive: true });
+  writeFileSync(join(repoDir, "src/index.ts"), 'export const VERSION = 1;\n');
+  git(repoDir, ["init", "-b", branch]);
+  git(repoDir, ["config", "user.email", "m2@local"]);
+  git(repoDir, ["config", "user.name", "M2 Test"]);
+  git(repoDir, ["add", "."]);
+  git(repoDir, ["commit", "-m", "init"]);
+}
+
+async function waitForStatus(store: HarnessStore, taskId: string, expected: string[], timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const task = store.getTask(taskId);
+    if (task && expected.includes(task.status)) return task;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out waiting for ${taskId} to reach ${expected.join("|")}, got ${store.getTask(taskId)?.status}`);
+}
+
+test("M2 WP1: Codex app-server duplex protocol (model/list, streaming, approvals, interrupt, resume)", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "harness-codex-appserver-"));
+  const { PATH } = process.env;
+  process.env.PATH = `${dir}:${PATH}`;
+  t.after(() => {
+    process.env.PATH = PATH;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const stateLog = join(dir, "codex-requests.jsonl");
+  writeFileSync(
+    join(dir, "codex"),
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const log = (obj) => fs.appendFileSync(${JSON.stringify(stateLog)}, JSON.stringify(obj) + "\\n");
+
+let threadId = "thr_mock_1";
+let turnId = "turn_mock_1";
+let awaitingApproval = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  log(msg);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "mock-codex/1.0" } });
+    return;
+  }
+  if (msg.method === "model/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        data: [
+          {
+            id: "gpt-6.2-sol",
+            model: "gpt-6.2-sol",
+            displayName: "GPT-6.2-Sol",
+            hidden: false,
+            defaultReasoningEffort: "medium",
+            isDefault: true,
+            supportedReasoningEfforts: [
+              { reasoningEffort: "low" },
+              { reasoningEffort: "medium" },
+              { reasoningEffort: "high" },
+            ],
+          },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === "thread/start" || msg.method === "thread/resume") {
+    threadId = msg.params.threadId || "thr_mock_1";
+    send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: threadId } } });
+    return;
+  }
+  if (msg.method === "turn/start") {
+    turnId = "turn_" + Date.now();
+    const promptText = msg.params.input?.[0]?.text || "";
+    send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+
+    if (promptText.includes("REQUIRE_CMD_APPROVAL")) {
+      awaitingApproval = "cmd";
+      send({
+        jsonrpc: "2.0",
+        id: 901,
+        method: "item/commandExecution/requestApproval",
+        params: { kind: "command", threadId, turnId, itemId: "item_cmd_1", startedAtMs: Date.now(), command: "npm test", cwd: msg.params.cwd },
+      });
+      return;
+    }
+    if (promptText.includes("TRY_FILE_CHANGE")) {
+      awaitingApproval = "file";
+      send({
+        jsonrpc: "2.0",
+        id: 902,
+        method: "item/fileChange/requestApproval",
+        params: { threadId, turnId, itemId: "item_file_1", startedAtMs: Date.now(), reason: "Write file" },
+      });
+      return;
+    }
+    if (promptText.includes("WAIT_INTERRUPT")) {
+      send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m1", delta: "working..." } });
+      return;
+    }
+
+    send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m1", delta: "Hello " } });
+    send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m1", delta: "Codex!" } });
+    send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", error: null } } });
+    return;
+  }
+  if (msg.method === "turn/interrupt") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted", error: null } } });
+    return;
+  }
+  if (msg.id === 901 && awaitingApproval === "cmd") {
+    awaitingApproval = null;
+    const dec = msg.result?.decision;
+    send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m1", delta: "cmd_decision=" + dec } });
+    send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", error: null } } });
+    return;
+  }
+  if (msg.id === 902 && awaitingApproval === "file") {
+    awaitingApproval = null;
+    const dec = msg.result?.decision;
+    send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m1", delta: "file_decision=" + dec } });
+    send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", error: null } } });
+    return;
+  }
+});
+`,
+    { mode: 0o755 }
+  );
+
+  const adapter = new CodexExecAdapter();
+  assert.equal(adapter.capabilities.approvalGate, true);
+  assert.equal(adapter.capabilities.cooperativeCancel, true);
+  assert.equal(adapter.capabilities.sessionResume, true);
+
+  // 1. Official model/list fetch
+  const fetched = await adapter.fetchModels();
+  assert.equal(fetched.source, "official_live");
+  assert.equal(fetched.models[0].id, "gpt-6.2-sol");
+  assert.deepEqual(
+    fetched.models[0].efforts.map((e) => e.id),
+    ["low", "medium", "high"]
+  );
+
+  // 2. Streaming + effort + session capture
+  let capturedThreadId = "";
+  const chunks: string[] = [];
+  const h1 = await adapter.startRun({
+    taskId: "t1",
+    runId: "r1",
+    cwd: dir,
+    prompt: "say hi",
+    modelId: "gpt-6.2-sol",
+    reasoningEffort: "high",
+    permLevel: "worktree_write",
+    approvalPolicy: "on_request",
+    logFilePath: join(dir, "r1.log"),
+    onRuntimeInfo: (info) => {
+      if (info.externalSessionId) capturedThreadId = info.externalSessionId;
+    },
+    onStream: (ev) => {
+      if (ev.channel === "text") chunks.push(String(ev.data.text));
+    },
+    onPermissionRequest: async () => ({ outcome: "cancelled", reason: "unexpected" }),
+  });
+  const r1 = await h1.done;
+  await h1.confirmStop();
+  assert.equal(r1.stopReason, "completed");
+  assert.equal(r1.summary, "Hello Codex!");
+  assert.deepEqual(chunks, ["Hello ", "Codex!"]);
+  assert.equal(capturedThreadId, "thr_mock_1");
+
+  // 3. Command approval allow_once -> decision=accept
+  const h2 = await adapter.startRun({
+    taskId: "t2",
+    runId: "r2",
+    cwd: dir,
+    prompt: "REQUIRE_CMD_APPROVAL",
+    permLevel: "worktree_write",
+    approvalPolicy: "on_request",
+    resumeSessionId: capturedThreadId,
+    logFilePath: join(dir, "r2.log"),
+    onStream: () => undefined,
+    onPermissionRequest: async (payload) => {
+      assert.equal(payload.toolName, "commandExecution");
+      assert.equal(payload.toolSummary, "npm test");
+      return { outcome: "selected", optionId: "accept", matchedKind: "allow_once" };
+    },
+  });
+  const r2 = await h2.done;
+  await h2.confirmStop();
+  assert.equal(r2.summary, "cmd_decision=accept");
+
+  // 4. File change approval under read_only -> fail-closed decline without invoking user
+  const h3 = await adapter.startRun({
+    taskId: "t3",
+    runId: "r3",
+    cwd: dir,
+    prompt: "TRY_FILE_CHANGE",
+    permLevel: "read_only",
+    approvalPolicy: "auto_workspace",
+    logFilePath: join(dir, "r3.log"),
+    onStream: () => undefined,
+    onPermissionRequest: async () => {
+      assert.fail("read_only fileChange MUST be fail-closed declined before reaching callback");
+    },
+  });
+  const r3 = await h3.done;
+  await h3.confirmStop();
+  assert.equal(r3.summary, "file_decision=decline");
+
+  // 5. Cooperative cancel via turn/interrupt
+  const h4 = await adapter.startRun({
+    taskId: "t4",
+    runId: "r4",
+    cwd: dir,
+    prompt: "WAIT_INTERRUPT",
+    permLevel: "worktree_write",
+    logFilePath: join(dir, "r4.log"),
+    onStream: () => undefined,
+    onPermissionRequest: async () => ({ outcome: "cancelled", reason: "none" }),
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  h4.requestCancel();
+  const r4 = await h4.done;
+  const stopEv = await h4.confirmStop();
+  assert.equal(r4.stopReason, "cancelled");
+  assert.equal(stopEv.confirmed, true);
+
+  // Verify thread/resume & effort were actually sent over JSON-RPC
+  const logged = readFileSync(stateLog, "utf8");
+  assert.match(logged, /"effort":"high"/);
+  assert.match(logged, /"method":"thread\/resume"/);
+});
+
+test("M2 WP2+WP3+Policy: auto_workspace blacklist, allow_for_task isolation, bidirectional AGY<->Codex handoff, and multi-model routing", async (t) => {
+  const baseDir = mkdtempSync(join(tmpdir(), "harness-m2-flow-"));
+  const repoDir = join(baseDir, "repo");
+  createRepo(repoDir, "main");
+  const dataDir = join(baseDir, "data");
+  mkdirSync(dataDir, { recursive: true });
+
+  const store = new HarnessStore(join(dataDir, "harness.db"));
+  const receivedPrompts: Array<{ executorId: string; prompt: string; cwd: string }> = [];
+  let simulatedRateLimitOnce = false;
+
+  const makeScriptedAdapter = (id: string): ExecutorAdapter => ({
+    id,
+    displayName: id,
+    defaultModel: `${id}-default`,
+    capabilities: {
+      streaming: true,
+      approvalGate: true,
+      cooperativeCancel: true,
+      sessionResume: true,
+      worktreeWrite: true,
+      structuredOutput: false,
+      quotaQuery: false,
+      verifiedLevel: "verified",
+    },
+    async checkHealth() {
+      return { executorId: id, available: true };
+    },
+    async startRun(req) {
+      receivedPrompts.push({ executorId: id, prompt: req.prompt, cwd: req.cwd });
+      const done: Promise<ExecutorRunResult> = (async () => {
+        if (req.prompt.includes("SIMULATE_RATE_LIMIT") && id === "agy-acp" && !simulatedRateLimitOnce) {
+          simulatedRateLimitOnce = true;
+          writeFileSync(join(req.cwd, "src/from-agy.ts"), "export const fromAgy = true;\n");
+          req.onDiagnostic?.({ code: 429, kind: "rate_limited", rawLine: "Error 429 rate limit" });
+          return { stopReason: "rate_limited", summary: "partial work done", errorMessage: "HTTP 429 rate limited" };
+        }
+        if (req.prompt.includes("TEST_APPROVAL_POLICY")) {
+          const safeOut = await req.onPermissionRequest({
+            externalRequestId: `safe_${Date.now()}`,
+            toolName: "commandExecution",
+            toolSummary: "npm test",
+            toolArgs: { command: "npm test", cwd: req.cwd },
+            options: [
+              { optionId: "allow_1", name: "Allow", kind: "allow_once" },
+              { optionId: "reject_1", name: "Reject", kind: "reject_once" },
+            ],
+          });
+          const pushOut = await req.onPermissionRequest({
+            externalRequestId: `push_${Date.now()}`,
+            toolName: "commandExecution",
+            toolSummary: "git push origin main",
+            toolArgs: { command: "git push origin main", cwd: req.cwd },
+            options: [
+              { optionId: "allow_1", name: "Allow", kind: "allow_once" },
+              { optionId: "reject_1", name: "Reject", kind: "reject_once" },
+            ],
+          });
+          return {
+            stopReason: "completed",
+            summary: `safe=${safeOut.outcome},push=${pushOut.outcome}:${pushOut.outcome === "selected" ? pushOut.optionId : ""}`,
+          };
+        }
+        if (id === "codex-exec") {
+          writeFileSync(join(req.cwd, "src/from-codex.ts"), "export const fromCodex = true;\n");
+        }
+        return { stopReason: "completed", summary: `${id} finished cleanly` };
+      })();
+
+      return {
+        done,
+        requestCancel: () => undefined,
+        confirmStop: async () => ({
+          confirmed: true,
+          cancelSent: false,
+          method: "already_exited",
+          exitCode: 0,
+          exitSignal: null,
+          confirmedAt: new Date().toISOString(),
+        }),
+      };
+    },
+  });
+
+  const registry = new ExecutorRegistry();
+  registry.register(makeScriptedAdapter("agy-acp"));
+  registry.register(makeScriptedAdapter("codex-exec"));
+
+  const runtime = new TaskRuntimeEngine({ dataDir, store, registry });
+  const router = new CommandRouter(runtime);
+
+  t.after(async () => {
+    await runtime.shutdownAll();
+    store.close();
+    rmSync(baseDir, { recursive: true, force: true });
+  });
+
+  const project = runtime.registerProject({
+    name: "demo",
+    rootPath: repoDir,
+    scopePartition: "work",
+    defaultExecutorId: "agy-acp",
+  });
+
+  // 1. Multi-model auto routing: backend/debug -> codex-exec; frontend -> agy-acp
+  const rBackend = await router.handleCommand({
+    idempotencyKey: "m2-route-backend",
+    projectId: project.id,
+    text: "排查后端数据库并发死锁并补回归测试",
+  });
+  assert.equal(rBackend.action, "task_created");
+  assert.equal(store.getRun(rBackend.runId!)?.executorId, "codex-exec");
+  await waitForStatus(store, rBackend.task.id, ["ready_for_review"]);
+
+  const rFrontend = await router.handleCommand({
+    idempotencyKey: "m2-route-frontend",
+    projectId: project.id,
+    text: "优化前端组件布局和交互体验",
+  });
+  assert.equal(rFrontend.action, "task_created");
+  assert.equal(store.getRun(rFrontend.runId!)?.executorId, "agy-acp");
+  await waitForStatus(store, rFrontend.task.id, ["ready_for_review"]);
+
+  // Turning off project autoRouteEnabled locks routing to project.defaultExecutorId
+  runtime.updateProject(project.id, { autoRouteEnabled: false });
+  const rFixed = await router.handleCommand({
+    idempotencyKey: "m2-route-fixed",
+    projectId: project.id,
+    text: "排查后端数据库并发死锁并补回归测试",
+  });
+  assert.equal(rFixed.action, "task_created");
+  assert.equal(store.getRun(rFixed.runId!)?.executorId, "agy-acp");
+  await waitForStatus(store, rFixed.task.id, ["ready_for_review"]);
+  runtime.updateProject(project.id, { autoRouteEnabled: true });
+
+  // 2. auto_workspace policy: safe command auto-approved with audit record, git push intercepted for user
+  const policyTask = await runtime.createAndStartTask({
+    projectId: project.id,
+    title: "policy-test",
+    goal: "TEST_APPROVAL_POLICY",
+    executorId: "agy-acp",
+    approvalPolicy: "auto_workspace",
+  });
+  await waitForStatus(store, policyTask.task.id, ["needs_input"]);
+  const aprs = store.listApprovals(policyTask.task.id);
+  const autoApr = aprs.find((a) => a.toolSummary === "npm test");
+  const pushApr = aprs.find((a) => a.toolSummary === "git push origin main");
+  assert.equal(autoApr?.status, "auto_approved_by_policy", "Safe workspace command must be auto-approved & logged");
+  assert.equal(pushApr?.status, "pending", "High-risk git push MUST be intercepted even in auto_workspace");
+
+  // Reject git push with reason -> task finishes cleanly
+  runtime.resolveApproval(pushApr!.id, {
+    runId: pushApr!.runId,
+    decision: "reject_once",
+    reason: "Never push directly",
+  });
+  await waitForStatus(store, policyTask.task.id, ["ready_for_review"]);
+  assert.equal(store.listRunsByTask(policyTask.task.id)[0].resultSummary, "safe=selected,push=selected:reject_1");
+
+  // 3. T05 Bidirectional Handoff: AGY hits rate limit -> handoff to Codex -> reverse handoff back to AGY
+  const handoffTask = await runtime.createAndStartTask({
+    projectId: project.id,
+    title: "t05-bidirectional",
+    goal: "SIMULATE_RATE_LIMIT implement feature",
+    constraints: ["保持 API 向后兼容"],
+    executorId: "agy-acp",
+  });
+  await waitForStatus(store, handoffTask.task.id, ["rate_limited"]);
+  assert.equal(existsSync(join(handoffTask.task.worktreePath!, "src/from-agy.ts")), true);
+
+  // Handoff AGY -> Codex (preserves constraints, observed diff files, error context)
+  await runtime.handoffOrResumeTask(handoffTask.task.id, {
+    executorId: "codex-exec",
+    forceFreshSession: true,
+  });
+  await waitForStatus(store, handoffTask.task.id, ["ready_for_review"]);
+  const codexPrompt = receivedPrompts[receivedPrompts.length - 1];
+  assert.equal(codexPrompt.executorId, "codex-exec");
+  assert.match(codexPrompt.prompt, /保持 API 向后兼容/);
+  assert.match(codexPrompt.prompt, /src\/from-agy\.ts/);
+  assert.match(codexPrompt.prompt, /HTTP 429 rate limited/);
+  assert.equal(existsSync(join(handoffTask.task.worktreePath!, "src/from-codex.ts")), true);
+
+  // Clear AGY cooldown and test reverse handoff Codex -> AGY
+  store.setExecutorCooldown("agy-acp", null);
+  await runtime.handoffOrResumeTask(handoffTask.task.id, {
+    executorId: "agy-acp",
+    additionalInstruction: "复核 Codex 写的代码并整理总结",
+    forceFreshSession: true,
+  });
+  await waitForStatus(store, handoffTask.task.id, ["ready_for_review"]);
+  const reverseAgyPrompt = receivedPrompts[receivedPrompts.length - 1];
+  assert.equal(reverseAgyPrompt.executorId, "agy-acp");
+  assert.match(reverseAgyPrompt.prompt, /src\/from-agy\.ts/);
+  assert.match(reverseAgyPrompt.prompt, /src\/from-codex\.ts/);
+  assert.match(reverseAgyPrompt.prompt, /保持 API 向后兼容/);
+});
