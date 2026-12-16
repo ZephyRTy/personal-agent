@@ -32,6 +32,8 @@ export interface AcpTransportOptions {
   env?: NodeJS.ProcessEnv;
   logFile?: string;
   defaultTimeoutMs?: number;
+  /** Opt-in for long-running task executors. Brain RPCs keep their absolute deadline. */
+  onIdleChange?: (resume?: () => void) => void;
   onUpdate?: (params: AcpSessionUpdate) => void;
   onPermissionRequest?: (params: AcpPermissionParams, requestId: string) => Promise<PermissionOutcome>;
   onDiagnostic?: (diag: UpstreamDiagnostic) => void;
@@ -43,6 +45,8 @@ interface PendingRpc {
   reject: (err: Error) => void;
   method: string;
   timer?: NodeJS.Timeout;
+  sessionId?: string;
+  activity?: (permissionDelta: number) => void;
 }
 
 export function parseAgyLogLine(line: string): UpstreamDiagnostic | null {
@@ -172,6 +176,13 @@ export class AcpTransport {
     }
   }
 
+  private activePrompt(sessionId: unknown) {
+    if (typeof sessionId !== "string") return;
+    for (const req of this.pending.values()) {
+      if (req.sessionId === sessionId && req.activity) return req;
+    }
+  }
+
   private async handleMessage(msg: any): Promise<void> {
     if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
       const req = this.pending.get(msg.id);
@@ -190,6 +201,8 @@ export class AcpTransport {
       if (msg.method === "session/request_permission") {
         const owner = this.child;
         const reqId = String(msg.id);
+        const prompt = this.activePrompt(msg.params?.sessionId);
+        prompt?.activity?.(1);
         let outcome: PermissionOutcome;
         if (this.opts.onPermissionRequest) {
           try {
@@ -200,6 +213,7 @@ export class AcpTransport {
         } else {
           outcome = selectPermissionOption(msg.params?.options, "reject_once");
         }
+        prompt?.activity?.(-1);
         // Stop releases approval waiters and closes stdin in the same turn.
         if (this.child !== owner || this.exited || !owner?.stdin.writable) return;
         const wireOutcome =
@@ -219,6 +233,12 @@ export class AcpTransport {
     }
 
     if (msg.method === "session/update") {
+      const update = msg.params?.update;
+      if (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update" ||
+          (["agent_message_chunk", "agent_thought_chunk"].includes(update?.sessionUpdate) &&
+           update?.content?.text?.length)) {
+        this.activePrompt(msg.params.sessionId)?.activity?.(0);
+      }
       this.opts.onUpdate?.(msg.params);
     }
   }
@@ -234,25 +254,55 @@ export class AcpTransport {
     const id = this.nextId++;
     const effectiveTimeout = timeoutMs ?? this.opts.defaultTimeoutMs ?? 30_000;
     return new Promise((resolve, reject) => {
-      const timer =
-        effectiveTimeout > 0
-          ? setTimeout(() => {
-              this.pending.delete(id);
-              if (method === "session/prompt" && typeof params.sessionId === "string" && !this.exited) {
-                try {
-                  this.cancel(params.sessionId);
-                } catch {
-                  // ignore
-                }
-              }
-              reject(new Error(`ACP ${method} timed out after ${effectiveTimeout}ms`));
-            }, effectiveTimeout)
-          : undefined;
-      this.pending.set(id, { resolve, reject, method, timer });
+      const req: PendingRpc = { resolve, reject, method };
+      this.pending.set(id, req);
+      const prompt = method === "session/prompt" && typeof params.sessionId === "string";
+      const onIdle = prompt ? this.opts.onIdleChange : undefined;
+      let reminder: (() => void) | undefined;
+      const expire = () => {
+        if (onIdle) {
+          if (!this.pending.has(id)) return;
+          req.timer = undefined;
+          const resume = () => {
+            if (reminder === resume) req.activity?.(0);
+          };
+          reminder = resume;
+          onIdle(resume);
+          return;
+        }
+        if (!this.pending.delete(id)) return;
+        if (prompt && !this.exited) {
+          try { this.cancel(params.sessionId as string); } catch { /* already closing */ }
+        }
+        reject(new Error(`ACP ${method} timed out after ${effectiveTimeout}ms`));
+      };
+      if (effectiveTimeout > 0) {
+        req.timer = setTimeout(expire, effectiveTimeout);
+        if (onIdle) {
+          req.sessionId = params.sessionId as string;
+          let awaitingPermissions = 0;
+          req.activity = (delta) => {
+            if (!this.pending.has(id)) return;
+            if (reminder) {
+              reminder = undefined;
+              onIdle();
+            }
+            awaitingPermissions += delta;
+            if (awaitingPermissions > 0) {
+              clearTimeout(req.timer);
+              req.timer = undefined;
+            } else if (req.timer) {
+              req.timer.refresh();
+            } else {
+              req.timer = setTimeout(expire, effectiveTimeout);
+            }
+          };
+        }
+      }
       try {
         this.sendRaw({ jsonrpc: "2.0", id, method, params });
       } catch (err) {
-        if (timer) clearTimeout(timer);
+        if (req.timer) clearTimeout(req.timer);
         this.pending.delete(id);
         reject(err as Error);
       }

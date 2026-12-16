@@ -41,7 +41,9 @@ export interface ExecutorRunRequest {
   logFilePath: string;
   images?:import("@personal-agent/shared").Attachment[];
   directProposal?: boolean;
+  /** For interactive ACP tasks this is the inactivity reminder interval. */
   timeoutMs?: number;
+  onIdleChange?: (resume?: () => void) => void;
   onStream: (event: StreamEvent) => void;
   onPermissionRequest: (payload: PermissionCallbackPayload) => Promise<PermissionOutcome>;
   onDiagnostic?: (diag: UpstreamDiagnostic) => void;

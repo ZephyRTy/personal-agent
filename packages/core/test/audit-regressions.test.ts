@@ -1437,3 +1437,102 @@ test("Product Audit Regressions: U01, U02, U03, U04 & U06", async (t) => {
   assert.equal(existsSync(runTask1.task.worktreePath!), false);
   assert.equal(runtime.deleteTask(runTask2.task.id), true, "Clean task with zero undelivered work can delete directly");
 });
+
+test("AGY silence only asks once, skips approval time and resumes on progress without resending", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "acp-silence-"));
+  const { HOME, PATH } = process.env;
+  process.env.HOME = dir;
+  process.env.PATH = `${dir}:${PATH}`;
+  t.after(() => {
+    process.env.HOME = HOME;
+    process.env.PATH = PATH;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(join(dir, "agy"), `#!/usr/bin/env node
+const lines = require("node:readline").createInterface({input: process.stdin});
+const send = msg => console.log(JSON.stringify({jsonrpc:"2.0", ...msg}));
+let prompt;
+lines.on("line", line => {
+  const {id,method} = JSON.parse(line);
+  if (method === "session/cancel" || (prompt && method === "session/prompt")) process.exit(2);
+  if (method === "session/prompt") {
+    prompt = id;
+    return send({id:999,method:"session/request_permission",params:{sessionId:"saved",options:[]}});
+  }
+  if (id === 999) {
+    const update = () => send({method:"session/update",params:{sessionId:"saved",update:{sessionUpdate:"tool_call"}}});
+    for (let i=1;i<=5;i++) setTimeout(update, i*50);
+    setTimeout(update, 1050);
+    setTimeout(() => send({id:prompt,result:{stopReason:"end_turn"}}), 1130);
+    return;
+  }
+  send({id,result:{}});
+});
+`, { mode: 0o755 });
+  const events: string[] = [];
+  const handle = await new AgyAcpAdapter().startRun({
+    taskId: "task", runId: "run", cwd: dir, logFilePath: join(dir, "run.log"),
+    resumeSessionId: "saved", prompt: "continue", permLevel: "worktree_write", timeoutMs: 180,
+    onStream: () => {},
+    onPermissionRequest: async () => {
+      await new Promise(r => setTimeout(r, 360));
+      events.push("approved");
+      return { outcome: "cancelled", reason: "test" };
+    },
+    onIdleChange: resume => {
+      if (!resume) {
+        if (events.at(-1) === "idle") events.push("clear");
+        return;
+      }
+      events.push("idle");
+      if (events.length === 2) setTimeout(resume, 280);
+    },
+  });
+  try {
+    const result = await handle.done;
+    assert.equal(result.stopReason, "completed", result.errorMessage);
+    assert.deepEqual(events, ["approved", "idle", "clear", "idle", "clear"]);
+  } finally {
+    await handle.confirmStop();
+  }
+});
+
+test("idle decisions bind to one reminder and only explicit pause stops the run", async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), "idle-decisions-"));
+  const store = new HarnessStore(join(dataDir, "harness.db"));
+  const registry = new ExecutorRegistry();
+  const adapter = makeSimpleAdapter("agy-acp");
+  let notify!: NonNullable<ExecutorRunRequest["onIdleChange"]>;
+  let stops = 0;
+  const start = adapter.startRun;
+  adapter.startRun = async req => {
+    notify = req.onIdleChange!;
+    return { ...await start(req), done: new Promise<ExecutorRunResult>(() => {}),
+      requestCancel: () => { stops++; } };
+  };
+  registry.register(adapter);
+  const rt = new TaskRuntimeEngine({ dataDir, store, registry });
+  t.after(async () => {
+    await rt.shutdownAll();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const project = rt.registerProject({name:"test", rootPath:dataDir, scopePartition:"work", defaultExecutorId:"agy-acp"});
+  const {task} = await new CommandRouter(rt).handleCommand({
+    idempotencyKey:"idle", text:"检查项目文件", projectId:project.id, executorId:"agy-acp",
+  });
+  notify(() => notify());
+  const first = rt.getIdlePrompt(task.id)!;
+  assert.equal(store.getTask(task.id)?.status, "needs_input");
+  assert.equal(await rt.resolveIdlePrompt(task.id, first.id, first.runId, "continue"), true);
+  assert.equal(store.getTask(task.id)?.status, "running");
+  notify(() => notify());
+  const second = rt.getIdlePrompt(task.id)!;
+  assert.equal(await rt.resolveIdlePrompt(task.id, first.id, first.runId, "pause"), false);
+  assert.equal(stops, 0);
+  assert.equal(store.listRunsByTask(task.id).length, 1);
+  assert.equal(await rt.resolveIdlePrompt(task.id, second.id, second.runId, "pause"), true);
+  assert.equal(stops, 1);
+  assert.equal(store.getTask(task.id)?.status, "paused");
+  assert.equal(rt.getIdlePrompt(task.id), null);
+});

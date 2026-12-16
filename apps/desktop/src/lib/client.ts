@@ -52,6 +52,7 @@ function displayTask(task: Task, delivery = task.latestResult?.delivery): Task {
 }
 
 export interface TaskDetailPayload {
+  idlePrompt?: { id: string; runId: string } | null;
   task: Task;
   runs: Run[];
   approvals: Approval[];
@@ -282,6 +283,10 @@ export class HarnessApiClient {
       task: Task;
     }>("POST", `/api/tasks/${id}/verify`, command ? { command } : {});
   }
+  resolveIdlePrompt(taskId: string, prompt: { id: string; runId: string }, decision: "continue" | "pause") {
+    return this.request<{ accepted: boolean }>("POST", `/api/tasks/${taskId}/idle-decision`, { ...prompt, decision });
+  }
+
   pauseTask(id: string) {
     return this.request<{ task: Task }>("POST", `/api/tasks/${id}/pause`);
   }

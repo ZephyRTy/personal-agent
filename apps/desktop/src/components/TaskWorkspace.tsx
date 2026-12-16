@@ -139,9 +139,24 @@ export function TaskWorkspace({
   const [verifyLog, setVerifyLog] = useState<string | null>(null);
 
   const latestSnapshot = snapshots[0] ?? null;
+  const [answeringIdle, setAnsweringIdle] = useState(false);
+  async function answerIdle(decision: "continue" | "pause") {
+    if (!detail.idlePrompt || answeringIdle) return;
+    setAnsweringIdle(true);
+    try {
+      const { accepted } = await client.resolveIdlePrompt(task.id, detail.idlePrompt, decision);
+      if (!accepted) setNotice({ tone: "amber", text: "任务状态已更新，这次选择未生效。" });
+      await onRefresh();
+    } catch (error) {
+      setNotice({ tone: "rose", text: String(error) });
+    } finally {
+      setAnsweringIdle(false);
+    }
+  }
+
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
   const isStopUnconfirmed = recoveryInfo?.kind === "stop_unconfirmed";
-  const isWaitingApproval = task.status === "needs_input" || pendingApprovals.length > 0;
+  const isWaitingApproval = (task.status === "needs_input" && !detail.idlePrompt) || pendingApprovals.length > 0;
   const isRunning = task.status === "running" || task.status === "needs_input";
   const isActivelyRunning = task.status === "running" && pendingApprovals.length === 0;
   const isClosed = task.status === "archived" || task.status === "cancelled";
@@ -1291,6 +1306,19 @@ export function TaskWorkspace({
                   </div>
                 ))}
               </div>
+            )}
+
+            {detail.idlePrompt && (
+              <section className="approval-box" role="alert">
+                <div className="approval-title">子任务已连续 3 分钟没有新进展，是否继续等待？</div>
+                <p>暂不选择，任务会继续运行。有新进展时，提示会自动收起。</p>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button type="button" className="btn btn-primary" disabled={answeringIdle}
+                    onClick={() => void answerIdle("continue")}>继续等待</button>
+                  <button type="button" className="btn" disabled={answeringIdle}
+                    onClick={() => void answerIdle("pause")}>暂停任务</button>
+                </div>
+              </section>
             )}
 
             {/* Inline Calm Approval Card when assistant needs user confirmation */}

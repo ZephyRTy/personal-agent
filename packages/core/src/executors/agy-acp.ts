@@ -141,6 +141,7 @@ export class AgyAcpAdapter implements ExecutorAdapter {
     }
 
     const transport = new AcpTransport({
+      onIdleChange: req.onIdleChange ?? (() => {}),
       command: "agy",
       args: acpArgs,
       cwd: req.cwd,
@@ -253,7 +254,7 @@ export class AgyAcpAdapter implements ExecutorAdapter {
 
     return {
       pid: transport.pid,
-      done,
+      done: done.finally(() => req.onIdleChange?.()),
       requestCancel: () => {
         if (activeSessionId && !transport.exited) {
           try {

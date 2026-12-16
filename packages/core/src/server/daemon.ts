@@ -536,6 +536,7 @@ export class CoreDaemonServer {
         sendJson(res, 200, {
           task,
           runs: this.runtime.store.listRunsByTask(task.id),
+          idlePrompt: this.runtime.getIdlePrompt(task.id),
           approvals: this.runtime.store.listApprovals(task.id),
           snapshots: this.runtime.store.listReviewSnapshots(task.id),
           artifacts: this.runtime.store.listArtifacts(task.id),
@@ -560,10 +561,18 @@ export class CoreDaemonServer {
       }
 
       const taskAction = path.match(
-        /^\/api\/tasks\/([^/]+)\/(undo-direct|pause|resume|cancel|handoff|append|snapshot|verify|apply|merge|complete|discard|open-ide|terminal-exec|recheck-stop)$/
+        /^\/api\/tasks\/([^/]+)\/(idle-decision|undo-direct|pause|resume|cancel|handoff|append|snapshot|verify|apply|merge|complete|discard|open-ide|terminal-exec|recheck-stop)$/
       );
       if (method === "POST" && taskAction) {
         const [, taskId, action] = taskAction;
+        if (action === "idle-decision") {
+          const { id, runId, decision } = z.object({
+            id: z.string().min(1), runId: z.string().min(1), decision: z.enum(["continue", "pause"]),
+          }).parse(await readJsonBody(req));
+          const accepted = await this.runtime.resolveIdlePrompt(taskId, id, runId, decision);
+          sendJson(res, 200, { accepted });
+          return;
+        }
         if (action === "undo-direct") {
           this.runtime.undoDirect(taskId);
           sendJson(res,200,{ok:true});

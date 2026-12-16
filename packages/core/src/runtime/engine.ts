@@ -60,6 +60,7 @@ export interface StreamDeltaMessage {
 export type StreamDeltaListener = (msg: StreamDeltaMessage) => void;
 
 interface ActiveRunContext {
+  idlePrompt?: { id: string; resume: () => void };
   reviewController?: AbortController;
   taskId: string;
   runId: string;
@@ -1255,6 +1256,15 @@ export class TaskRuntimeEngine {
             this.store.setExecutorCooldown(adapter.id, until);
           }
         },
+        onIdleChange: (resume) => {
+          if (ctx.stopRequested || this.activeRuns.get(taskId) !== ctx) return;
+          if (!resume && !ctx.idlePrompt) return;
+          const current = this.store.getTask(taskId);
+          if (current?.activeRunId !== run.id || current.status !== (resume ? "running" : "needs_input")) return;
+          ctx.idlePrompt = resume ? { id: crypto.randomUUID(), resume } : undefined;
+          this.store.transitionTaskStatus(taskId, resume ? "needs_input" : "running",
+            { reason: resume ? "acp_idle" : "acp_resumed" }, run.id);
+        },
         onPermissionRequest: async (payload) => {
           if (ctx.stopRequested) {
             return { outcome: "cancelled", reason: `task_${ctx.stopNextStatus ?? "cancelled"}` };
@@ -1714,6 +1724,20 @@ export class TaskRuntimeEngine {
     })();
 
     return ctx.stopPromise;
+  }
+
+  getIdlePrompt(taskId: string) {
+    const ctx = this.activeRuns.get(taskId);
+    return ctx?.idlePrompt && !ctx.stopRequested ? { id: ctx.idlePrompt.id, runId: ctx.runId } : null;
+  }
+
+  async resolveIdlePrompt(taskId: string, id: string, runId: string, decision: "continue" | "pause") {
+    const ctx = this.activeRuns.get(taskId);
+    if (!ctx?.idlePrompt || ctx.stopRequested || ctx.runId !== runId || ctx.idlePrompt.id !== id ||
+        this.store.getTask(taskId)?.activeRunId !== runId) return false;
+    if (decision === "continue") ctx.idlePrompt.resume();
+    else await this.pauseTask(taskId);
+    return true;
   }
 
   async pauseTask(taskId: string, reason = "user_paused"): Promise<StopEvidence | null> {
