@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatVerificationLabel, type ExecutorCapabilities } from "@personal-agent/shared";
 import {
+  AgyAcpAdapter,
   CommandRouter,
   CoreDaemonServer,
   detectControlIntent,
@@ -95,6 +96,94 @@ async function waitForStatus(store: HarnessStore, taskId: string, expected: stri
   throw new Error(`Timed out waiting for ${taskId} to reach ${expected.join("|")}, got ${store.getTask(taskId)?.status}`);
 }
 
+test("Explicit Codex audit bypasses the brain and project default, including task follow-ups", async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), "harness-routing-"));
+  const store = new HarnessStore(join(dataDir, "harness.db"));
+  const registry = new ExecutorRegistry();
+  registry.register(makeSimpleAdapter("agy-acp"));
+  registry.register(makeSimpleAdapter("codex-exec"));
+  const runtime = new TaskRuntimeEngine({ dataDir, store, registry });
+  t.after(async () => {
+    await runtime.shutdownAll();
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+  const router = new CommandRouter(runtime, undefined, {
+    async decide() { assert.fail("An explicit assignment must not call the routing model"); },
+    async close() {},
+  });
+  const project = runtime.registerProject({
+    name: "audit", rootPath: dataDir, scopePartition: "work",
+    defaultExecutorId: "agy-acp", defaultPermLevel: "worktree_write",
+  });
+  const text = "让codex根据当前项目里的审计原则，对M1阶段的产品进行技术和产品功能审计";
+  const result = await router.handleCommand({ idempotencyKey: "audit", text, projectId: project.id });
+  assert.equal(result.action, "task_created");
+  assert.equal(result.task.goal, text);
+  assert.equal(result.task.permLevel, "read_only");
+  assert.equal(store.getRun(result.runId!)?.executorId, "codex-exec");
+  const taskId = result.task.id;
+  await waitForStatus(store, taskId, ["ready_for_review"]);
+  const followUp = await runtime.appendInstruction(taskId, { text: "可以", mode: "interrupt", addAsConstraint: false });
+  assert.equal(followUp.run?.executorId, "codex-exec");
+  await waitForStatus(store, taskId, ["ready_for_review"]);
+  const manual = await router.handleCommand({
+    idempotencyKey: "manual", taskId, text: "用 Codex 复核", executorId: "agy-acp",
+  });
+  assert.equal(manual.action, "task_appended");
+  await waitForStatus(store, taskId, ["ready_for_review"]);
+  assert.equal(store.listRunsByTask(taskId)[0].executorId, "agy-acp");
+  const switched = await runtime.appendInstruction(taskId, {
+    text: "改用 Codex 审计", mode: "interrupt", addAsConstraint: false,
+  });
+  assert.equal(switched.run?.executorId, "codex-exec");
+  await waitForStatus(store, taskId, ["ready_for_review"]);
+});
+
+test("AGY resume excludes ACP history from both streaming and the saved answer", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "harness-replay-"));
+  const { HOME, PATH } = process.env;
+  process.env.HOME = dir;
+  process.env.PATH = `${dir}:${PATH}`;
+  t.after(() => {
+    process.env.HOME = HOME;
+    process.env.PATH = PATH;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  writeFileSync(join(dir, "agy"), `#!/usr/bin/env node
+const lines = require("node:readline").createInterface({ input: process.stdin });
+const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+const chunk = (text, sessionId = "saved") => send({
+  method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { text } } }
+});
+lines.on("line", line => {
+  const { id, method } = JSON.parse(line);
+  if (method === "session/load") chunk("上一轮的计划");
+  if (method === "session/prompt") {
+    chunk("其他会话", "other");
+    chunk("继续");
+    chunk("审计");
+  }
+  send({ id, result: {} });
+});
+`, { mode: 0o755 });
+  const chunks: string[] = [];
+  const handle = await new AgyAcpAdapter().startRun({
+    taskId: "task", runId: "second", cwd: dir, logFilePath: join(dir, "run.log"),
+    resumeSessionId: "saved", prompt: "可以", permLevel: "read_only",
+    onStream: (event) => chunks.push(String(event.data.text)),
+    onPermissionRequest: async () => ({ outcome: "cancelled", reason: "read_only" }),
+  });
+  try {
+    const result = await handle.done;
+    assert.equal(result.stopReason, "completed", result.errorMessage);
+    assert.deepEqual(chunks, ["继续", "审计"]);
+    assert.equal(result.summary, "继续审计");
+  } finally {
+    await handle.confirmStop();
+  }
+});
+
 test("M1-01, M1-02, M1-03 & T07 Git Merge Conflict: Delivery & Byte-Exact Fidelity", async () => {
   const baseDir = join(tmpdir(), `harness-audit-git-${Date.now()}`);
   const dataDir = join(baseDir, "data");
@@ -142,7 +231,7 @@ test("M1-01, M1-02, M1-03 & T07 Git Merge Conflict: Delivery & Byte-Exact Fideli
     writeFileSync(join(dirtyTask.worktreePath!, "uncommitted.txt"), "draft\n");
     assert.throws(() => runtime.completeTask(dirtyTask.id), /未交付/);
     assert.equal(existsSync(dirtyTask.worktreePath!), true);
-    runtime.discardTaskChanges(dirtyTask.id);
+    runtime.discardTaskChanges(dirtyTask.id, { confirmDiscard: true });
 
     // Case 1c: Committed on task branch (clean worktree!) without merging -> completeTask MUST refuse & preserve branch!
     const committedTask = (
@@ -160,7 +249,7 @@ test("M1-01, M1-02, M1-03 & T07 Git Merge Conflict: Delivery & Byte-Exact Fideli
     assert.throws(() => runtime.completeTask(committedTask.id), /未合并提交/);
     assert.equal(existsSync(committedTask.worktreePath!), true);
     assert.ok(git(repoDir, ["branch", "--list", committedTask.worktreeBranch!]).includes(committedTask.worktreeBranch!));
-    runtime.discardTaskChanges(committedTask.id);
+    runtime.discardTaskChanges(committedTask.id, { confirmDiscard: true });
 
     // --- M1-02: Task worktree switched to another branch, detached HEAD, OR HEAD changed (even empty commit) MUST be rejected by BOTH merge AND apply ---
     const switchTask = (
@@ -279,7 +368,7 @@ test("M1-01, M1-02, M1-03 & T07 Git Merge Conflict: Delivery & Byte-Exact Fideli
     assert.equal(git(repoDir, ["status", "--porcelain"]), "", "Main repo must remain clean after aborted merge");
     assert.equal(readFileSync(join(repoDir, "src/index.ts"), "utf8"), 'export const BASE = "main-change";\n');
     assert.equal(existsSync(conflictTask.worktreePath!), true, "Worktree preserved on merge conflict");
-    runtime.discardTaskChanges(conflictTask.id);
+    runtime.discardTaskChanges(conflictTask.id, { confirmDiscard: true });
   } finally {
     await runtime.shutdownAll();
     store.close();
@@ -550,7 +639,7 @@ test("M1-04 (T08 Honest Verification), CR-01, CR-02, CR-03, CR-05 & CR-07", asyn
     });
     assert.equal(mutateVerify.changedDuringVerify, true);
     assert.equal(mutateVerify.verificationStatus, "unverified");
-    runtime.discardTaskChanges(vTask.id);
+    runtime.discardTaskChanges(vTask.id, { confirmDiscard: true });
 
     // --- CR-01: Archived tasks (via complete, apply, AND merge) MUST NOT append/resume into main project root ---
     const archivedTask = (
@@ -1086,12 +1175,241 @@ test("CR-04 (Chinese Control Intent), CR-06 (Clear Assistant Cache) & Real Proce
     assert.equal(existsSync(join(taskA.worktreePath!, "a_late.txt")), false, "Task A must produce no delayed write");
     assert.equal(isProcessGroupAlive(pidB), false, "Process group B exited cleanly");
 
-    runtime.discardTaskChanges(taskA.id);
-    runtime.discardTaskChanges(taskB.id);
+    runtime.discardTaskChanges(taskA.id, { confirmDiscard: true });
+    runtime.discardTaskChanges(taskB.id, { confirmDiscard: true });
   } finally {
     await runtime.shutdownAll();
     await server.stop();
     store.close();
     rmSync(baseDir, { recursive: true, force: true });
   }
+});
+
+test("Product Audit Regressions: U01, U02, U03, U04 & U06", async (t) => {
+  const baseDir = mkdtempSync(join(tmpdir(), "harness-product-audit-"));
+  const gitRepoDir = join(baseDir, "git-repo");
+  createRepo(gitRepoDir, "main");
+  const plainDir = join(baseDir, "plain-dir");
+  mkdirSync(plainDir, { recursive: true });
+  const dataDir = join(baseDir, "data");
+  mkdirSync(dataDir, { recursive: true });
+
+  const store = new HarnessStore(join(dataDir, "harness.db"));
+  const observedRuns: Array<{ taskId: string; executorId: string; permLevel: string; cwd: string }> = [];
+  const activeRunResolvers = new Map<string, () => void>();
+
+  const makeControllableAdapter = (id: string): ExecutorAdapter => ({
+    id,
+    displayName: id,
+    defaultModel: `${id}-model`,
+    capabilities: {
+      streaming: true,
+      approvalGate: false,
+      cooperativeCancel: true,
+      sessionResume: false,
+      worktreeWrite: true,
+      structuredOutput: false,
+      quotaQuery: false,
+      verifiedLevel: "verified",
+    },
+    async checkHealth() {
+      return { available: true };
+    },
+    async startRun(req) {
+      observedRuns.push({
+        taskId: req.taskId,
+        executorId: id,
+        permLevel: req.permLevel,
+        cwd: req.cwd,
+      });
+      let finish!: () => void;
+      const done = new Promise<ExecutorRunResult>((resolve) => {
+        finish = () => resolve({ stopReason: "completed", summary: `${id} done` });
+        activeRunResolvers.set(req.runId, finish);
+      });
+      return {
+        runId: req.runId,
+        requestCancel() {
+          finish();
+        },
+        async confirmStop() {
+          finish();
+          return {
+            confirmed: true,
+            cancelSent: false,
+            method: "already_exited",
+            exitCode: 0,
+            exitSignal: null,
+            confirmedAt: new Date().toISOString(),
+          };
+        },
+        done,
+      };
+    },
+  });
+
+  const registry = new ExecutorRegistry();
+  registry.register(makeControllableAdapter("agy-acp"));
+  registry.register(makeControllableAdapter("codex-exec"));
+
+  const runtime = new TaskRuntimeEngine({ dataDir, store, registry });
+  const router = new CommandRouter(runtime);
+
+  t.after(async () => {
+    for (const resolve of activeRunResolvers.values()) resolve();
+    await runtime.shutdownAll();
+    store.close();
+    rmSync(baseDir, { recursive: true, force: true });
+  });
+
+  // --- U03: Plain directory defaults to read_only; Git repo defaults to worktree_write ---
+  const gitProj = runtime.registerProject({
+    name: "git-app",
+    rootPath: gitRepoDir,
+    scopePartition: "work",
+    defaultExecutorId: "agy-acp",
+  });
+  const plainProj = runtime.registerProject({
+    name: "plain-folder",
+    rootPath: plainDir,
+    scopePartition: "work",
+    defaultExecutorId: "agy-acp",
+  });
+  assert.equal(gitProj.isGitRepo, true);
+  assert.equal(gitProj.defaultPermLevel, "worktree_write");
+  assert.equal(plainProj.isGitRepo, false);
+  assert.equal(plainProj.defaultPermLevel, "read_only", "U03: non-Git directory MUST default to read_only");
+
+  // U03: Unbound project MUST refuse writable task and never fall back to process.cwd()
+  await assert.rejects(
+    () =>
+      runtime.createAndStartTask({
+        projectId: null,
+        title: "unbound-write",
+        goal: "write without project",
+        permLevel: "worktree_write",
+      }),
+    /未绑定本地项目/
+  );
+  const unboundReadOnly = await runtime.createAndStartTask({
+    projectId: null,
+    title: "unbound-ro",
+    goal: "read only question",
+    permLevel: "read_only",
+  });
+  assert.notEqual(observedRuns[observedRuns.length - 1].cwd, process.cwd(), "Must never fall back to process.cwd()");
+  activeRunResolvers.get(unboundReadOnly.run!.id)?.();
+  await waitForStatus(store, unboundReadOnly.task.id, ["ready_for_review"]);
+
+  // U03: Non-Git explicit direct-write MUST enforce directory-level write mutex
+  const updatedPlain = runtime.updateProject(plainProj.id, { defaultPermLevel: "worktree_write" })!;
+  assert.equal(updatedPlain.defaultPermLevel, "worktree_write");
+  const plainWrite1 = await runtime.createAndStartTask({
+    projectId: plainProj.id,
+    title: "plain-w1",
+    goal: "first write",
+    permLevel: "worktree_write",
+  });
+  await assert.rejects(
+    () =>
+      runtime.createAndStartTask({
+        projectId: plainProj.id,
+        title: "plain-w2",
+        goal: "second concurrent write",
+        permLevel: "worktree_write",
+      }),
+    /不支持多任务并发写入/
+  );
+  // Read-only task on same non-Git directory CAN still run concurrently
+  const plainRo = await runtime.createAndStartTask({
+    projectId: plainProj.id,
+    title: "plain-ro",
+    goal: "read while writing",
+    permLevel: "read_only",
+  });
+  activeRunResolvers.get(plainWrite1.run!.id)?.();
+  activeRunResolvers.get(plainRo.run!.id)?.();
+  await waitForStatus(store, plainWrite1.task.id, ["ready_for_review"]);
+  await waitForStatus(store, plainRo.task.id, ["ready_for_review"]);
+
+  // --- U06: Recommended pause phrase & control disambiguation contract ---
+  assert.equal(detectControlIntent("先暂停当前进行中的子代理"), "pause");
+  assert.equal(detectControlIntent("先暂停刚才那个任务"), "pause");
+  assert.equal(detectControlIntent("暂停功能怎么实现"), null);
+
+  const runTask1 = await runtime.createAndStartTask({
+    projectId: gitProj.id,
+    title: "整理登录接口",
+    goal: "refactor login",
+    permLevel: "worktree_write",
+  });
+  const runTask2 = await runtime.createAndStartTask({
+    projectId: gitProj.id,
+    title: "优化图表渲染",
+    goal: "optimize chart",
+    permLevel: "worktree_write",
+  });
+
+  // Two active tasks -> control pause returns disambiguation with kind="control" & allowCreateNew=false
+  const pauseDisambig = await router.handleCommand({
+    idempotencyKey: "u06-pause-disambig",
+    projectId: gitProj.id,
+    text: "先暂停当前进行中的子代理",
+  });
+  assert.equal(pauseDisambig.action, "disambiguation_required");
+  assert.equal(pauseDisambig.kind, "control");
+  assert.equal(pauseDisambig.allowCreateNew, false);
+
+  // --- U04: Appending from Super Assistant to a running task with queued items MUST queue (not interrupt/wipe) ---
+  await runtime.appendInstruction(runTask1.task.id, {
+    text: "已有排队要求1",
+    mode: "queue",
+    addAsConstraint: false,
+  });
+  assert.equal(runtime.getQueuedSupplements(runTask1.task.id).length, 1);
+
+  const runsBeforeAppend = store.listRunsByTask(runTask1.task.id).length;
+  // --- U01: Preserving read_only + explicit executor across disambiguation selection ---
+  const u01Selected = await router.handleCommand({
+    idempotencyKey: "u01-selected-ro",
+    projectId: gitProj.id,
+    taskId: runTask1.task.id,
+    executorId: "codex-exec",
+    permLevel: "read_only",
+    text: "综合说明两组接口异同",
+  });
+  assert.equal(u01Selected.action, "task_appended");
+  assert.equal(u01Selected.queued, true, "U04: Super Assistant append while running must queue instead of interrupting");
+  assert.equal(store.listRunsByTask(runTask1.task.id).length, runsBeforeAppend);
+  assert.equal(runtime.getQueuedSupplements(runTask1.task.id).length, 2, "Existing queued supplement must be preserved");
+
+  // Finish initial run of runTask1 -> auto-drains queued supplements and MUST respect read_only + codex-exec!
+  const beforeDrainCount = observedRuns.length;
+  activeRunResolvers.get(runTask1.run!.id)?.();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(observedRuns.length > beforeDrainCount, "Queued supplements should auto-start next run");
+  const drainedRun = observedRuns[observedRuns.length - 1];
+  assert.equal(drainedRun.taskId, runTask1.task.id);
+  assert.equal(drainedRun.permLevel, "read_only", "U01: read_only MUST survive disambiguation & queued drain");
+  assert.equal(drainedRun.executorId, "codex-exec", "U01: explicit executorId MUST survive disambiguation & drain");
+
+  // Finish remaining runs
+  for (const resolve of activeRunResolvers.values()) resolve();
+  await waitForStatus(store, runTask1.task.id, ["ready_for_review"]);
+  await waitForStatus(store, runTask2.task.id, ["ready_for_review"]);
+
+  // --- U02: deleteTask & discardTaskChanges refuse unconfirmed destruction of undelivered files ---
+  writeFileSync(join(runTask1.task.worktreePath!, "src/unaccepted.ts"), "export const keep = true;\n");
+  const summary = runtime.inspectTaskUndelivered(runTask1.task.id);
+  assert.equal(summary.hasAny, true);
+  assert.equal(summary.changedFileCount, 1);
+  assert.ok(summary.changedFiles.includes("src/unaccepted.ts"));
+
+  assert.throws(() => runtime.deleteTask(runTask1.task.id), /未交付/);
+  assert.throws(() => runtime.discardTaskChanges(runTask1.task.id), /未交付/);
+  assert.equal(existsSync(join(runTask1.task.worktreePath!, "src/unaccepted.ts")), true, "Unconfirmed delete MUST keep files");
+
+  assert.equal(runtime.deleteTask(runTask1.task.id, { confirmDiscard: true }), true);
+  assert.equal(existsSync(runTask1.task.worktreePath!), false);
+  assert.equal(runtime.deleteTask(runTask2.task.id), true, "Clean task with zero undelivered work can delete directly");
 });

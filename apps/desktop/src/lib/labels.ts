@@ -1,5 +1,35 @@
 import { formatVerificationLabel, type TaskStatus, type VerificationStatus } from "@personal-agent/shared";
 
+/**
+ * U05: Single source of truth for grouping tasks across Sidebar, Kanban Board, and project badges.
+ * - `failed` and `rate_limited` are surfaced under "待我处理" (never buried in archived/completed).
+ * - `archived` and `cancelled` live under "已结束" (never conflated with failures).
+ */
+export const TASK_GROUPS: Array<{
+  key: "needs_attention" | "active" | "review" | "closed";
+  label: string;
+  dot: "amber" | "blue" | "sage" | "neutral";
+  statuses: TaskStatus[];
+}> = [
+  { key: "needs_attention", label: "待我处理", dot: "amber", statuses: ["needs_input", "failed", "rate_limited"] },
+  { key: "active", label: "执行与等待", dot: "blue", statuses: ["running", "queued", "paused"] },
+  { key: "review", label: "待验收", dot: "sage", statuses: ["ready_for_review"] },
+  { key: "closed", label: "已结束", dot: "neutral", statuses: ["archived", "cancelled"] },
+];
+
+export const ACTIVE_TASK_GROUPS = TASK_GROUPS.filter((g) => g.key !== "closed");
+export const CLOSED_TASK_STATUSES: TaskStatus[] = ["archived", "cancelled"];
+
+export function isProjectBadgeTaskStatus(status: TaskStatus): boolean {
+  return (
+    status === "needs_input" ||
+    status === "failed" ||
+    status === "rate_limited" ||
+    status === "running" ||
+    status === "ready_for_review"
+  );
+}
+
 export function friendlyExecutorName(executorId: string | null | undefined): string {
   if (!executorId) return "默认助理";
   const map: Record<string, string> = {

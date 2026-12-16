@@ -13,6 +13,8 @@ import type {
   Run,
   SubmitCommandInput,
   Task,
+  UndeliveredSummary,
+  UpdateProjectInput,
   VerificationStatus,
   WsServerMessage,
 } from "@personal-agent/shared";
@@ -41,6 +43,7 @@ export interface TaskDetailPayload {
   artifacts: Artifact[];
   events: HarnessEvent[];
   queuedSupplements?: QueuedSupplementItem[];
+  undelivered?: UndeliveredSummary;
 }
 
 export class HarnessApiClient {
@@ -128,6 +131,9 @@ export class HarnessApiClient {
   createProject(input: CreateProjectInput) {
     return this.request<{ project: Project }>("POST", "/api/projects", input);
   }
+  updateProject(id: string, patch: UpdateProjectInput) {
+    return this.request<{ project: Project }>("PATCH", `/api/projects/${id}`, patch);
+  }
   deleteProject(id: string) {
     return this.request<{ deleted: boolean }>("DELETE", `/api/projects/${id}`);
   }
@@ -163,8 +169,12 @@ export class HarnessApiClient {
   getTaskDetail(id: string) {
     return this.request<TaskDetailPayload>("GET", `/api/tasks/${id}`);
   }
-  deleteTask(id: string) {
-    return this.request<{ deleted: boolean }>("DELETE", `/api/tasks/${id}`);
+  getTaskUndelivered(id: string) {
+    return this.request<{ undelivered: UndeliveredSummary }>("GET", `/api/tasks/${id}/undelivered`);
+  }
+  deleteTask(id: string, opts?: { confirmDiscard?: boolean }) {
+    const q = opts?.confirmDiscard ? "?confirmDiscard=true" : "";
+    return this.request<{ deleted: boolean }>("DELETE", `/api/tasks/${id}${q}`, opts);
   }
   completeTask(id: string) {
     return this.request<{ task: Task }>("POST", `/api/tasks/${id}/complete`);
@@ -227,8 +237,10 @@ export class HarnessApiClient {
       commitMessage,
     });
   }
-  discardTask(id: string) {
-    return this.request<{ task: Task }>("POST", `/api/tasks/${id}/discard`);
+  discardTask(id: string, opts?: { confirmDiscard?: boolean }) {
+    return this.request<{ task: Task }>("POST", `/api/tasks/${id}/discard`, {
+      confirmDiscard: Boolean(opts?.confirmDiscard),
+    });
   }
   openInIde(id: string, ide: "cursor" | "vscode" | "antigravity" | "zed" | "finder") {
     return this.request<{ opened: boolean; path: string }>("POST", `/api/tasks/${id}/open-ide`, { ide });

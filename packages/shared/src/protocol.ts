@@ -65,6 +65,8 @@ export const CommandRouteResultSchema = z.discriminatedUnion("action", [
     deduplicated: z.boolean().default(false),
     prompt: z.string(),
     candidates: z.array(DisambiguationCandidateSchema),
+    kind: z.enum(["supplement", "control"]).optional(),
+    allowCreateNew: z.boolean().optional(),
   }),
   z.object({
     action: z.literal("direct_reply"),
@@ -102,6 +104,23 @@ export const ApplyTaskInputSchema = z.object({
   snapshotId: z.string().min(1),
 });
 export type ApplyTaskInput = z.infer<typeof ApplyTaskInputSchema>;
+
+export const ConfirmDiscardInputSchema = z.object({
+  confirmDiscard: z.boolean().optional(),
+});
+export type ConfirmDiscardInput = z.infer<typeof ConfirmDiscardInputSchema>;
+
+export const UndeliveredSummarySchema = z.object({
+  hasAny: z.boolean(),
+  hasUncommitted: z.boolean(),
+  unmergedCommitCount: z.number().int().nonnegative(),
+  hasCandidateDiff: z.boolean(),
+  changedFileCount: z.number().int().nonnegative(),
+  changedFiles: z.array(z.string()),
+  worktreeBranch: z.string().nullable(),
+  targetBranch: z.string().nullable(),
+});
+export type UndeliveredSummary = z.infer<typeof UndeliveredSummarySchema>;
 
 export const HandoffTaskInputSchema = z.object({
   executorId: z.string().min(1),

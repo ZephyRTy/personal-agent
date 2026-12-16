@@ -12,6 +12,13 @@ import {
   Sparkles,
 } from "lucide-react";
 
+import {
+  ACTIVE_TASK_GROUPS,
+  CLOSED_TASK_STATUSES,
+  friendlyStatusLabel,
+  isProjectBadgeTaskStatus,
+} from "../lib/labels.ts";
+
 export type AppView = "assistant" | "task" | "board" | "settings";
 
 interface SidebarProps {
@@ -27,17 +34,6 @@ interface SidebarProps {
   onSelectView: (view: AppView) => void;
   onSelectTask: (taskId: string) => void;
 }
-
-const ACTIVE_GROUPS: Array<{
-  key: string;
-  label: string;
-  dot: "amber" | "blue" | "sage" | "rose";
-  statuses: Task["status"][];
-}> = [
-  { key: "needs_input", label: "待我处理", dot: "amber", statuses: ["needs_input"] },
-  { key: "running", label: "进行中", dot: "blue", statuses: ["running", "queued", "paused", "rate_limited"] },
-  { key: "review", label: "待验收", dot: "sage", statuses: ["ready_for_review"] },
-];
 
 export function Sidebar({
   online,
@@ -74,14 +70,10 @@ export function Sidebar({
     };
   }, [switcherOpen]);
 
-  const doneTasks = projectTasks.filter(
-    (t) => t.status === "archived" || t.status === "cancelled" || t.status === "failed"
-  );
+  const closedTasks = projectTasks.filter((t) => CLOSED_TASK_STATUSES.includes(t.status));
 
   const countPendingForProject = (pid: string) =>
-    allTasks.filter(
-      (t) => t.projectId === pid && (t.status === "needs_input" || t.status === "running" || t.status === "ready_for_review")
-    ).length;
+    allTasks.filter((t) => t.projectId === pid && isProjectBadgeTaskStatus(t.status)).length;
 
   return (
     <aside className="sidebar" aria-label="项目与子代理导航">
@@ -186,7 +178,7 @@ export function Sidebar({
           </div>
         ) : (
           <>
-            {ACTIVE_GROUPS.map((g) => {
+            {ACTIVE_TASK_GROUPS.map((g) => {
               const items = projectTasks.filter((t) => g.statuses.includes(t.status));
               if (items.length === 0) return null;
               return (
@@ -198,6 +190,8 @@ export function Sidebar({
                   <ul className="sidebar-task-list" role="list">
                     {items.map((t) => {
                       const isActive = activeView === "task" && selectedTaskId === t.id;
+                      const needsSubLabel =
+                        t.status === "failed" || t.status === "rate_limited" || t.status === "paused";
                       return (
                         <li key={t.id}>
                           <button
@@ -206,6 +200,17 @@ export function Sidebar({
                             onClick={() => onSelectTask(t.id)}
                           >
                             <span className="sidebar-task-title">{t.title}</span>
+                            {needsSubLabel && (
+                              <span
+                                style={{
+                                  fontSize: "11px",
+                                  flexShrink: 0,
+                                  color: t.status === "paused" ? "var(--ink-muted)" : "var(--rose)",
+                                }}
+                              >
+                                {friendlyStatusLabel(t.status)}
+                              </span>
+                            )}
                           </button>
                         </li>
                       );
@@ -221,7 +226,7 @@ export function Sidebar({
               </div>
             )}
 
-            {doneTasks.length > 0 && (
+            {closedTasks.length > 0 && (
               <div className="sidebar-group">
                 <button
                   type="button"
@@ -229,7 +234,7 @@ export function Sidebar({
                   aria-expanded={showDone}
                   onClick={() => setShowDone((v) => !v)}
                 >
-                  <span>已完成 ({doneTasks.length})</span>
+                  <span>已结束 ({closedTasks.length})</span>
                   {showDone ? (
                     <ChevronDown size={13} aria-hidden="true" />
                   ) : (
@@ -238,7 +243,7 @@ export function Sidebar({
                 </button>
                 {showDone && (
                   <ul className="sidebar-task-list" role="list">
-                    {doneTasks.map((t) => {
+                    {closedTasks.map((t) => {
                       const isActive = activeView === "task" && selectedTaskId === t.id;
                       return (
                         <li key={t.id}>
@@ -249,6 +254,11 @@ export function Sidebar({
                             onClick={() => onSelectTask(t.id)}
                           >
                             <span className="sidebar-task-title">{t.title}</span>
+                            {t.status === "cancelled" && (
+                              <span style={{ fontSize: "11px", flexShrink: 0, color: "var(--ink-muted)" }}>
+                                已取消
+                              </span>
+                            )}
                           </button>
                         </li>
                       );

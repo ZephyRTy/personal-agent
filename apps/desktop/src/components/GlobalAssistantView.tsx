@@ -1,7 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import type { CommandRouteResult, ExecutorConfig, Project } from "@personal-agent/shared";
-import { ArrowUp, ArrowUpRight, CornerDownRight, FolderGit2, FolderPlus, ShieldCheck, Trash2, X } from "lucide-react";
-import { friendlyExecutorName, friendlyStatusLabel } from "../lib/labels.ts";
+import type { CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
+import {
+  ArrowUp,
+  ArrowUpRight,
+  CornerDownRight,
+  FolderGit2,
+  FolderPlus,
+  Settings,
+  ShieldCheck,
+  Trash2,
+  X,
+} from "lucide-react";
+import { friendlyExecutorName, friendlyStatusLabel, statusTone } from "../lib/labels.ts";
 import { MarkdownContent } from "./MarkdownContent.tsx";
 
 export interface GlobalFeedEntry {
@@ -11,17 +21,36 @@ export interface GlobalFeedEntry {
   status: "pending" | "done" | "error";
   result?: CommandRouteResult;
   error?: string;
+  requestMeta?: {
+    projectId?: string;
+    executorId?: string;
+    permLevel?: "read_only" | "worktree_write";
+  };
+  disambiguationResolved?: boolean;
 }
 
 interface GlobalAssistantViewProps {
   activeProject: Project | null;
   projects: Project[];
+  tasks: Task[];
   executors: ExecutorConfig[];
+  scope: "project" | "all";
+  onChangeScope: (scope: "project" | "all") => void;
+  draft: string;
+  onChangeDraft: (val: string) => void;
+  readOnlyMode: boolean;
+  onChangeReadOnlyMode: (val: boolean) => void;
+  executorId: string;
+  onChangeExecutorId: (val: string) => void;
   feed: GlobalFeedEntry[];
   attachedTask: { id: string; title: string } | null;
+  onAttachTask: (task: Task) => void;
   onDetachTask: () => void;
+  projectBanner: { tone: "sage" | "amber"; text: string } | null;
+  onDismissBanner: () => void;
   onClearFeed: () => Promise<void>;
   onAddProjectFolder: () => Promise<void>;
+  onOpenSettings: () => void;
   onSubmitAssistant: (payload: {
     text: string;
     projectId?: string;
@@ -30,37 +59,46 @@ interface GlobalAssistantViewProps {
     permLevel?: "read_only" | "worktree_write";
     forceNewTask?: boolean;
     scopeLabel: string;
+    resolvedEntryId?: string;
   }) => Promise<void>;
   onOpenTask: (taskId: string) => void;
+}
+
+function receiptActionLabel(status: Task["status"]): string {
+  if (status === "needs_input") return "去确认";
+  if (status === "ready_for_review") return "去验收";
+  if (status === "failed" || status === "rate_limited") return "去处理";
+  return "进入子代理空间";
 }
 
 export function GlobalAssistantView({
   activeProject,
   projects,
+  tasks,
   executors,
+  scope,
+  onChangeScope,
+  draft,
+  onChangeDraft,
+  readOnlyMode,
+  onChangeReadOnlyMode,
+  executorId,
+  onChangeExecutorId,
   feed,
   attachedTask,
+  onAttachTask,
   onDetachTask,
+  projectBanner,
+  onDismissBanner,
   onClearFeed,
   onAddProjectFolder,
+  onOpenSettings,
   onSubmitAssistant,
   onOpenTask,
 }: GlobalAssistantViewProps) {
-  const [scope, setScope] = useState<"project" | "all">(activeProject ? "project" : "all");
-  const [text, setText] = useState("");
-  const [executorId, setExecutorId] = useState("");
-  const [readOnlyMode, setReadOnlyMode] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!activeProject) {
-      setScope("all");
-    } else {
-      setScope("project");
-    }
-  }, [activeProject?.id]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -68,12 +106,21 @@ export function GlobalAssistantView({
 
   const effectiveScope = activeProject && scope === "project" ? "project" : "all";
   const scopeLabel = effectiveScope === "project" && activeProject ? activeProject.name : "全部项目";
+  const scopedTasks =
+    effectiveScope === "project" && activeProject
+      ? tasks.filter((t) => t.projectId === activeProject.id)
+      : tasks;
+  const hasRunningTaskInScope = scopedTasks.some(
+    (t) => t.status === "running" || t.status === "needs_input" || t.status === "queued"
+  );
+
+  const projectNameById = (projectId: string | null | undefined) =>
+    projectId ? projects.find((p) => p.id === projectId)?.name ?? null : null;
 
   const handleSend = async () => {
-    const trimmed = text.trim();
+    const trimmed = draft.trim();
     if (!trimmed || sending) return;
-    // Clear input immediately so the message appears in the dialogue stream right away
-    setText("");
+    onChangeDraft("");
     setSending(true);
     setError(null);
     try {
@@ -92,17 +139,22 @@ export function GlobalAssistantView({
     }
   };
 
+  // U06: Only suggest pausing when there is an active task in current scope
   const suggestionHints =
     effectiveScope === "project" && activeProject
       ? [
           `梳理 ${activeProject.name} 的目录结构并列出风险点`,
-          "先暂停当前进行中的子代理",
+          hasRunningTaskInScope
+            ? "先暂停当前进行中的子代理"
+            : `分析 ${activeProject.name} 的核心模块依赖关系（只读）`,
           "@deepseek 帮我对比两个实现方案的取舍",
         ]
       : [
-          "先暂停刚才那个任务",
+          hasRunningTaskInScope
+            ? "先暂停刚才那个任务"
+            : "总结当前所有项目的任务进度",
           "@deepseek 帮我对比两个架构方案的取舍",
-          projects[0] ? `@${projects[0].name} 梳理项目结构并列出风险点` : "帮我起草一份接口设计方案",
+          projects[0] ? `@${projects[0].name} 梳理项目结构并列出风险点` : "帮我梳理系统模块拆分思路",
         ];
 
   if (!activeProject && projects.length === 0) {
@@ -118,17 +170,22 @@ export function GlobalAssistantView({
               </div>
               <h1 className="doc-title">选择一个本地项目目录</h1>
               <p style={{ margin: 0, color: "var(--ink-secondary)", fontSize: "14px", lineHeight: 1.65 }}>
-                添加项目后，你可以直接在超级助理中对话与派发子代理；所有代码改动都会在独立工作区中推进，完成后由你审阅再合并。
+                添加目录后即可在超级助理中对话与派发子代理：Git 项目的代码改动会在独立分支推进，验收后再应用或合并；非 Git 普通目录默认只读保护。
               </p>
-              <button
-                type="button"
-                className="btn btn-primary"
-                style={{ marginBlockStart: 4 }}
-                onClick={() => void onAddProjectFolder()}
-              >
-                <FolderPlus size={15} aria-hidden="true" />
-                <span>选择本地目录…</span>
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBlockStart: 4 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void onAddProjectFolder()}
+                >
+                  <FolderPlus size={15} aria-hidden="true" />
+                  <span>选择本地目录…</span>
+                </button>
+                <button type="button" className="btn btn-ghost" onClick={onOpenSettings}>
+                  <Settings size={14} aria-hidden="true" />
+                  <span>检查 AI 助理设置</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -152,15 +209,21 @@ export function GlobalAssistantView({
                   onClick={() => void onClearFeed()}
                 >
                   <Trash2 size={13} aria-hidden="true" />
-                  <span>清空记录</span>
+                  <span>
+                    {effectiveScope === "project" && activeProject
+                      ? `清空「${activeProject.name}」记录`
+                      : "清空全局记录"}
+                  </span>
                 </button>
               )}
             </div>
             <div className="doc-meta-line">
               <span>
                 {effectiveScope === "project" && activeProject
-                  ? `在「${activeProject.name}」内直接对话与派发子代理；派发后紧接着说话会自动补充给该子代理`
-                  : "跨项目统一指挥、派发或控制子代理，或直接发起综合问答"}
+                  ? activeProject.isGitRepo
+                    ? `在「${activeProject.name}」内发起新任务或问答；代码改动在独立分支推进，补充旧任务可进入左侧任务线程`
+                    : `在普通目录「${activeProject.name}」（非 Git）内工作；当前默认${activeProject.defaultPermLevel === "read_only" ? "只读分析" : "直接修改原目录（串行互斥）"}`
+                  : "跨项目统一问答、查询进度或通过 @项目名 / 控制指令调度子代理"}
               </span>
             </div>
             {activeProject && (
@@ -170,7 +233,7 @@ export function GlobalAssistantView({
                   role="tab"
                   aria-selected={effectiveScope === "project"}
                   className={`scope-segment-btn ${effectiveScope === "project" ? "active" : ""}`}
-                  onClick={() => setScope("project")}
+                  onClick={() => onChangeScope("project")}
                 >
                   当前项目 · {activeProject.name}
                 </button>
@@ -179,13 +242,27 @@ export function GlobalAssistantView({
                   role="tab"
                   aria-selected={effectiveScope === "all"}
                   className={`scope-segment-btn ${effectiveScope === "all" ? "active" : ""}`}
-                  onClick={() => setScope("all")}
+                  onClick={() => onChangeScope("all")}
                 >
                   全部项目
                 </button>
               </div>
             )}
           </header>
+
+          {projectBanner && (
+            <div className={`delivery-bar ${projectBanner.tone === "sage" ? "" : "amber"}`} role="status">
+              <span style={{ fontSize: "13px" }}>{projectBanner.text}</span>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭提示"
+                onClick={onDismissBanner}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
           {feed.length === 0 && (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8, paddingBlock: 8 }}>
@@ -195,7 +272,7 @@ export function GlobalAssistantView({
                   type="button"
                   className="btn"
                   style={{ fontSize: "13px", color: "var(--ink-secondary)" }}
-                  onClick={() => setText(hint)}
+                  onClick={() => onChangeDraft(hint)}
                 >
                   {hint}
                 </button>
@@ -206,12 +283,20 @@ export function GlobalAssistantView({
           <section className="dialogue-stream" aria-label="超级助理对话">
             {feed.map((entry) => {
               const r = entry.result;
+              const liveCreatedTask =
+                r?.action === "task_created" ? tasks.find((t) => t.id === r.task.id) ?? null : null;
+              const liveAppendedTask =
+                r?.action === "task_appended" ? tasks.find((t) => t.id === r.taskId) ?? null : null;
+              const liveControlTask =
+                r?.action === "control_executed" ? tasks.find((t) => t.id === r.taskId) ?? null : null;
+
               return (
                 <div key={entry.id} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                   <div className="msg-user-wrap">
                     <div className="msg-user-bubble">
                       <div style={{ fontSize: "11px", color: "var(--ink-muted)", marginBlockEnd: 3 }}>
                         {entry.scopeLabel}
+                        {entry.requestMeta?.permLevel === "read_only" ? " · 仅分析不改代码" : ""}
                       </div>
                       {entry.inputText}
                     </div>
@@ -228,80 +313,160 @@ export function GlobalAssistantView({
                     {entry.status === "error" && (
                       <div className="delivery-bar rose" role="alert">
                         <span style={{ fontSize: "13px" }}>发送失败：{entry.error ?? "未知错误"}</span>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => onChangeDraft(entry.inputText)}
+                        >
+                          编辑重发
+                        </button>
                       </div>
                     )}
 
                     {r?.action === "task_created" && (
                       <div className="delivery-bar neutral">
                         <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
-                          <span>已派发子代理「{r.task.title}」并开始推进</span>
-                          {r.task.permLevel === "read_only" && <span className="pill amber">只读分析</span>}
+                          <span>已派发子代理「{liveCreatedTask?.title ?? r.task.title}」</span>
+                          {liveCreatedTask ? (
+                            <span className={`pill ${statusTone(liveCreatedTask.status)}`}>
+                              {friendlyStatusLabel(liveCreatedTask.status)}
+                            </span>
+                          ) : (
+                            <span className="pill">任务已删除</span>
+                          )}
+                          {(liveCreatedTask?.permLevel ?? r.task.permLevel) === "read_only" && (
+                            <span className="pill amber">只读分析</span>
+                          )}
                         </div>
-                        <button type="button" className="btn" onClick={() => onOpenTask(r.task.id)}>
-                          <span>进入子代理空间</span>
-                          <ArrowUpRight size={14} aria-hidden="true" />
-                        </button>
+                        <div className="delivery-bar-actions">
+                          {liveCreatedTask &&
+                            liveCreatedTask.status !== "archived" &&
+                            liveCreatedTask.status !== "cancelled" &&
+                            effectiveScope === "project" && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost"
+                                onClick={() => onAttachTask(liveCreatedTask)}
+                              >
+                                继续补充
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={!liveCreatedTask}
+                            onClick={() => onOpenTask(r.task.id)}
+                          >
+                            <span>{liveCreatedTask ? receiptActionLabel(liveCreatedTask.status) : "已删除"}</span>
+                            {liveCreatedTask && <ArrowUpRight size={14} aria-hidden="true" />}
+                          </button>
+                        </div>
                       </div>
                     )}
 
                     {r?.action === "task_appended" && (
                       <div className="delivery-bar neutral">
-                        <div className="delivery-bar-text">
+                        <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
                           <span>{r.message}</span>
-                          {r.queued && <span className="pill">已排队</span>}
+                          {r.queued && <span className="pill">已排入下一轮</span>}
+                          {liveAppendedTask ? (
+                            <span className={`pill ${statusTone(liveAppendedTask.status)}`}>
+                              {friendlyStatusLabel(liveAppendedTask.status)}
+                            </span>
+                          ) : (
+                            <span className="pill">任务已删除</span>
+                          )}
                         </div>
-                        <button type="button" className="btn" onClick={() => onOpenTask(r.taskId)}>
-                          <span>查看子代理</span>
-                          <ArrowUpRight size={14} aria-hidden="true" />
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={!liveAppendedTask}
+                          onClick={() => onOpenTask(r.taskId)}
+                        >
+                          <span>{liveAppendedTask ? receiptActionLabel(liveAppendedTask.status) : "已删除"}</span>
+                          {liveAppendedTask && <ArrowUpRight size={14} aria-hidden="true" />}
                         </button>
                       </div>
                     )}
 
                     {r?.action === "control_executed" && (
                       <div className="delivery-bar neutral">
-                        <span>
-                          已处理：子代理现在处于「{friendlyStatusLabel(r.status as any)}」
-                        </span>
-                        <button type="button" className="btn" onClick={() => onOpenTask(r.taskId)}>
-                          <span>查看子代理</span>
+                        <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
+                          <span>
+                            已处理：子代理现在处于「
+                            {friendlyStatusLabel((liveControlTask?.status ?? r.status) as Task["status"])}」
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={!liveControlTask}
+                          onClick={() => onOpenTask(r.taskId)}
+                        >
+                          <span>{liveControlTask ? "查看子代理" : "已删除"}</span>
                         </button>
                       </div>
                     )}
 
                     {r?.action === "disambiguation_required" && (
                       <div className="approval-box">
-                        <div className="approval-title">{r.prompt}</div>
+                        <div className="approval-title">
+                          <span>{r.prompt}</span>
+                          {entry.disambiguationResolved && (
+                            <span className="pill sage" style={{ fontSize: "11.5px" }}>
+                              已选择
+                            </span>
+                          )}
+                        </div>
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                          {r.candidates.map((c) => (
+                          {r.candidates.map((c) => {
+                            const projName = projectNameById(c.projectId);
+                            const statusText = friendlyStatusLabel(c.status as Task["status"]);
+                            return (
+                              <button
+                                key={c.taskId}
+                                type="button"
+                                className="btn"
+                                disabled={sending || Boolean(entry.disambiguationResolved)}
+                                onClick={() =>
+                                  void onSubmitAssistant({
+                                    text: entry.inputText,
+                                    taskId: c.taskId,
+                                    projectId: entry.requestMeta?.projectId,
+                                    executorId: entry.requestMeta?.executorId,
+                                    permLevel: entry.requestMeta?.permLevel,
+                                    scopeLabel: entry.scopeLabel,
+                                    resolvedEntryId: entry.id,
+                                  })
+                                }
+                              >
+                                <span>{c.title}</span>
+                                <span style={{ fontSize: "11.5px", color: "var(--ink-muted)" }}>
+                                  {projName ? `${projName} · ${statusText}` : statusText}
+                                </span>
+                              </button>
+                            );
+                          })}
+                          {r.kind !== "control" && r.allowCreateNew !== false && (
                             <button
-                              key={c.taskId}
                               type="button"
-                              className="btn"
+                              className="btn btn-ghost"
+                              disabled={sending || Boolean(entry.disambiguationResolved)}
                               onClick={() =>
                                 void onSubmitAssistant({
                                   text: entry.inputText,
-                                  taskId: c.taskId,
+                                  projectId: entry.requestMeta?.projectId,
+                                  executorId: entry.requestMeta?.executorId,
+                                  permLevel: entry.requestMeta?.permLevel,
+                                  forceNewTask: true,
                                   scopeLabel: entry.scopeLabel,
+                                  resolvedEntryId: entry.id,
                                 })
                               }
                             >
-                              {c.title}
+                              作为新子代理派发
                             </button>
-                          ))}
-                          <button
-                            type="button"
-                            className="btn btn-ghost"
-                            onClick={() =>
-                              void onSubmitAssistant({
-                                text: entry.inputText,
-                                projectId: effectiveScope === "project" && activeProject ? activeProject.id : undefined,
-                                forceNewTask: true,
-                                scopeLabel: entry.scopeLabel,
-                              })
-                            }
-                          >
-                            作为新子代理派发
-                          </button>
+                          )}
                         </div>
                       </div>
                     )}
@@ -323,7 +488,7 @@ export function GlobalAssistantView({
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minInlineSize: 0 }}>
                 <CornerDownRight size={13} style={{ flexShrink: 0 }} aria-hidden="true" />
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  继续补充至子代理「{attachedTask.title}」
+                  将补充至子代理「{attachedTask.title}」（运行中将排入下一轮）
                 </span>
               </span>
               <button
@@ -333,7 +498,7 @@ export function GlobalAssistantView({
                 onClick={onDetachTask}
               >
                 <X size={12} aria-hidden="true" />
-                <span>切回新对话</span>
+                <span>取消补充</span>
               </button>
             </div>
           )}
@@ -352,14 +517,16 @@ export function GlobalAssistantView({
               rows={2}
               placeholder={
                 attachedTask
-                  ? `补充要求或约束给「${attachedTask.title}」（点上方「切回新对话」可派发新子代理）…`
+                  ? `补充要求或约束给「${attachedTask.title}」（点上方「取消补充」可发起新任务）…`
                   : effectiveScope === "project" && activeProject
-                    ? `在「${activeProject.name}」内安排工作、分析需求或控制子代理…`
-                    : "跨项目安排工作、控制子代理或直接提问…"
+                    ? `在「${activeProject.name}」内安排新工作、分析需求或控制子代理…`
+                    : "跨项目提问、查询进度或通过 @项目名 派发子代理…"
               }
-              value={text}
-              onChange={(e) => setText(e.target.value)}
+              value={draft}
+              onChange={(e) => onChangeDraft(e.target.value)}
               onKeyDown={(e) => {
+                // U07: Never submit while IME composition (e.g. macOS Pinyin candidate confirm) is active
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   void handleSend();
@@ -373,7 +540,7 @@ export function GlobalAssistantView({
               type="button"
               className={`chip-toggle ${readOnlyMode ? "active" : ""}`}
               aria-pressed={readOnlyMode}
-              onClick={() => setReadOnlyMode((v) => !v)}
+              onClick={() => onChangeReadOnlyMode(!readOnlyMode)}
             >
               <ShieldCheck size={13} aria-hidden="true" />
               <span>仅分析不改代码</span>
@@ -384,7 +551,7 @@ export function GlobalAssistantView({
                 aria-label="指定助理"
                 className="agent-select"
                 value={executorId}
-                onChange={(e) => setExecutorId(e.target.value)}
+                onChange={(e) => onChangeExecutorId(e.target.value)}
               >
                 <option value="">自动选择</option>
                 {executors
@@ -399,7 +566,7 @@ export function GlobalAssistantView({
                 type="button"
                 className="send-circle-btn"
                 aria-label="发送"
-                disabled={sending || !text.trim()}
+                disabled={sending || !draft.trim()}
                 onClick={() => void handleSend()}
               >
                 <ArrowUp size={16} aria-hidden="true" />

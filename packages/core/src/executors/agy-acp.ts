@@ -85,6 +85,7 @@ export class AgyAcpAdapter implements ExecutorAdapter {
     ensureAgyHarnessProfile();
     const env = buildOfficialAgyEnv();
     let activeSessionId: string | undefined;
+    let prompting = false;
     let rateLimited = false;
     let replyText = "";
 
@@ -105,6 +106,8 @@ export class AgyAcpAdapter implements ExecutorAdapter {
       env,
       logFile: req.logFilePath,
       onUpdate: (params) => {
+        // session/load replays prior turns. Only the current prompt owns live output.
+        if (!prompting || params.sessionId !== activeSessionId) return;
         const u = params.update;
         const kind = u?.sessionUpdate;
         if (kind === "agent_thought_chunk") {
@@ -150,7 +153,6 @@ export class AgyAcpAdapter implements ExecutorAdapter {
         if (req.resumeSessionId) {
           await transport.loadSession(req.resumeSessionId, req.cwd);
           activeSessionId = req.resumeSessionId;
-          replyText = "";
         } else {
           const sess = await transport.newSession(req.cwd);
           activeSessionId = sess.sessionId;
@@ -166,6 +168,7 @@ export class AgyAcpAdapter implements ExecutorAdapter {
           await transport.setMode(activeSessionId, modeId);
         }
 
+        prompting = true;
         const promptRes = await transport.prompt(activeSessionId!, req.prompt, req.timeoutMs ?? 180_000);
         const stopReason = promptRes?.stopReason === "cancelled" ? "cancelled" : rateLimited ? "rate_limited" : "completed";
         return {
@@ -182,6 +185,8 @@ export class AgyAcpAdapter implements ExecutorAdapter {
           errorMessage: err?.message ?? String(err),
           usage: { durationMs: Date.now() - startedAt },
         };
+      } finally {
+        prompting = false;
       }
     })();
 

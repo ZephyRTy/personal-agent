@@ -771,13 +771,18 @@ test("Super Assistant Semantic Brain Routing, Codex-style Apply Diff, and Daemon
     assert.equal(passVerify.json.snapshot.verificationStatus, "verified_pass");
     assert.equal(passVerify.json.snapshot.verificationEvidence.includes("all-green-ok"), true);
 
-    // 9. M1-01: Complete MUST refuse while undelivered changes exist; explicit DELETE cleans worktree & DB
+    // 9. M1-01 + U02: Complete AND unconfirmed DELETE MUST refuse while undelivered changes exist; confirmed DELETE cleans worktree & DB
     const completeRefused = await api(server, "POST", `/api/tasks/${conflictTaskId}/complete`);
     assert.equal(completeRefused.status, 422);
     assert.match(String(completeRefused.json.error), /未交付/);
     assert.equal(existsSync(conflictTask.worktreePath!), true);
 
-    const delRes = await api(server, "DELETE", `/api/tasks/${conflictTaskId}`);
+    const delRefused = await api(server, "DELETE", `/api/tasks/${conflictTaskId}`);
+    assert.equal(delRefused.status, 422);
+    assert.match(String(delRefused.json.error), /未交付/);
+    assert.equal(existsSync(conflictTask.worktreePath!), true);
+
+    const delRes = await api(server, "DELETE", `/api/tasks/${conflictTaskId}?confirmDiscard=true`);
     assert.equal(delRes.status, 200);
     assert.equal(delRes.json.deleted, true);
     assert.equal(store.getTask(conflictTaskId), null);

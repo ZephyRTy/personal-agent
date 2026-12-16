@@ -1,34 +1,37 @@
 import type { Project, Task } from "@personal-agent/shared";
-import { Check, Sparkles, Trash2 } from "lucide-react";
-import { friendlyStatusLabel } from "../lib/labels.ts";
+import { Sparkles, Trash2 } from "lucide-react";
+import { friendlyStatusLabel, statusTone, TASK_GROUPS } from "../lib/labels.ts";
 
 interface KanbanBoardViewProps {
   activeProject: Project | null;
   tasks: Task[];
   onOpenTask: (taskId: string) => void;
-  onCompleteTask: (taskId: string) => void;
-  onDeleteTask: (taskId: string) => void;
+  onRequestDeleteTask: (taskId: string) => void;
   onOpenAssistant: () => void;
 }
 
-const COLUMNS: Array<{
-  key: string;
-  label: string;
-  dot: "amber" | "blue" | "sage" | "neutral";
-  statuses: Task["status"][];
-}> = [
-  { key: "needs_input", label: "待我处理", dot: "amber", statuses: ["needs_input"] },
-  { key: "active", label: "进行中", dot: "blue", statuses: ["running", "queued", "paused", "rate_limited"] },
-  { key: "review", label: "待验收", dot: "sage", statuses: ["ready_for_review"] },
-  { key: "done", label: "已完成", dot: "neutral", statuses: ["archived", "cancelled", "failed"] },
-];
+function nextStepHint(status: Task["status"]): string | null {
+  switch (status) {
+    case "needs_input":
+      return "等待确认";
+    case "failed":
+      return "需查看原因或重试";
+    case "rate_limited":
+      return "可切换助理继续";
+    case "paused":
+      return "未消耗资源";
+    case "ready_for_review":
+      return "进入验收";
+    default:
+      return null;
+  }
+}
 
 export function KanbanBoardView({
   activeProject,
   tasks,
   onOpenTask,
-  onCompleteTask,
-  onDeleteTask,
+  onRequestDeleteTask,
   onOpenAssistant,
 }: KanbanBoardViewProps) {
   return (
@@ -49,14 +52,14 @@ export function KanbanBoardView({
             <div className="doc-meta-line">
               <span>
                 {activeProject
-                  ? `当前项目「${activeProject.name}」的并行子代理进度一览，点击任意卡片进入对应空间追加或审阅`
+                  ? `当前项目「${activeProject.name}」的卡点、运行与待验收状态一览，点击卡片进入对应空间审阅或处理`
                   : "请先选择一个本地项目"}
               </span>
             </div>
           </header>
 
           <div className="kanban-grid">
-            {COLUMNS.map((col) => {
+            {TASK_GROUPS.map((col) => {
               const items = tasks.filter((t) => col.statuses.includes(t.status));
               return (
                 <section key={col.key} className="kanban-col" aria-label={col.label}>
@@ -73,6 +76,8 @@ export function KanbanBoardView({
                   ) : (
                     items.map((t) => {
                       const isRunning = t.status === "running" || t.status === "needs_input";
+                      const tone = statusTone(t.status);
+                      const hint = nextStepHint(t.status);
                       return (
                         <div key={t.id} className="kanban-card-wrap">
                           <button
@@ -83,37 +88,39 @@ export function KanbanBoardView({
                           >
                             <div className="kanban-card-title">{t.title}</div>
                             <div className="kanban-card-meta">
-                              <span>{friendlyStatusLabel(t.status)}</span>
+                              <span
+                                style={{
+                                  color:
+                                    tone === "rose"
+                                      ? "var(--rose)"
+                                      : tone === "amber"
+                                        ? "var(--amber)"
+                                        : tone === "sage"
+                                          ? "var(--sage)"
+                                          : tone === "blue"
+                                            ? "var(--blue)"
+                                            : "var(--ink-muted)",
+                                  fontWeight: tone === "rose" || tone === "amber" ? 500 : 400,
+                                }}
+                              >
+                                {friendlyStatusLabel(t.status)}
+                              </span>
+                              {hint && <span>· {hint}</span>}
                               {t.permLevel === "read_only" && <span>· 只读分析</span>}
                               {t.targetBranch && <span className="kanban-card-meta-branch">· {t.targetBranch}</span>}
                             </div>
                           </button>
                           {!isRunning && (
                             <div className="kanban-card-quick-actions">
-                              {t.status === "ready_for_review" && (
-                                <button
-                                  type="button"
-                                  className="icon-btn"
-                                  style={{ inlineSize: 24, blockSize: 24 }}
-                                  title="标为已完成"
-                                  aria-label={`标为已完成：${t.title}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onCompleteTask(t.id);
-                                  }}
-                                >
-                                  <Check size={13} aria-hidden="true" />
-                                </button>
-                              )}
                               <button
                                 type="button"
                                 className="icon-btn"
                                 style={{ inlineSize: 24, blockSize: 24, color: "var(--rose)" }}
-                                title="删除任务"
+                                title="删除任务（需二次确认）"
                                 aria-label={`删除任务：${t.title}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  onDeleteTask(t.id);
+                                  onRequestDeleteTask(t.id);
                                 }}
                               >
                                 <Trash2 size={13} aria-hidden="true" />

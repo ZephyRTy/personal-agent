@@ -260,7 +260,11 @@ export class HarnessStore {
   // ---------- Projects ----------
 
   createProject(
-    input: CreateProjectInput & { isGitRepo: boolean; defaultBranch: string | null }
+    input: Omit<CreateProjectInput, "defaultPermLevel"> & {
+      defaultPermLevel: PermissionLevel;
+      isGitRepo: boolean;
+      defaultBranch: string | null;
+    }
   ): Project {
     const id = createId("prj");
     const ts = nowIso();
@@ -305,6 +309,35 @@ export class HarnessStore {
   deleteProject(id: string): boolean {
     const res = this.db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
     return Number(res.changes) > 0;
+  }
+
+  updateProject(
+    id: string,
+    patch: {
+      name?: string;
+      defaultExecutorId?: string;
+      defaultPermLevel?: PermissionLevel;
+      scopePartition?: "work" | "personal";
+    }
+  ): Project | null {
+    const current = this.getProject(id);
+    if (!current) return null;
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `UPDATE projects
+         SET name = ?, default_executor_id = ?, default_perm_level = ?, scope_partition = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        patch.name ?? current.name,
+        patch.defaultExecutorId ?? current.defaultExecutorId,
+        patch.defaultPermLevel ?? current.defaultPermLevel,
+        patch.scopePartition ?? current.scopePartition,
+        ts,
+        id
+      );
+    return this.getProject(id);
   }
 
   // ---------- Tasks (Atomic with Events) ----------

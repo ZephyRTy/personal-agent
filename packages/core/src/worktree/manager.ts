@@ -66,6 +66,7 @@ export interface UndeliveredWorkCheck {
   hasUncommitted: boolean;
   unmergedCommitCount: number;
   hasCandidateDiff: boolean;
+  changedFiles: string[];
   hasAny: boolean;
 }
 
@@ -202,12 +203,14 @@ export class WorktreeManager {
     let hasUncommitted = false;
     let hasCandidateDiff = false;
     let unmergedCommitCount = 0;
+    let changedFiles: string[] = [];
 
     if (existsSync(wt.worktreePath)) {
       const status = git(wt.worktreePath, ["status", "--porcelain"]);
       hasUncommitted = Boolean(status);
       try {
         const snap = this.captureCandidateSnapshot(wt);
+        changedFiles = snap.changedFiles;
         hasCandidateDiff = snap.changedFiles.length > 0;
       } catch {
         // Conservative fail-closed: if we cannot inspect, assume undelivered work exists
@@ -231,6 +234,7 @@ export class WorktreeManager {
       hasUncommitted,
       unmergedCommitCount,
       hasCandidateDiff,
+      changedFiles,
       hasAny: hasUncommitted || unmergedCommitCount > 0 || hasCandidateDiff,
     };
   }

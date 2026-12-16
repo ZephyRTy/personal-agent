@@ -7,11 +7,13 @@ import { z } from "zod";
 import {
   AppendTaskInputSchema,
   ApplyTaskInputSchema,
+  ConfirmDiscardInputSchema,
   CreateProjectInputSchema,
   HandoffTaskInputSchema,
   MergeTaskInputSchema,
   ResolveApprovalInputSchema,
   SubmitCommandInputSchema,
+  UpdateProjectInputSchema,
   VerifyTaskInputSchema,
   type WsServerMessage,
 } from "@personal-agent/shared";
@@ -270,9 +272,15 @@ export class CoreDaemonServer {
         sendJson(res, 201, { project });
         return;
       }
-      const delProj = path.match(/^\/api\/projects\/([^/]+)$/);
-      if (method === "DELETE" && delProj) {
-        const deleted = this.runtime.store.deleteProject(delProj[1]);
+      const projItem = path.match(/^\/api\/projects\/([^/]+)$/);
+      if (method === "PATCH" && projItem) {
+        const body = UpdateProjectInputSchema.parse(await readJsonBody(req));
+        const project = this.runtime.updateProject(projItem[1], body);
+        sendJson(res, project ? 200 : 404, project ? { project } : { error: "Project not found" });
+        return;
+      }
+      if (method === "DELETE" && projItem) {
+        const deleted = this.runtime.store.deleteProject(projItem[1]);
         sendJson(res, deleted ? 200 : 404, { deleted });
         return;
       }
@@ -385,6 +393,16 @@ export class CoreDaemonServer {
         sendJson(res, 200, { tasks: this.runtime.store.listTasks() });
         return;
       }
+      const taskUndelivered = path.match(/^\/api\/tasks\/([^/]+)\/undelivered$/);
+      if (method === "GET" && taskUndelivered) {
+        const task = this.runtime.store.getTask(taskUndelivered[1]);
+        if (!task) {
+          sendJson(res, 404, { error: "Task not found" });
+          return;
+        }
+        sendJson(res, 200, { undelivered: this.runtime.inspectTaskUndelivered(task.id) });
+        return;
+      }
       const taskDetail = path.match(/^\/api\/tasks\/([^/]+)$/);
       if (method === "GET" && taskDetail) {
         const task = this.runtime.store.getTask(taskDetail[1]);
@@ -400,11 +418,15 @@ export class CoreDaemonServer {
           artifacts: this.runtime.store.listArtifacts(task.id),
           events: this.runtime.store.listEventsByTask(task.id),
           queuedSupplements: this.runtime.getQueuedSupplements(task.id),
+          undelivered: this.runtime.inspectTaskUndelivered(task.id),
         });
         return;
       }
       if (method === "DELETE" && taskDetail) {
-        const deleted = this.runtime.deleteTask(taskDetail[1]);
+        const body = ConfirmDiscardInputSchema.parse(await readJsonBody(req));
+        const confirmDiscard =
+          body.confirmDiscard === true || url.searchParams.get("confirmDiscard") === "true";
+        const deleted = this.runtime.deleteTask(taskDetail[1], { confirmDiscard });
         sendJson(res, deleted ? 200 : 404, { deleted });
         return;
       }
@@ -438,7 +460,7 @@ export class CoreDaemonServer {
             return;
           }
           const project = task.projectId ? this.runtime.store.getProject(task.projectId) : null;
-          const cwd = task.worktreePath ?? project?.rootPath ?? process.cwd();
+          const cwd = task.worktreePath ?? project?.rootPath ?? this.runtime.scratchReadOnlyDir;
           const body = TerminalExecInputSchema.parse(await readJsonBody(req));
           const result = await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
             execFile(
@@ -519,7 +541,8 @@ export class CoreDaemonServer {
           return;
         }
         if (action === "discard") {
-          this.runtime.discardTaskChanges(taskId);
+          const body = ConfirmDiscardInputSchema.parse(await readJsonBody(req));
+          this.runtime.discardTaskChanges(taskId, { confirmDiscard: body.confirmDiscard === true });
           sendJson(res, 200, { task: this.runtime.store.getTask(taskId) });
           return;
         }

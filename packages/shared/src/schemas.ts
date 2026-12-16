@@ -66,9 +66,17 @@ export const CreateProjectInputSchema = z.object({
   rootPath: z.string().min(1),
   scopePartition: ScopePartitionSchema.default("work"),
   defaultExecutorId: z.string().default("agy-acp"),
-  defaultPermLevel: PermissionLevelSchema.default("worktree_write"),
+  defaultPermLevel: PermissionLevelSchema.optional(),
 });
 export type CreateProjectInput = z.infer<typeof CreateProjectInputSchema>;
+
+export const UpdateProjectInputSchema = z.object({
+  name: z.string().min(1).optional(),
+  defaultExecutorId: z.string().min(1).optional(),
+  defaultPermLevel: PermissionLevelSchema.optional(),
+  scopePartition: ScopePartitionSchema.optional(),
+});
+export type UpdateProjectInput = z.infer<typeof UpdateProjectInputSchema>;
 
 export const TaskSchema = z.object({
   id: z.string(),

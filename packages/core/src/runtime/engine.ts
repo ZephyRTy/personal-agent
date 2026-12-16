@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   classifyVerifyCommand,
+  detectExecutorDirective,
   narrowPermissionLevel,
   type AppendTaskInput,
   type Approval,
@@ -16,6 +17,8 @@ import {
   type StopEvidence,
   type Task,
   type TaskStatus,
+  type UndeliveredSummary,
+  type UpdateProjectInput,
   type VerificationStatus,
   type VerifyKind,
 } from "@personal-agent/shared";
@@ -45,6 +48,8 @@ interface ActiveRunContext {
   taskId: string;
   runId: string;
   executorId: string;
+  projectId: string | null;
+  permLevel: PermissionLevel;
   phase: "starting" | "running";
   handle: ExecutorRunHandle | null;
   observedPid?: number;
@@ -88,6 +93,7 @@ export class TaskRuntimeEngine {
   public readonly worktrees: WorktreeManager;
   public readonly artifactsDir: string;
   public readonly logsDir: string;
+  public readonly scratchReadOnlyDir: string;
 
   private activeRuns = new Map<string, ActiveRunContext>(); // keyed by taskId (covers both starting & running)
   private streamListeners = new Set<StreamDeltaListener>();
@@ -97,8 +103,10 @@ export class TaskRuntimeEngine {
     this.registry = opts.registry;
     this.artifactsDir = join(opts.dataDir, "artifacts");
     this.logsDir = join(opts.dataDir, "logs");
+    this.scratchReadOnlyDir = join(opts.dataDir, "scratch_readonly");
     mkdirSync(this.artifactsDir, { recursive: true });
     mkdirSync(this.logsDir, { recursive: true });
+    mkdirSync(this.scratchReadOnlyDir, { recursive: true });
     this.worktrees = new WorktreeManager(opts.worktreesRoot ?? join(opts.dataDir, "worktrees"));
 
     // Seed executor configs & capabilities into SQLite
@@ -161,11 +169,19 @@ export class TaskRuntimeEngine {
 
   registerProject(input: CreateProjectInput): Project {
     const gitInfo = inspectGitRepo(input.rootPath);
+    // U03: Non-Git directories cannot use worktree isolation, so default to read_only unless explicitly opted in
+    const resolvedDefaultPerm: PermissionLevel =
+      input.defaultPermLevel ?? (gitInfo.isGitRepo ? "worktree_write" : "read_only");
     return this.store.createProject({
       ...input,
+      defaultPermLevel: resolvedDefaultPerm,
       isGitRepo: gitInfo.isGitRepo,
       defaultBranch: gitInfo.defaultBranch,
     });
+  }
+
+  updateProject(projectId: string, patch: UpdateProjectInput): Project | null {
+    return this.store.updateProject(projectId, patch);
   }
 
   // ---------- Task Creation & Dispatch ----------
@@ -182,7 +198,8 @@ export class TaskRuntimeEngine {
     autoStart?: boolean;
   }): Promise<{ deduplicated: boolean; task: Task; run: Run | null }> {
     const project = input.projectId ? this.store.getProject(input.projectId) : null;
-    const permLevel = input.permLevel ?? project?.defaultPermLevel ?? "worktree_write";
+    const permLevel =
+      input.permLevel ?? project?.defaultPermLevel ?? (project?.isGitRepo ? "worktree_write" : "read_only");
     const executorId = input.executorId ?? project?.defaultExecutorId ?? "agy-acp";
 
     const created = this.store.createTaskWithEvent({
@@ -271,6 +288,24 @@ export class TaskRuntimeEngine {
       }
     }
 
+    // U03 / U09: Never allow writable execution without a bound project (never fall back to process.cwd()!)
+    if (!project && !task.worktreePath && effectivePermLevel === "worktree_write") {
+      throw new Error(
+        `未绑定本地项目目录，拒绝执行可写任务（task ${taskId}）。请先选择具体项目后再派发代码改动任务。`
+      );
+    }
+
+    // U03 / PRD F3.2: Directory-level write mutual exclusion for non-Git directories
+    if (project && !project.isGitRepo && effectivePermLevel === "worktree_write") {
+      for (const activeCtx of this.activeRuns.values()) {
+        if (activeCtx.taskId !== taskId && activeCtx.projectId === project.id && activeCtx.permLevel === "worktree_write") {
+          throw new Error(
+            `普通目录「${project.name}」（非 Git 仓库）不支持多任务并发写入：任务 ${activeCtx.taskId} 正在直接写入该目录，请等待完成或切换为只读分析。`
+          );
+        }
+      }
+    }
+
     const execCfg = this.store.getExecutorConfig(adapter.id);
     if (execCfg && !execCfg.enabled) {
       throw new Error(`Executor '${adapter.id}' is disabled`);
@@ -290,7 +325,7 @@ export class TaskRuntimeEngine {
       );
     }
 
-    const cwd = task.worktreePath ?? project?.rootPath ?? process.cwd();
+    const cwd = task.worktreePath ?? project?.rootPath ?? this.scratchReadOnlyDir;
     const logFilePath = join(this.logsDir, `${taskId}-${Date.now()}.log`);
 
     const started = this.store.startRun(taskId, {
@@ -311,6 +346,8 @@ export class TaskRuntimeEngine {
       taskId,
       runId: run.id,
       executorId: adapter.id,
+      projectId: project?.id ?? null,
+      permLevel: effectivePermLevel,
       phase: "starting",
       handle: null,
       stopRequested: false,
@@ -651,6 +688,7 @@ export class TaskRuntimeEngine {
     }
 
     const inferredReadOnly = detectReadOnlyConstraint(opts.text);
+    const executorId = opts.executorId ?? detectExecutorDirective(opts.text);
     const effectivePermOverride = opts.permLevelOverride ?? (inferredReadOnly ? "read_only" : undefined);
     // Validate permission ceiling before mutating state (B03)
     narrowPermissionLevel(task.permLevel, effectivePermOverride);
@@ -665,14 +703,14 @@ export class TaskRuntimeEngine {
       queued: shouldQueue,
       addAsConstraint,
       permLevelOverride: effectivePermOverride ?? null,
-      executorId: opts.executorId ?? null,
+      executorId: executorId ?? null,
     });
 
     if (shouldQueue) {
       this.store.enqueueSupplement({
         taskId,
         text: opts.text,
-        executorId: opts.executorId,
+        executorId,
         modelId: opts.modelId,
         permLevelOverride: effectivePermOverride,
       });
@@ -691,7 +729,7 @@ export class TaskRuntimeEngine {
     // If dispatch fails (e.g. startup error or invalid/disabled executor), A & B stay intact in `pending`.
     const pendingIdsToSupersede = this.store.listPendingSupplements(taskId).map((p) => p.id);
     const run = await this.handoffOrResumeTask(taskId, {
-      executorId: opts.executorId,
+      executorId,
       modelId: opts.modelId,
       additionalInstruction: opts.text,
       permLevelOverride: effectivePermOverride,
@@ -1131,10 +1169,67 @@ export class TaskRuntimeEngine {
     return this.store.transitionTaskStatus(taskId, "archived", { reason: "user_completed" }).task;
   }
 
-  deleteTask(taskId: string): boolean {
+  inspectTaskUndelivered(taskId: string): UndeliveredSummary {
+    const task = this.store.getTask(taskId);
+    if (!task) {
+      return {
+        hasAny: false,
+        hasUncommitted: false,
+        unmergedCommitCount: 0,
+        hasCandidateDiff: false,
+        changedFileCount: 0,
+        changedFiles: [],
+        worktreeBranch: null,
+        targetBranch: null,
+      };
+    }
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    if (!project || !task.worktreePath || !task.worktreeBranch || !task.targetBranch || !task.baseCommit) {
+      return {
+        hasAny: false,
+        hasUncommitted: false,
+        unmergedCommitCount: 0,
+        hasCandidateDiff: false,
+        changedFileCount: 0,
+        changedFiles: [],
+        worktreeBranch: task.worktreeBranch ?? null,
+        targetBranch: task.targetBranch ?? null,
+      };
+    }
+    const check = this.worktrees.inspectUndeliveredWork(project.rootPath, this.getWorktreeRef(task));
+    return {
+      hasAny: check.hasAny,
+      hasUncommitted: check.hasUncommitted,
+      unmergedCommitCount: check.unmergedCommitCount,
+      hasCandidateDiff: check.hasCandidateDiff,
+      changedFileCount: check.changedFiles.length,
+      changedFiles: check.changedFiles,
+      worktreeBranch: task.worktreeBranch,
+      targetBranch: task.targetBranch,
+    };
+  }
+
+  private formatUndeliveredReason(u: UndeliveredSummary): string {
+    const reasons: string[] = [];
+    if (u.changedFileCount > 0) reasons.push(`${u.changedFileCount} 个未交付改动文件`);
+    else if (u.hasUncommitted) reasons.push("工作区有未提交修改");
+    if (u.unmergedCommitCount > 0) reasons.push(`任务分支有 ${u.unmergedCommitCount} 个未合并提交`);
+    if (u.hasCandidateDiff && reasons.length === 0) reasons.push("相对基线存在未交付文件差异");
+    return reasons.join("、") || "存在未交付代码成果";
+  }
+
+  deleteTask(taskId: string, opts: { confirmDiscard?: boolean } = {}): boolean {
     const task = this.store.getTask(taskId);
     if (!task) return false;
     this.assertNoUnconfirmedRun(taskId, "delete");
+
+    // U02: Protect undelivered code changes unless caller explicitly confirmed discard
+    const undelivered = this.inspectTaskUndelivered(taskId);
+    if (undelivered.hasAny && !opts.confirmDiscard) {
+      throw new Error(
+        `该任务仍有未交付的代码成果（${this.formatUndeliveredReason(undelivered)}），已保留分支与工作区。请先验收或显式确认丢弃后再删除。`
+      );
+    }
 
     this.store.supersedePendingSupplements(taskId);
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
@@ -1143,7 +1238,7 @@ export class TaskRuntimeEngine {
         this.worktrees.removeWorktree(
           project.rootPath,
           { taskId: task.id, worktreePath: task.worktreePath, worktreeBranch: task.worktreeBranch },
-          { forceDiscard: true }
+          { forceDiscard: Boolean(opts.confirmDiscard) }
         );
       } catch {
         // best-effort cleanup if worktree already removed manually
@@ -1152,10 +1247,18 @@ export class TaskRuntimeEngine {
     return this.store.deleteTask(taskId);
   }
 
-  discardTaskChanges(taskId: string): void {
+  discardTaskChanges(taskId: string, opts: { confirmDiscard?: boolean } = {}): void {
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     this.assertNoUnconfirmedRun(taskId, "discard");
+
+    // U02: Require explicit confirmation before destroying undelivered changes
+    const undelivered = this.inspectTaskUndelivered(taskId);
+    if (undelivered.hasAny && !opts.confirmDiscard) {
+      throw new Error(
+        `该任务仍有未交付的代码成果（${this.formatUndeliveredReason(undelivered)}），请二次确认后再放弃改动。`
+      );
+    }
 
     this.store.supersedePendingSupplements(taskId);
     const project = task.projectId ? this.store.getProject(task.projectId) : null;

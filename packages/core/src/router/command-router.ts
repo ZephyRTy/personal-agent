@@ -1,18 +1,14 @@
-import type { CommandRouteResult, PermissionLevel, SubmitCommandInput, Task } from "@personal-agent/shared";
+import {
+  detectExecutorDirective,
+  executorForAlias,
+  type CommandRouteResult,
+  type PermissionLevel,
+  type SubmitCommandInput,
+  type Task,
+} from "@personal-agent/shared";
 import { DirectLlmAdapter } from "../executors/direct-llm.ts";
 import { detectReadOnlyConstraint, TaskRuntimeEngine } from "../runtime/engine.ts";
 import type { AssistantBrain, BrainProviderPref } from "./assistant-brain.ts";
-
-const EXECUTOR_ALIASES: Record<string, string> = {
-  agy: "agy-acp",
-  "agy-acp": "agy-acp",
-  codex: "codex-exec",
-  "codex-exec": "codex-exec",
-  deepseek: "direct-llm",
-  "direct-llm": "direct-llm",
-  opencode: "opencode-acp",
-  "opencode-acp": "opencode-acp",
-};
 
 interface ParsedAnchors {
   cleanText: string;
@@ -32,8 +28,9 @@ export function parseAnchors(raw: string): ParsedAnchors {
   for (const tok of tokens) {
     if (tok.startsWith("@") && tok.length > 1) {
       const name = tok.slice(1).toLowerCase();
-      if (EXECUTOR_ALIASES[name]) {
-        executorAnchor = EXECUTOR_ALIASES[name];
+      const executorId = executorForAlias(name);
+      if (executorId) {
+        executorAnchor = executorId;
         continue;
       }
       if (name.startsWith("tsk_")) {
@@ -59,22 +56,35 @@ export function parseAnchors(raw: string): ParsedAnchors {
 export function detectControlIntent(text: string): "pause" | "resume" | "cancel" | null {
   const t = text.trim();
   const lower = t.toLowerCase();
+  // Guard against normal technical questions or dev requests mentioning "暂停/取消/继续" (CR-04)
+  const looksLikeDevQuery =
+    t.length > 48 ||
+    /(功能|接口|逻辑|机制|原理|怎么|如何|为什么|实现|设计|修复|重构|代码|方案|文档|订单|按钮|状态|流程|测试)/.test(t);
+
   // CR-04: Never use ASCII \b after CJK characters; require explicit end/whitespace/punctuation boundary
+  // U06: Also support natural Chinese control commands targeting a task/subagent (e.g. "先暂停当前进行中的子代理")
+  const hasTaskTargetObject = /(?:当前|刚才|刚刚|这个|那个|上面|正在|进行中|活跃|运行中)?.*(?:子代理|任务|代理|它)$/.test(
+    t.replace(/[。！!？?.]+$/, "")
+  );
+
   if (
     /^(?:先?暂停|先停(?:一下)?|暂停一下)(?:$|[\s，,。.!！?？])/.test(t) ||
     /(?:先暂停|先停一下|暂停一下)$/.test(t) ||
+    (!looksLikeDevQuery && hasTaskTargetObject && /^(?:帮我|请)?(?:先?暂停|先停(?:一下)?|暂停一下)/.test(t)) ||
     /^(?:pause|stop)(?:$|[\s,.!?])/.test(lower)
   ) {
     return "pause";
   }
   if (
     /^(?:继续|恢复|接着做|继续执行|继续吧)(?:$|[\s，,。.!！?？])/.test(t) ||
+    (!looksLikeDevQuery && hasTaskTargetObject && /^(?:帮我|请)?(?:继续|恢复|接着做|继续执行)/.test(t)) ||
     /^(?:resume|continue)(?:$|[\s,.!?])/.test(lower)
   ) {
     return "resume";
   }
   if (
     /^(?:取消|中止|别做了|停止任务|算了不做了)(?:$|[\s，,。.!！?？])/.test(t) ||
+    (!looksLikeDevQuery && hasTaskTargetObject && /^(?:帮我|请)?(?:取消|中止|停止)/.test(t)) ||
     /^(?:cancel|abort)(?:$|[\s,.!?])/.test(lower)
   ) {
     return "cancel";
@@ -134,7 +144,7 @@ export function deriveReadableTitle(raw: string): string {
 function inferInitialPermLevel(text: string): PermissionLevel | undefined {
   if (detectReadOnlyConstraint(text)) return "read_only";
   const t = text.trim().toLowerCase();
-  const isAnalysisRequest = /(分析一下|分析|看下|看看|梳理|评估|调研|拆解需求|评审|出方案)/.test(t);
+  const isAnalysisRequest = /(分析一下|分析|看下|看看|梳理|评估|调研|拆解需求|评审|审计|审查|复核|出方案|\baudit\b)/.test(t);
   const hasWriteIntent = /(修改|修复|实现|编写|新增|重构|写一个|开发|改动|改一下|补齐|加一个|删除|fix|implement|refactor|write:)/.test(
     t
   );
@@ -262,7 +272,7 @@ export class CommandRouter {
 
     const anchors = parseAnchors(input.text);
     const explicitTaskId = input.taskId ?? anchors.taskAnchor;
-    const explicitExecutorId = input.executorId ?? anchors.executorAnchor;
+    const explicitExecutorId = input.executorId ?? anchors.executorAnchor ?? detectExecutorDirective(anchors.cleanText);
     const anchoredProject = anchors.projectAnchor
       ? this.runtime.store.findProjectByName(anchors.projectAnchor)
       : null;
@@ -272,7 +282,8 @@ export class CommandRouter {
     const reqEpoch = this.getScopeEpoch(scopeKey);
 
     // 1. Explicit control intent fast-path (pause / resume / cancel) — scoped to active project when provided
-    const control = detectControlIntent(anchors.cleanText);
+    // U06: Respect forceNewTask so explicit "dispatch as new task" can never loop back into control disambiguation
+    const control = input.forceNewTask ? null : detectControlIntent(anchors.cleanText);
     if (control) {
       const res = await this.executeControl(control, explicitTaskId, resolvedProject?.id, explicitExecutorId, input);
       this.recordTurn(scopeKey, reqEpoch, anchors.cleanText, `control:${res.action}`);
@@ -280,10 +291,11 @@ export class CommandRouter {
     }
 
     // 2. Explicit task supplement (from context pill, @tsk_xxx, or disambiguation click)
+    // U04: Default to `queue` from Super Assistant so active runs are not interrupted and queued items are not silently wiped
     if (explicitTaskId) {
       const out = await this.runtime.appendInstruction(explicitTaskId, {
         text: anchors.cleanText,
-        mode: "interrupt",
+        mode: "queue",
         executorId: explicitExecutorId,
         modelId: input.modelId,
         permLevelOverride: input.permLevel,
@@ -294,7 +306,9 @@ export class CommandRouter {
         deduplicated: false,
         taskId: out.task.id,
         queued: out.queued,
-        message: `已将补充说明传达给「${out.task.title}」`,
+        message: out.queued
+          ? `已将补充说明排入「${out.task.title}」下一轮执行`
+          : `已将补充说明传达给「${out.task.title}」`,
       };
       this.runtime.store.appendEvent({
         idempotencyKey: input.idempotencyKey,
@@ -311,7 +325,7 @@ export class CommandRouter {
       const handle = await this.directLlm.startRun({
         taskId: "direct",
         runId: "direct",
-        cwd: resolvedProject?.rootPath ?? process.cwd(),
+        cwd: resolvedProject?.rootPath ?? this.runtime.scratchReadOnlyDir,
         prompt: anchors.cleanText,
         modelId: input.modelId,
         permLevel: "read_only",
@@ -386,7 +400,7 @@ export class CommandRouter {
           if (target && target.status !== "archived" && target.status !== "cancelled") {
             const out = await this.runtime.appendInstruction(target.id, {
               text: anchors.cleanText,
-              mode: "interrupt",
+              mode: "queue",
               executorId: explicitExecutorId,
               modelId: input.modelId,
               permLevelOverride: input.permLevel ?? decision.permLevel ?? undefined,
@@ -397,7 +411,9 @@ export class CommandRouter {
               deduplicated: false,
               taskId: out.task.id,
               queued: out.queued,
-              message: `已识别为对「${out.task.title}」的补充说明并传达给子代理`,
+              message: out.queued
+                ? `已识别为对「${out.task.title}」的补充说明并排入下一轮`
+                : `已识别为对「${out.task.title}」的补充说明并传达给子代理`,
             };
             this.runtime.store.appendEvent({
               idempotencyKey: input.idempotencyKey,
@@ -439,6 +455,8 @@ export class CommandRouter {
             const res: CommandRouteResult = {
               action: "disambiguation_required",
               deduplicated: false,
+              kind: "supplement",
+              allowCreateNew: true,
               prompt: decision.prompt || "请确认这条消息要交给哪个子代理，还是另起新任务：",
               candidates: candidates.map((t) => ({
                 taskId: t.id,
@@ -494,7 +512,7 @@ export class CommandRouter {
       if (target.kind === "single") {
         const out = await this.runtime.appendInstruction(target.task.id, {
           text: anchors.cleanText,
-          mode: "interrupt",
+          mode: "queue",
           executorId: explicitExecutorId,
           modelId: input.modelId,
           permLevelOverride: input.permLevel,
@@ -505,7 +523,9 @@ export class CommandRouter {
           deduplicated: false,
           taskId: out.task.id,
           queued: out.queued,
-          message: `已自动将补充说明追加给子代理「${out.task.title}」`,
+          message: out.queued
+            ? `已自动将补充说明排入子代理「${out.task.title}」下一轮`
+            : `已自动将补充说明追加给子代理「${out.task.title}」`,
         };
         this.runtime.store.appendEvent({
           idempotencyKey: input.idempotencyKey,
@@ -520,6 +540,8 @@ export class CommandRouter {
         const res: CommandRouteResult = {
           action: "disambiguation_required",
           deduplicated: false,
+          kind: "supplement",
+          allowCreateNew: true,
           prompt: "这条补充说明要追加给哪个进行中的子代理？",
           candidates: target.candidates.map((t) => ({
             taskId: t.id,
@@ -597,6 +619,8 @@ export class CommandRouter {
       const res: CommandRouteResult = {
         action: "disambiguation_required",
         deduplicated: false,
+        kind: "control",
+        allowCreateNew: false,
         prompt: `当前有多个任务可${control === "pause" ? "暂停" : control === "resume" ? "恢复" : "取消"}，请选择具体任务：`,
         candidates: target.candidates.map((t) => ({
           taskId: t.id,

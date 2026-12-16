@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ExecutorConfig, PermissionDecision, Project } from "@personal-agent/shared";
+import { detectExecutorDirective, type ExecutorConfig, type PermissionDecision, type Project } from "@personal-agent/shared";
 import {
   ArrowUp,
   Check,
@@ -42,7 +42,8 @@ interface TaskWorkspaceProps {
   defaultIde: "cursor" | "vscode" | "antigravity" | "zed" | "finder";
   onToggleRightPanel: (open?: boolean) => void;
   onRefresh: () => Promise<void>;
-  onDeleted: () => Promise<void>;
+  onRequestDiscard: () => void;
+  onRequestDelete: () => void;
   onResolveApproval: (approvalId: string, runId: string, decision: PermissionDecision) => Promise<void>;
 }
 
@@ -69,15 +70,17 @@ export function TaskWorkspace({
   defaultIde,
   onToggleRightPanel,
   onRefresh,
-  onDeleted,
+  onRequestDiscard,
+  onRequestDelete,
   onResolveApproval,
 }: TaskWorkspaceProps) {
   const { task, runs, approvals, snapshots, events, queuedSupplements = [] } = detail;
 
   const [selectedExecutor, setSelectedExecutor] = useState<string>("");
-  const [appendMode, setAppendMode] = useState<"interrupt" | "queue">("interrupt");
+  const [appendMode, setAppendMode] = useState<"interrupt" | "queue">("queue");
   const [readOnlyFollowUp, setReadOnlyFollowUp] = useState(false);
   const [sending, setSending] = useState(false);
+  const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
   const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; badge: string } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -96,7 +99,9 @@ export function TaskWorkspace({
 
   const latestSnapshot = snapshots[0] ?? null;
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
+  const isWaitingApproval = task.status === "needs_input" || pendingApprovals.length > 0;
   const isRunning = task.status === "running" || task.status === "needs_input";
+  const isActivelyRunning = task.status === "running" && pendingApprovals.length === 0;
   const isClosed = task.status === "archived" || task.status === "cancelled";
 
   const collaborators = useMemo(() => {
@@ -104,7 +109,8 @@ export function TaskWorkspace({
     return names.length > 0 ? names.join(" & ") : friendlyExecutorName(project?.defaultExecutorId);
   }, [runs, project?.defaultExecutorId]);
 
-  const activeExecutorId = selectedExecutor || runs[0]?.executorId || project?.defaultExecutorId || "agy-acp";
+  const activeExecutorId =
+    selectedExecutor || detectExecutorDirective(draft) || runs[0]?.executorId || project?.defaultExecutorId || "agy-acp";
 
   // Build natural chronological dialogue turns from task goal + supplemented instructions + runs
   const threadItems = useMemo<ThreadItem[]>(() => {
@@ -192,7 +198,7 @@ export function TaskWorkspace({
       const out = await client.appendTask(task.id, {
         text: trimmed,
         mode: effectiveMode,
-        executorId: activeExecutorId,
+        executorId: selectedExecutor || undefined,
         permLevelOverride: readOnlyFollowUp ? "read_only" : undefined,
         addAsConstraint: readOnlyFollowUp,
       });
@@ -380,7 +386,7 @@ export function TaskWorkspace({
                     <span>暂停子代理</span>
                   </button>
                 ) : (
-                  task.status !== "archived" && (
+                  !isClosed && (
                     <button
                       type="button"
                       className="menu-item"
@@ -426,7 +432,7 @@ export function TaskWorkspace({
                   <span>打开工作区终端</span>
                 </button>
 
-                {!isRunning && task.status !== "archived" && (
+                {!isRunning && !isClosed && (
                   <button
                     type="button"
                     className="menu-item"
@@ -470,7 +476,7 @@ export function TaskWorkspace({
                     }}
                   >
                     <Check size={14} aria-hidden="true" />
-                    <span>合并并提交到分支（Git Commit）</span>
+                    <span>合并提交到 {task.targetBranch ?? "目标分支"}</span>
                   </button>
                 )}
 
@@ -479,11 +485,9 @@ export function TaskWorkspace({
                     type="button"
                     className="menu-item danger"
                     role="menuitem"
-                    onClick={async () => {
+                    onClick={() => {
                       setMenuOpen(false);
-                      await client.discardTask(task.id);
-                      onToggleRightPanel(false);
-                      await onRefresh();
+                      onRequestDiscard();
                     }}
                   >
                     <Trash2 size={14} aria-hidden="true" />
@@ -496,9 +500,9 @@ export function TaskWorkspace({
                     type="button"
                     className="menu-item danger"
                     role="menuitem"
-                    onClick={async () => {
+                    onClick={() => {
                       setMenuOpen(false);
-                      await onDeleted();
+                      onRequestDelete();
                     }}
                   >
                     <Trash2 size={14} aria-hidden="true" />
@@ -583,9 +587,10 @@ export function TaskWorkspace({
                   type="button"
                   className="btn btn-primary"
                   disabled={merging}
+                  title="将改动直接应用到本地工作区，不自动生成 Git Commit"
                   onClick={() => void handleQuickApply()}
                 >
-                  {merging ? "应用中…" : "应用改动"}
+                  {merging ? "应用中…" : "应用改动（不提交）"}
                 </button>
               </div>
             </section>
@@ -719,16 +724,32 @@ export function TaskWorkspace({
                   <button
                     type="button"
                     className="btn btn-primary"
-                    onClick={() => void onResolveApproval(apr.id, apr.runId, "allow_once")}
+                    disabled={resolvingApprovalId === apr.id}
+                    onClick={async () => {
+                      setResolvingApprovalId(apr.id);
+                      try {
+                        await onResolveApproval(apr.id, apr.runId, "allow_once");
+                      } finally {
+                        setResolvingApprovalId(null);
+                      }
+                    }}
                   >
                     允许这次
                   </button>
                   <button
                     type="button"
                     className="btn"
-                    onClick={() => void onResolveApproval(apr.id, apr.runId, "reject_once")}
+                    disabled={resolvingApprovalId === apr.id}
+                    onClick={async () => {
+                      setResolvingApprovalId(apr.id);
+                      try {
+                        await onResolveApproval(apr.id, apr.runId, "reject_once");
+                      } finally {
+                        setResolvingApprovalId(null);
+                      }
+                    }}
                   >
-                    暂不执行
+                    拒绝这次
                   </button>
                 </div>
               </section>
@@ -743,9 +764,11 @@ export function TaskWorkspace({
                 onClick={() => setShowProcess((s) => !s)}
               >
                 <span>
-                  {isRunning
-                    ? "正在后台推进 · 查看执行记录"
-                    : `查看执行记录 (${processSummaries.length})`}
+                  {isWaitingApproval
+                    ? "当前步骤在等你确认 · 查看执行记录"
+                    : isActivelyRunning
+                      ? "正在后台推进 · 查看执行记录"
+                      : `查看执行记录 (${processSummaries.length})`}
                 </span>
                 {showProcess ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
               </button>
@@ -800,6 +823,7 @@ export function TaskWorkspace({
                           value={termCmd}
                           onChange={(e) => setTermCmd(e.target.value)}
                           onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                             if (e.key === "Enter") {
                               e.preventDefault();
                               void handleRunTerm();
@@ -823,6 +847,13 @@ export function TaskWorkspace({
       {/* Subagent-Level Append / Supplement Composer */}
       <footer className="composer-dock">
         <div className="composer-box">
+          {isRunning && appendMode === "interrupt" && queuedSupplements.length > 0 && (
+            <div className="composer-context-bar" style={{ background: "var(--amber-bg)", borderColor: "var(--amber-border)", color: "var(--amber)" }}>
+              <span>
+                注意：当前有 {queuedSupplements.length} 条已排队补充，使用「立即插话」将暂停当前步骤并替换旧排队项；改选「排入下一轮」可保留队列。
+              </span>
+            </div>
+          )}
           <div className="composer-row">
             <label htmlFor="task-composer-input" className="visually-hidden">
               向当前子代理追加或补充说明
@@ -837,13 +868,15 @@ export function TaskWorkspace({
                   ? "该任务已归档或已取消；如需基于最新代码继续演进，请在「超级助理」中发起新任务"
                   : isRunning
                     ? appendMode === "queue"
-                      ? "排队补充说明（本轮完成后自动执行，不打断当前进度）…"
+                      ? "排入下一轮补充说明（本轮完成后自动执行，不打断当前进度）…"
                       : "立即插话补充约束或纠偏（会暂停当前步并替换旧排队项）…"
                     : "向当前子代理追加新要求、补充约束或切换助理继续…"
               }
               value={draft}
               onChange={(e) => onChangeDraft(e.target.value)}
               onKeyDown={(e) => {
+                // U07: Never submit while IME composition is active
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   void handleSendSupplement();
@@ -859,17 +892,6 @@ export function TaskWorkspace({
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={appendMode === "interrupt"}
-                    className={`scope-segment-btn ${appendMode === "interrupt" ? "active" : ""}`}
-                    style={{ padding: "2px 9px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: 4 }}
-                    onClick={() => setAppendMode("interrupt")}
-                  >
-                    <Zap size={11} aria-hidden="true" />
-                    <span>立即插话</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
                     aria-selected={appendMode === "queue"}
                     className={`scope-segment-btn ${appendMode === "queue" ? "active" : ""}`}
                     style={{ padding: "2px 9px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: 4 }}
@@ -877,6 +899,17 @@ export function TaskWorkspace({
                   >
                     <Clock size={11} aria-hidden="true" />
                     <span>排入下一轮</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={appendMode === "interrupt"}
+                    className={`scope-segment-btn ${appendMode === "interrupt" ? "active" : ""}`}
+                    style={{ padding: "2px 9px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: 4 }}
+                    onClick={() => setAppendMode("interrupt")}
+                  >
+                    <Zap size={11} aria-hidden="true" />
+                    <span>立即插话</span>
                   </button>
                 </div>
               )}

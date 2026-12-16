@@ -292,16 +292,16 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
           title="将改动直接应用到本地工作区，不自动生成 Git Commit"
           onClick={() => void handleApply()}
         >
-          {merging ? "应用中…" : "应用改动"}
+          {merging ? "应用中…" : "应用改动（不提交）"}
         </button>
         <button
           type="button"
           className="btn"
           disabled={merging || isRunning || parsedFiles.length === 0 || task.status === "archived"}
-          title="安全合并到目标分支并生成一次本地 Commit"
+          title={`安全合并到 ${task.targetBranch ?? "目标分支"} 并生成一次本地 Commit`}
           onClick={() => void handleMerge()}
         >
-          合并提交
+          合并提交到 {task.targetBranch ?? "分支"}
         </button>
         {task.worktreePath && (
           <button

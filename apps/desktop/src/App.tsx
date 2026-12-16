@@ -7,6 +7,10 @@ import {
   type Task,
 } from "@personal-agent/shared";
 import { ChangesPanel } from "./components/ChangesPanel.tsx";
+import {
+  ConfirmDestructiveDialog,
+  type DestructiveDialogRequest,
+} from "./components/ConfirmDestructiveDialog.tsx";
 import { GlobalAssistantView, type GlobalFeedEntry } from "./components/GlobalAssistantView.tsx";
 import { KanbanBoardView } from "./components/KanbanBoardView.tsx";
 import { SettingsSheet, type ThemePreference } from "./components/SettingsSheet.tsx";
@@ -56,9 +60,12 @@ export function App() {
     return localStorage.getItem(STORAGE_ACTIVE_PROJECT) || null;
   });
   const [lastTaskByProject, setLastTaskByProject] = useState<Record<string, string>>(loadLastTaskMap);
-  const [attachedTaskByProject, setAttachedTaskByProject] = useState<
-    Record<string, { id: string; title: string } | null>
-  >({});
+  const [assistantScope, setAssistantScope] = useState<"project" | "all">("project");
+  const [attachedTask, setAttachedTask] = useState<{ id: string; title: string; projectId: string | null } | null>(
+    null
+  );
+  const [projectBanner, setProjectBanner] = useState<{ tone: "sage" | "amber"; text: string } | null>(null);
+  const [destructiveDialog, setDestructiveDialog] = useState<DestructiveDialogRequest | null>(null);
 
   const [activeView, setActiveView] = useState<AppView>("assistant");
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -66,8 +73,11 @@ export function App() {
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
 
   const [assistantFeed, setAssistantFeed] = useState<GlobalFeedEntry[]>([]);
+  const [assistantDraftByScope, setAssistantDraftByScope] = useState<Record<string, string>>({});
+  const [assistantReadOnlyByScope, setAssistantReadOnlyByScope] = useState<Record<string, boolean>>({});
+  const [assistantExecutorByScope, setAssistantExecutorByScope] = useState<Record<string, string>>({});
   const [streamLogs, setStreamLogs] = useState<Record<string, string[]>>({});
-  const [liveAssistantText, setLiveAssistantText] = useState<Record<string, string>>({});
+  const [liveTextByRun, setLiveTextByRun] = useState<Record<string, string>>({});
   const [draftByTask, setDraftByTask] = useState<Record<string, string>>({});
 
   const [theme, setTheme] = useState<ThemePreference>(() => {
@@ -227,15 +237,12 @@ export function App() {
       onConnectionChange: setOnline,
       onMessage: (msg) => {
         if (msg.type === "event") {
-          if (
-            (msg.event.eventType === "run_started" || msg.event.eventType === "run_finished") &&
-            msg.event.taskId
-          ) {
-            const tid = msg.event.taskId;
-            setLiveAssistantText((prev) => {
-              if (!(tid in prev)) return prev;
+          const { eventType, runId } = msg.event;
+          if (eventType === "run_finished" && runId) {
+            setLiveTextByRun((prev) => {
+              if (!(runId in prev)) return prev;
               const next = { ...prev };
-              delete next[tid];
+              delete next[runId];
               return next;
             });
           }
@@ -248,9 +255,9 @@ export function App() {
           if (!rawText) return;
 
           if (msg.channel === "text") {
-            setLiveAssistantText((prev) => ({
+            setLiveTextByRun((prev) => ({
               ...prev,
-              [msg.taskId]: `${prev[msg.taskId] ?? ""}${rawText}`,
+              [msg.runId]: `${prev[msg.runId] ?? ""}${rawText}`,
             }));
           }
 
@@ -290,6 +297,8 @@ export function App() {
     async (projectId: string) => {
       activeProjectIdRef.current = projectId;
       setActiveProjectId(projectId);
+      setAssistantScope("project");
+      setAttachedTask(null);
       const pTasks = tasksRef.current.filter((t) => t.projectId === projectId);
       const rememberedId = lastTaskByProjectRef.current[projectId];
       const target = pTasks.find((t) => t.id === rememberedId) ?? pTasks[0] ?? null;
@@ -319,20 +328,33 @@ export function App() {
     }
 
     const name = picked.split("/").filter(Boolean).pop() ?? "project";
+    // U03: Do not force worktree_write on unknown directories; Core defaults Git -> worktree_write, non-Git -> read_only
     const created = await client.createProject({
       name,
       rootPath: picked,
       scopePartition: "work",
       defaultExecutorId: "agy-acp",
-      defaultPermLevel: "worktree_write",
     });
 
     activeProjectIdRef.current = created.project.id;
     setActiveProjectId(created.project.id);
+    setAssistantScope("project");
+    setAttachedTask(null);
     setSelectedTaskId(null);
     setTaskDetail(null);
     setRightPanelOpen(false);
     setActiveView("assistant");
+    setProjectBanner(
+      created.project.isGitRepo
+        ? {
+            tone: "sage",
+            text: `已添加 Git 项目「${created.project.name}」（分支 ${created.project.defaultBranch ?? "HEAD"}）：代码改动将在独立分支推进，验收后再应用或合并。`,
+          }
+        : {
+            tone: "amber",
+            text: `已添加普通目录「${created.project.name}」（非 Git 仓库）：默认仅只读分析，不会改动原目录文件；如需直接修改原目录，可在「设置」中显式开启。`,
+          }
+    );
     await refreshAll(client, null);
   }, [client, handleSelectProject, refreshAll]);
 
@@ -356,59 +378,118 @@ export function App() {
     [client, refreshAll]
   );
 
-  // Hydrate persistent Super Assistant conversation history whenever client or active project changes
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === activeProjectId) ?? null,
+    [projects, activeProjectId]
+  );
+
+  // U04: Effective scope shared across assistant history hydration, sending, clearing, and drafts
+  const effectiveAssistantScope: "project" | "all" =
+    activeProject && assistantScope === "project" ? "project" : "all";
+  const effectiveAssistantProjectId = effectiveAssistantScope === "project" && activeProject ? activeProject.id : null;
+  const assistantScopeKey = effectiveAssistantProjectId ?? "__all__";
+
+  // Hydrate persistent Super Assistant conversation history whenever client or effective assistant scope changes
   useEffect(() => {
     if (!client) return;
     let cancelled = false;
+    setAssistantFeed([]);
     client
-      .listAssistantMessages(activeProjectId ?? null)
+      .listAssistantMessages(effectiveAssistantProjectId)
       .then((res) => {
         if (cancelled) return;
-        setAssistantFeed(
-          res.messages.map((m) => ({
-            id: m.id,
-            inputText: m.inputText,
-            scopeLabel: m.scopeLabel,
-            status: "done",
-            result: m.result,
-          }))
-        );
+        const history: GlobalFeedEntry[] = res.messages.map((m) => ({
+          id: m.id,
+          inputText: m.inputText,
+          scopeLabel: m.scopeLabel,
+          status: "done",
+          result: m.result,
+          requestMeta: {
+            projectId: m.projectId ?? undefined,
+          },
+        }));
+        // A command sent during hydration can already be in both the feed and the response.
+        const savedIds = new Set(history.map((item) => item.id));
+        setAssistantFeed((current) => [...history, ...current.filter((item) => !savedIds.has(item.id))]);
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [client, activeProjectId]);
+  }, [client, effectiveAssistantProjectId]);
 
   const handleClearAssistantFeed = useCallback(async () => {
     if (!client) return;
-    await client.clearAssistantMessages(activeProjectIdRef.current ?? null);
+    await client.clearAssistantMessages(effectiveAssistantProjectId);
     setAssistantFeed([]);
-  }, [client]);
+  }, [client, effectiveAssistantProjectId]);
 
-  const handleDeleteTask = useCallback(
-    async (taskId: string) => {
+  const openDestructiveConfirm = useCallback(
+    async (mode: "delete" | "discard", taskId: string) => {
       if (!client) return;
-      await client.deleteTask(taskId);
-      if (selectedTaskIdRef.current === taskId) {
-        setSelectedTaskId(null);
-        setTaskDetail(null);
-        setRightPanelOpen(false);
-        setActiveView("assistant");
+      const task = tasksRef.current.find((t) => t.id === taskId);
+      if (!task) return;
+      const projectName = task.projectId
+        ? projectsRef.current.find((p) => p.id === task.projectId)?.name ?? null
+        : null;
+      setDestructiveDialog({
+        mode,
+        task,
+        projectName,
+        undelivered: null,
+        loading: true,
+        submitting: false,
+        error: null,
+      });
+      try {
+        const res = await client.getTaskUndelivered(taskId);
+        setDestructiveDialog((prev) =>
+          prev && prev.task.id === taskId && prev.mode === mode
+            ? { ...prev, undelivered: res.undelivered, loading: false }
+            : prev
+        );
+      } catch (err: any) {
+        setDestructiveDialog((prev) =>
+          prev && prev.task.id === taskId && prev.mode === mode
+            ? { ...prev, loading: false, error: err?.message ?? String(err) }
+            : prev
+        );
       }
-      await refreshAll(client, selectedTaskIdRef.current === taskId ? null : undefined);
     },
-    [client, refreshAll]
+    [client]
   );
 
-  const handleCompleteTask = useCallback(
-    async (taskId: string) => {
-      if (!client) return;
-      await client.completeTask(taskId);
-      await refreshAll(client);
-    },
-    [client, refreshAll]
-  );
+  const handleConfirmDestructive = useCallback(async () => {
+    if (!client || !destructiveDialog) return;
+    const { mode, task } = destructiveDialog;
+    setDestructiveDialog((prev) => (prev ? { ...prev, submitting: true, error: null } : null));
+    try {
+      if (mode === "delete") {
+        await client.deleteTask(task.id, { confirmDiscard: true });
+        if (selectedTaskIdRef.current === task.id) {
+          setSelectedTaskId(null);
+          setTaskDetail(null);
+          setRightPanelOpen(false);
+          setActiveView("assistant");
+        }
+        setAttachedTask((prev) => (prev?.id === task.id ? null : prev));
+        setDestructiveDialog(null);
+        await refreshAll(client, selectedTaskIdRef.current === task.id ? null : undefined);
+      } else {
+        await client.discardTask(task.id, { confirmDiscard: true });
+        if (selectedTaskIdRef.current === task.id) {
+          setRightPanelOpen(false);
+        }
+        setAttachedTask((prev) => (prev?.id === task.id ? null : prev));
+        setDestructiveDialog(null);
+        await refreshAll(client);
+      }
+    } catch (err: any) {
+      setDestructiveDialog((prev) =>
+        prev ? { ...prev, submitting: false, error: err?.message ?? String(err) } : null
+      );
+    }
+  }, [client, destructiveDialog, refreshAll]);
 
   const handleSubmitAssistant = useCallback(
     async (payload: {
@@ -419,16 +500,32 @@ export function App() {
       permLevel?: "read_only" | "worktree_write";
       forceNewTask?: boolean;
       scopeLabel: string;
+      resolvedEntryId?: string;
     }) => {
       if (!client) return;
       const idempotencyKey = `assistant_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
-      const { scopeLabel, ...cmdPayload } = payload;
+      const { scopeLabel, resolvedEntryId, ...cmdPayload } = payload;
 
-      // Optimistically append user message + thinking indicator immediately (0ms perceived latency)
-      setAssistantFeed((prev) => [
-        ...prev,
-        { id: idempotencyKey, inputText: payload.text, scopeLabel, status: "pending" },
-      ]);
+      // U01: Mark resolved disambiguation card immediately to prevent duplicate submissions
+      setAssistantFeed((prev) => {
+        const next = resolvedEntryId
+          ? prev.map((item) => (item.id === resolvedEntryId ? { ...item, disambiguationResolved: true } : item))
+          : prev;
+        return [
+          ...next,
+          {
+            id: idempotencyKey,
+            inputText: payload.text,
+            scopeLabel,
+            status: "pending",
+            requestMeta: {
+              projectId: payload.projectId,
+              executorId: payload.executorId,
+              permLevel: payload.permLevel,
+            },
+          },
+        ];
+      });
 
       try {
         const result = await client.submitCommand({
@@ -440,30 +537,18 @@ export function App() {
         setAssistantFeed((prev) =>
           prev.map((item) => (item.id === idempotencyKey ? { ...item, status: "done", result } : item))
         );
-
-        // Auto-attach Super Assistant composer to the dispatched/supplemented subagent so follow-ups don't spawn duplicates
-        const scopeKey = payload.projectId ?? activeProjectIdRef.current ?? "__global__";
-        if (result.action === "task_created") {
-          setAttachedTaskByProject((prev) => ({
-            ...prev,
-            [scopeKey]: { id: result.task.id, title: result.task.title },
-          }));
-        } else if (result.action === "task_appended") {
-          const matched = tasksRef.current.find((t) => t.id === result.taskId);
-          if (matched) {
-            setAttachedTaskByProject((prev) => ({
-              ...prev,
-              [scopeKey]: { id: matched.id, title: matched.title },
-            }));
-          }
-        }
-
+        // U04: Never auto-attach composer to newly dispatched task (keep Super Assistant independent by default)
         await refreshAll(client);
       } catch (err: any) {
         const msg = err?.message ?? String(err);
         setAssistantFeed((prev) =>
           prev.map((item) => (item.id === idempotencyKey ? { ...item, status: "error", error: msg } : item))
         );
+        // U07: Restore draft if composer is currently empty so failed input can be edited & retried easily
+        if (!resolvedEntryId) {
+          const scopeDraftKey = payload.projectId ?? "__all__";
+          setAssistantDraftByScope((prev) => (prev[scopeDraftKey] ? prev : { ...prev, [scopeDraftKey]: payload.text }));
+        }
       }
     },
     [client, refreshAll]
@@ -478,26 +563,23 @@ export function App() {
     [client, refreshAll]
   );
 
-  const activeProject = useMemo(
-    () => projects.find((p) => p.id === activeProjectId) ?? null,
-    [projects, activeProjectId]
-  );
-
   const projectTasks = useMemo(
     () => (activeProject ? tasks.filter((t) => t.projectId === activeProject.id) : []),
     [tasks, activeProject]
   );
 
-  const scopeKey = activeProject?.id ?? "__global__";
-  const rawAttached = attachedTaskByProject[scopeKey] ?? null;
-  // Clear attached task reference if the task has already been archived or cancelled
-  const attachedTask = useMemo(() => {
-    if (!rawAttached) return null;
-    const latest = tasks.find((t) => t.id === rawAttached.id);
-    if (!latest) return rawAttached;
+  // Clear explicit attached task if deleted/archived/cancelled or out of current scope
+  const liveAttachedTask = useMemo(() => {
+    if (!attachedTask) return null;
+    if (effectiveAssistantScope === "all") return null;
+    if (attachedTask.projectId && effectiveAssistantProjectId && attachedTask.projectId !== effectiveAssistantProjectId) {
+      return null;
+    }
+    const latest = tasks.find((t) => t.id === attachedTask.id);
+    if (!latest) return null;
     if (latest.status === "archived" || latest.status === "cancelled") return null;
     return { id: latest.id, title: latest.title };
-  }, [rawAttached, tasks]);
+  }, [attachedTask, tasks, effectiveAssistantScope, effectiveAssistantProjectId]);
 
   if (bootError) {
     return (
@@ -547,17 +629,36 @@ export function App() {
           <GlobalAssistantView
             activeProject={activeProject}
             projects={projects}
+            tasks={tasks}
             executors={executors}
-            feed={assistantFeed}
-            attachedTask={attachedTask}
-            onDetachTask={() =>
-              setAttachedTaskByProject((prev) => ({
-                ...prev,
-                [scopeKey]: null,
-              }))
+            scope={effectiveAssistantScope}
+            onChangeScope={(next) => {
+              setAssistantScope(next);
+              setAttachedTask(null);
+            }}
+            draft={assistantDraftByScope[assistantScopeKey] ?? ""}
+            onChangeDraft={(val) =>
+              setAssistantDraftByScope((prev) => ({ ...prev, [assistantScopeKey]: val }))
             }
+            readOnlyMode={assistantReadOnlyByScope[assistantScopeKey] ?? false}
+            onChangeReadOnlyMode={(val) =>
+              setAssistantReadOnlyByScope((prev) => ({ ...prev, [assistantScopeKey]: val }))
+            }
+            executorId={assistantExecutorByScope[assistantScopeKey] ?? ""}
+            onChangeExecutorId={(val) =>
+              setAssistantExecutorByScope((prev) => ({ ...prev, [assistantScopeKey]: val }))
+            }
+            feed={assistantFeed}
+            attachedTask={liveAttachedTask}
+            onAttachTask={(task) =>
+              setAttachedTask({ id: task.id, title: task.title, projectId: task.projectId })
+            }
+            onDetachTask={() => setAttachedTask(null)}
+            projectBanner={projectBanner}
+            onDismissBanner={() => setProjectBanner(null)}
             onClearFeed={handleClearAssistantFeed}
             onAddProjectFolder={handleAddProjectFolder}
+            onOpenSettings={() => setActiveView("settings")}
             onSubmitAssistant={handleSubmitAssistant}
             onOpenTask={(id) => void handleSelectTask(id)}
           />
@@ -584,12 +685,13 @@ export function App() {
               }))
             }
             liveStreamLines={streamLogs[taskDetail.task.id] ?? []}
-            liveAssistantText={liveAssistantText[taskDetail.task.id] ?? ""}
+            liveAssistantText={liveTextByRun[taskDetail.task.activeRunId ?? ""] ?? ""}
             rightPanelOpen={rightPanelOpen}
             defaultIde={defaultIde}
             onToggleRightPanel={(open) => setRightPanelOpen((prev) => (open !== undefined ? open : !prev))}
             onRefresh={() => refreshAll(client, taskDetail.task.id)}
-            onDeleted={() => handleDeleteTask(taskDetail.task.id)}
+            onRequestDiscard={() => void openDestructiveConfirm("discard", taskDetail.task.id)}
+            onRequestDelete={() => void openDestructiveConfirm("delete", taskDetail.task.id)}
             onResolveApproval={handleResolveApproval}
           />
         )}
@@ -599,10 +701,9 @@ export function App() {
             activeProject={activeProject}
             tasks={projectTasks}
             onOpenTask={(id) => void handleSelectTask(id)}
-            onCompleteTask={(id) => void handleCompleteTask(id)}
-            onDeleteTask={(id) => void handleDeleteTask(id)}
+            onRequestDeleteTask={(id) => void openDestructiveConfirm("delete", id)}
             onOpenAssistant={() => {
-              setAttachedTaskByProject((prev) => ({ ...prev, [scopeKey]: null }));
+              setAttachedTask(null);
               setActiveView("assistant");
             }}
           />
@@ -636,6 +737,16 @@ export function App() {
           onRefresh={() => refreshAll(client, taskDetail.task.id)}
         />
       )}
+
+      <ConfirmDestructiveDialog
+        request={destructiveDialog}
+        onCancel={() => setDestructiveDialog(null)}
+        onConfirm={() => void handleConfirmDestructive()}
+        onInspectChanges={(taskId) => {
+          setDestructiveDialog(null);
+          void handleSelectTask(taskId).then(() => setRightPanelOpen(true));
+        }}
+      />
     </div>
   );
 }

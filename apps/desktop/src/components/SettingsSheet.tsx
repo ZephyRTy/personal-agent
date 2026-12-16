@@ -104,7 +104,7 @@ export function SettingsSheet({
               <div>
                 <div style={{ fontWeight: 600, fontSize: "14px" }}>已添加的本地项目</div>
                 <div style={{ fontSize: "12.5px", color: "var(--ink-muted)", marginBlockStart: 2 }}>
-                  每个项目对应一个本地文件夹，并行任务会自动在隔离工作区中推进
+                  Git 项目并行任务自动在独立分支推进；非 Git 普通目录默认只读，显式开启直接写入时同一目录串行互斥
                 </div>
               </div>
               <button
@@ -143,7 +143,11 @@ export function SettingsSheet({
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <span style={{ fontWeight: 500, fontSize: "14px" }}>{p.name}</span>
                         {isCurrent && <span className="pill sage">当前项目</span>}
-                        {p.defaultBranch && <span className="pill">{p.defaultBranch}</span>}
+                        {p.isGitRepo ? (
+                          <span className="pill">{p.defaultBranch ?? "Git"}</span>
+                        ) : (
+                          <span className="pill amber">普通目录（非 Git）</span>
+                        )}
                         <span style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
                           默认 {friendlyExecutorName(p.defaultExecutorId)}
                         </span>
@@ -154,8 +158,33 @@ export function SettingsSheet({
                       >
                         {p.rootPath}
                       </div>
+                      {!p.isGitRepo && p.defaultPermLevel === "worktree_write" && (
+                        <div style={{ fontSize: "12px", color: "var(--amber)", marginBlockStart: 3 }}>
+                          已开启直接写入原目录（无 Git 分支隔离，同一目录同时仅允许一个可写任务）
+                        </div>
+                      )}
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      <select
+                        aria-label={`${p.name} 默认写入权限`}
+                        className="agent-select"
+                        value={p.defaultPermLevel}
+                        onChange={async (e) => {
+                          setProjectError(null);
+                          const nextPerm = e.target.value as "read_only" | "worktree_write";
+                          try {
+                            await client.updateProject(p.id, { defaultPermLevel: nextPerm });
+                            await onChanged();
+                          } catch (err: any) {
+                            setProjectError(err?.message ?? String(err));
+                          }
+                        }}
+                      >
+                        <option value="read_only">默认只读分析</option>
+                        <option value="worktree_write">
+                          {p.isGitRepo ? "独立分支可写" : "直接写入原目录（串行）"}
+                        </option>
+                      </select>
                       {!isCurrent && (
                         <button type="button" className="btn" onClick={() => onSelectProject(p.id)}>
                           切换
