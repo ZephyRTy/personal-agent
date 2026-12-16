@@ -150,6 +150,24 @@ test("direct: authorization, queue, pinning, undo conflict and archive", async (
   rt.completeTask(second.task.id);
   assert.equal(readFileSync(page, "utf8"), "v2");
   assert.equal(store.getTask(first.task.id)?.directRoot, root);
+  await rt.dispatchRun(first.task.id, { executorId: mock.id, prompt: "retry" });
+  for (let i = 0; i < 40 && store.getTask(first.task.id)?.activeRunId; i++)
+    await wait(50);
+  assert.equal(store.getTask(first.task.id)?.status, "paused");
+  assert.equal(
+    store.listRunsByTask(first.task.id).find((r) => r.leaseVersion === 2)
+      ?.delivery?.status,
+    "blocked",
+  );
+  assert.equal(readFileSync(page, "utf8"), "v2");
+  const interrupted = await rt.createAndStartTask({
+    ...request,
+    autoStart: false,
+  });
+  const replacement = new TaskRuntimeEngine({ dataDir: temp, store, registry });
+  replacement.recoverOnBoot();
+  assert.equal(store.getTask(interrupted.task.id)?.status, "paused");
+  assert.equal(calls, 3);
 });
 test("direct: interrupted journal blocks redelivery and undo", (t) => {
   const { root, file, page } = fixture(t);

@@ -1,3 +1,4 @@
+import * as direct from "./direct.ts";
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
@@ -127,7 +128,6 @@ export function detectReadOnlyConstraint(text: string): boolean {
   );
 }
 
-import * as direct from "./direct.ts";
 
 export class TaskRuntimeEngine {
   private directFile(id:string) { return join(this.artifactsDir,id,"changes.json"); }
@@ -227,7 +227,14 @@ export class TaskRuntimeEngine {
 
   /** T04 + CR-02 + M2-05: Recover any interrupted/unconfirmed runs on Daemon boot without silently re-running. */
   recoverOnBoot(isGroupAliveFn: (pid: number) => boolean = isProcessGroupAlive): Task[] {
-    return this.store.recoverInterruptedRunsOnBoot(isGroupAliveFn, (id) => this.executorUsesSubprocess(id));
+    const recovered = this.store.recoverInterruptedRunsOnBoot(isGroupAliveFn, (id) => this.executorUsesSubprocess(id));
+    // A pending direct launch has no live owner after restart. Never silently resume it.
+    for (const task of this.store.listTasks({ status: "queued" })) {
+      if (task.directRoot && !task.activeRunId && !this.waiting.has(task.id)) {
+        recovered.push(this.store.transitionTaskStatus(task.id, "paused", { reason: "direct_queue_interrupted" }).task);
+      }
+    }
+    return recovered;
   }
 
   /**
@@ -1356,16 +1363,20 @@ export class TaskRuntimeEngine {
           result.stopReason === "completed" ? result.reviewCandidate : undefined;
         const original = result.summary.trim() || candidate || "";
         let answer = original;
-        if (isDirect && stopEvidence.confirmed && result.stopReason==="completed" && !deniedWrite && !rejected.length) {
-          if (!this.store.getProject(task.projectId!)?.directAuthorized) throw Error("直接开发授权已撤销");
-          try { answer=direct.deliver(this.directFile(taskId),original); }
-          catch (err) {
-            this.store.transitionTaskStatus(taskId,"paused",{reason:String(err)});
-            delivery.reason=String(err);
-            answer="直接开发已暂停。"+String(err);
+        let writeBlocked = false;
+        if (isDirect && stopEvidence.confirmed && result.stopReason === "completed" && !deniedWrite && !rejected.length) {
+          try {
+            if (!this.store.getProject(task.projectId!)?.directAuthorized) throw Error("直接开发授权已撤销");
+            answer = direct.deliver(this.directFile(taskId), original);
+          } catch (err) {
+            writeBlocked = true;
+            delivery.reason = String(err);
+            answer = "直接开发已暂停。" + String(err);
           }
-        } else if (isDirect && rejected.length) deniedWrite=true;
-        if (result.stopReason === "cancelled") {
+        } else if (isDirect && rejected.length) deniedWrite = true;
+        if (writeBlocked) {
+          delivery.status = "blocked";
+        } else if (result.stopReason === "cancelled") {
           delivery.status = "cancelled";
         } else if (deniedWrite || (rejected.length && (!answer || result.stopReason !== "completed"))) {
           delivery.status = "blocked";
@@ -1433,6 +1444,8 @@ export class TaskRuntimeEngine {
           nextStatus = currentTask.status;
         } else if (result.stopReason === "cancelled") {
           nextStatus = "cancelled";
+        } else if (writeBlocked) {
+          nextStatus = "paused";
         } else if (result.stopReason === "rate_limited") {
           nextStatus = "rate_limited";
         } else if (result.stopReason === "failed" || deniedWrite || incomplete) {
