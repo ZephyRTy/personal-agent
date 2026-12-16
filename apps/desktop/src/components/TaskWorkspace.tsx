@@ -4,10 +4,12 @@ import {
   pickHandoffCandidates,
   type ApprovalPolicy,
   type ExecutorConfig,
+  type HandoffPreview,
   type PermissionDecision,
   type Project,
 } from "@personal-agent/shared";
 import {
+  AlertTriangle,
   ArrowLeftRight,
   ArrowUp,
   Check,
@@ -25,6 +27,7 @@ import {
   ShieldCheck,
   Terminal,
   Trash2,
+  X,
   Zap,
 } from "lucide-react";
 import type { HarnessApiClient, TaskDetailPayload } from "../lib/client.ts";
@@ -90,7 +93,17 @@ export function TaskWorkspace({
   onResolveApproval,
   onRefreshModels,
 }: TaskWorkspaceProps) {
-  const { task, runs, approvals, snapshots, events, queuedSupplements = [] } = detail;
+  const {
+    task,
+    runs,
+    approvals,
+    snapshots,
+    events,
+    queuedSupplements = [],
+    recoveryInfo,
+    taskAllowPatterns = [],
+    snapshotStale = false,
+  } = detail;
 
   const [selectedExecutor, setSelectedExecutor] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("");
@@ -99,6 +112,12 @@ export function TaskWorkspace({
   const [readOnlyFollowUp, setReadOnlyFollowUp] = useState(false);
   const [sending, setSending] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
+  const [recheckingStop, setRecheckingStop] = useState(false);
+  const [handoffPreviewOpen, setHandoffPreviewOpen] = useState(false);
+  const [handoffPreview, setHandoffPreview] = useState<HandoffPreview | null>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const [pendingFullAutoConfirm, setPendingFullAutoConfirm] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
   const [rejectReasonByApproval, setRejectReasonByApproval] = useState<Record<string, string>>({});
   const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; badge: string } | null>(null);
@@ -119,10 +138,12 @@ export function TaskWorkspace({
 
   const latestSnapshot = snapshots[0] ?? null;
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
+  const isStopUnconfirmed = recoveryInfo?.kind === "stop_unconfirmed";
   const isWaitingApproval = task.status === "needs_input" || pendingApprovals.length > 0;
   const isRunning = task.status === "running" || task.status === "needs_input";
   const isActivelyRunning = task.status === "running" && pendingApprovals.length === 0;
   const isClosed = task.status === "archived" || task.status === "cancelled";
+  const dispatchBlocked = isClosed || isStopUnconfirmed;
 
   const collaborators = useMemo(() => {
     const ordered: string[] = [];
@@ -143,9 +164,56 @@ export function TaskWorkspace({
         currentExecutorId: latestRun?.executorId ?? null,
         permLevel: task.permLevel,
         executors,
+        nowMs,
       }),
-    [latestRun?.executorId, task.permLevel, executors]
+    [latestRun?.executorId, task.permLevel, executors, nowMs]
   );
+
+  // M2-P02: Track rate-limit cooldown countdown & explain why other executors are unavailable
+  const rateLimitExecutorId = useMemo(() => {
+    if (latestRun?.executorId) return latestRun.executorId;
+    const rlEv = [...events]
+      .reverse()
+      .find((e) => e.eventType === "task_state_changed" && e.payload?.to === "rate_limited");
+    return typeof rlEv?.payload?.executorId === "string" ? rlEv.payload.executorId : project?.defaultExecutorId ?? null;
+  }, [latestRun?.executorId, events, project?.defaultExecutorId]);
+
+  const rateLimitExecutorCfg = useMemo(
+    () => executors.find((e) => e.executorId === rateLimitExecutorId) ?? null,
+    [executors, rateLimitExecutorId]
+  );
+
+  const cooldownRemainingSec = useMemo(() => {
+    if (!rateLimitExecutorCfg?.cooldownUntil) return 0;
+    const diff = Date.parse(rateLimitExecutorCfg.cooldownUntil) - nowMs;
+    return diff > 0 ? Math.ceil(diff / 1000) : 0;
+  }, [rateLimitExecutorCfg?.cooldownUntil, nowMs]);
+
+  useEffect(() => {
+    if (task.status !== "rate_limited" && cooldownRemainingSec <= 0) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [task.status, cooldownRemainingSec]);
+
+  const unavailableExecutorReasons = useMemo(() => {
+    return executors
+      .filter((ex) => ex.executorId !== rateLimitExecutorId)
+      .filter((ex) => !handoffAlternatives.some((alt) => alt.executorId === ex.executorId))
+      .map((ex) => {
+        if (!ex.enabled) return `${friendlyExecutorName(ex.executorId)}（已禁用）`;
+        if (task.permLevel === "worktree_write" && !ex.capabilities.worktreeWrite) {
+          return `${friendlyExecutorName(ex.executorId)}（仅支持只读）`;
+        }
+        if (ex.cooldownUntil && Date.parse(ex.cooldownUntil) > nowMs) {
+          const sec = Math.ceil((Date.parse(ex.cooldownUntil) - nowMs) / 1000);
+          return `${friendlyExecutorName(ex.executorId)}（限流冷却剩 ${sec}s）`;
+        }
+        if (ex.executorId === "direct-llm") {
+          return `${friendlyExecutorName(ex.executorId)}（未配置 API Key）`;
+        }
+        return `${friendlyExecutorName(ex.executorId)}（暂不可用）`;
+      });
+  }, [executors, rateLimitExecutorId, handoffAlternatives, task.permLevel, nowMs]);
 
   // Build natural chronological dialogue turns from task goal + supplemented instructions + runs
   const threadItems = useMemo<ThreadItem[]>(() => {
@@ -219,7 +287,7 @@ export function TaskWorkspace({
 
   const handleSendSupplement = async () => {
     const trimmed = draft.trim();
-    if (!trimmed || sending || isClosed) return;
+    if (!trimmed || sending || dispatchBlocked) return;
     const effectiveMode = isRunning ? appendMode : "interrupt";
     // Optimistically clear draft and append bubble into the thread immediately
     onChangeDraft("");
@@ -365,13 +433,17 @@ export function TaskWorkspace({
   };
 
   const handleHandoffToExecutor = async (targetExecutorId: string, forceFreshSession: boolean) => {
+    if (handingOff || isStopUnconfirmed) return;
     setHandingOff(true);
     setNotice(null);
     try {
       await client.handoffTask(task.id, {
+        idempotencyKey: `handoff_${task.id}_${targetExecutorId}_${Date.now()}`,
         executorId: targetExecutorId,
         forceFreshSession,
       });
+      setHandoffPreviewOpen(false);
+      setHandoffPreview(null);
       setNotice({
         tone: "sage",
         text: `已基于独立任务档案与实时改动交接给 ${friendlyExecutorName(targetExecutorId)} 继续推进。`,
@@ -384,14 +456,71 @@ export function TaskWorkspace({
     }
   };
 
-  const handleChangeApprovalPolicy = async (nextPolicy: ApprovalPolicy) => {
+  const handleToggleHandoffPreview = async (targetExecutorId?: string) => {
+    if (handoffPreviewOpen) {
+      setHandoffPreviewOpen(false);
+      return;
+    }
+    setHandoffPreviewOpen(true);
+    setLoadingPreview(true);
+    try {
+      const res = await client.getHandoffPreview(task.id, targetExecutorId);
+      setHandoffPreview(res.preview);
+    } catch (err: any) {
+      setNotice({ tone: "rose", text: `加载交接摘要失败：${err?.message ?? String(err)}` });
+      setHandoffPreviewOpen(false);
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
+
+  const handleRecheckStop = async () => {
+    setRecheckingStop(true);
+    setNotice(null);
+    try {
+      const res = await client.recheckTaskStop(task.id);
+      if (res.confirmed) {
+        setNotice({ tone: "sage", text: "已确认上轮进程退出，工作区写锁已释放，现在可以安全继续执行。" });
+      } else {
+        setNotice({
+          tone: "amber",
+          text: `上轮进程（PID ${res.pid ?? "未知"}）仍在运行，暂不能重复派发；请稍后再点「重新检查」。`,
+        });
+      }
+      await onRefresh();
+    } catch (err: any) {
+      setNotice({ tone: "rose", text: err?.message ?? String(err) });
+    } finally {
+      setRecheckingStop(false);
+    }
+  };
+
+  const applyApprovalPolicy = async (nextPolicy: ApprovalPolicy) => {
     setNotice(null);
     try {
       await client.updateTaskPolicy(task.id, nextPolicy);
       setNotice({
         tone: nextPolicy === "full_auto" ? "amber" : "sage",
-        text: `已将本任务权限审批方式切换为「${friendlyApprovalPolicyLabel(nextPolicy)}」，对后续工具调用立即生效。`,
+        text: `已将本任务权限审批方式切换为「${friendlyApprovalPolicyLabel(nextPolicy)}」，仅对后续工具调用生效。`,
       });
+      await onRefresh();
+    } catch (err: any) {
+      setNotice({ tone: "rose", text: err?.message ?? String(err) });
+    }
+  };
+
+  const handleChangeApprovalPolicy = async (nextPolicy: ApprovalPolicy) => {
+    // M2-P04: Require explicit confirmation before escalating to full_auto
+    if (nextPolicy === "full_auto" && task.approvalPolicy !== "full_auto") {
+      setPendingFullAutoConfirm(true);
+      return;
+    }
+    await applyApprovalPolicy(nextPolicy);
+  };
+
+  const handleRevokeAllowPattern = async (pattern?: string) => {
+    try {
+      await client.revokeTaskAllowPatterns(task.id, pattern);
       await onRefresh();
     } catch (err: any) {
       setNotice({ tone: "rose", text: err?.message ?? String(err) });
@@ -457,7 +586,7 @@ export function TaskWorkspace({
                     <span>暂停子代理</span>
                   </button>
                 ) : (
-                  !isClosed && (
+                  !dispatchBlocked && (
                     <button
                       type="button"
                       className="menu-item"
@@ -503,7 +632,7 @@ export function TaskWorkspace({
                   <span>打开工作区终端</span>
                 </button>
 
-                {!isRunning && !isClosed && (
+                {!isRunning && !dispatchBlocked && (
                   <button
                     type="button"
                     className="menu-item"
@@ -519,7 +648,7 @@ export function TaskWorkspace({
                   </button>
                 )}
 
-                {!isRunning && (
+                {!isRunning && !isStopUnconfirmed && (
                   <button
                     type="button"
                     className="menu-item"
@@ -535,7 +664,7 @@ export function TaskWorkspace({
                   </button>
                 )}
 
-                {task.worktreePath && !isRunning && (
+                {task.worktreePath && !isRunning && !isStopUnconfirmed && (
                   <button
                     type="button"
                     className="menu-item"
@@ -551,7 +680,7 @@ export function TaskWorkspace({
                   </button>
                 )}
 
-                {task.worktreePath && !isRunning && (
+                {task.worktreePath && !isRunning && !isStopUnconfirmed && (
                   <button
                     type="button"
                     className="menu-item danger"
@@ -566,7 +695,7 @@ export function TaskWorkspace({
                   </button>
                 )}
 
-                {!isRunning && (
+                {!isRunning && !isStopUnconfirmed && (
                   <button
                     type="button"
                     className="menu-item danger"
@@ -656,51 +785,233 @@ export function TaskWorkspace({
                 ))}
               </div>
             )}
+
+            {/* M2-P04: Visible & revocable task-scoped allow_for_task patterns */}
+            {taskAllowPatterns.length > 0 && (
+              <div className="constraints-strip" style={{ marginBlockStart: 4 }}>
+                <span style={{ fontSize: "12px", color: "var(--ink-muted)" }}>本任务已放行同类：</span>
+                {taskAllowPatterns.map((pat) => (
+                  <button
+                    key={pat}
+                    type="button"
+                    className="chip-toggle active"
+                    style={{ fontSize: "11.5px", padding: "1px 7px" }}
+                    title="点击撤销此条同类放行规则"
+                    onClick={() => void handleRevokeAllowPattern(pat)}
+                  >
+                    <span>{pat}</span>
+                    <X size={11} aria-hidden="true" />
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ minBlockSize: 22, padding: "1px 6px", fontSize: "11.5px" }}
+                  onClick={() => void handleRevokeAllowPattern()}
+                >
+                  全部撤销
+                </button>
+              </div>
+            )}
           </header>
 
-          {/* M2 T05: One-Click Handoff / Recovery Bar on Rate Limit or Failure */}
-          {!isRunning && (task.status === "rate_limited" || task.status === "failed") && (
+          {/* M2-P01: Three-state Interrupted / Paused Recovery Bar */}
+          {!isRunning && !isClosed && recoveryInfo && recoveryInfo.kind !== "none" && (
+            <section
+              className={`delivery-bar ${
+                recoveryInfo.kind === "stop_unconfirmed"
+                  ? "rose"
+                  : recoveryInfo.kind === "interrupted_resumable"
+                    ? "amber"
+                    : "neutral"
+              }`}
+              aria-label="任务恢复状态"
+              style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}
+            >
+              <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                <div className="delivery-bar-text" style={{ flexDirection: "column", alignItems: "flex-start", gap: 3 }}>
+                  <span style={{ fontWeight: 600 }}>
+                    {recoveryInfo.kind === "stop_unconfirmed"
+                      ? `上次运行中断，正在确认 ${friendlyExecutorName(recoveryInfo.lastExecutorId)} 是否已停止`
+                      : recoveryInfo.kind === "interrupted_resumable"
+                        ? "上次后台服务重启导致任务中断，已安全保留现场且未自动重派"
+                        : "任务已主动暂停，不会消耗模型配额"}
+                  </span>
+                  <span style={{ fontSize: "12.5px", color: "var(--ink-secondary)" }}>
+                    {[
+                      recoveryInfo.interruptedAt && recoveryInfo.kind !== "user_paused"
+                        ? `中断时间 ${recoveryInfo.interruptedAt.slice(0, 19).replace("T", " ")}`
+                        : null,
+                      hasFileChanges ? `已修改 ${changedCount} 个文件` : "暂无文件改动",
+                      recoveryInfo.lastCompletedStep ? `最后步骤：${recoveryInfo.lastCompletedStep}` : null,
+                      recoveryInfo.expiredApprovalCount > 0
+                        ? `${recoveryInfo.expiredApprovalCount} 条旧审批已失效`
+                        : null,
+                      recoveryInfo.pendingSupplementCount > 0
+                        ? `${recoveryInfo.pendingSupplementCount} 条补充要求待处理`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                </div>
+                <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
+                  {hasWorkspacePanel && (
+                    <button type="button" className="btn" onClick={() => onToggleRightPanel(true)}>
+                      查看改动
+                    </button>
+                  )}
+                  {recoveryInfo.kind === "stop_unconfirmed" ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={recheckingStop}
+                      onClick={() => void handleRecheckStop()}
+                    >
+                      <RefreshCw size={13} aria-hidden="true" />
+                      <span>{recheckingStop ? "检查中…" : "重新检查"}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={handingOff}
+                      onClick={async () => {
+                        setHandingOff(true);
+                        try {
+                          await client.resumeTask(task.id);
+                          await onRefresh();
+                        } catch (err: any) {
+                          setNotice({ tone: "rose", text: err?.message ?? String(err) });
+                        } finally {
+                          setHandingOff(false);
+                        }
+                      }}
+                    >
+                      <Play size={13} aria-hidden="true" />
+                      <span>{handingOff ? "恢复中…" : "继续执行"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* M2-P02 + M2-P03: Rate-Limit / Failure Recovery & Expandable Handoff Brief Preview */}
+          {!isRunning && !isStopUnconfirmed && (task.status === "rate_limited" || task.status === "failed") && (
             <section
               className={`delivery-bar ${task.status === "rate_limited" ? "amber" : "rose"}`}
               aria-label="异常接管与跨执行器交接"
+              style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}
             >
-              <div className="delivery-bar-text" style={{ flexDirection: "column", alignItems: "flex-start", gap: 3 }}>
-                <span style={{ fontWeight: 600 }}>
-                  {task.status === "rate_limited"
-                    ? `${friendlyExecutorName(latestRun?.executorId)} 触发限流冷却，已安全停止并保留全部改动`
-                    : `${friendlyExecutorName(latestRun?.executorId)} 上一轮执行失败，已保留现场与工作区`}
-                </span>
-                {latestRun?.errorMessage && (
-                  <span style={{ fontSize: "12.5px", color: "var(--ink-secondary)" }}>
-                    原因：{latestRun.errorMessage.slice(0, 180)}
+              <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                <div className="delivery-bar-text" style={{ flexDirection: "column", alignItems: "flex-start", gap: 3 }}>
+                  <span style={{ fontWeight: 600 }}>
+                    {task.status === "rate_limited"
+                      ? runs.length === 0
+                        ? `${friendlyExecutorName(rateLimitExecutorId)} 处于限流冷却期，本次任务尚未启动`
+                        : `${friendlyExecutorName(rateLimitExecutorId)} 在执行途中触发限流，已安全停止${hasFileChanges ? `并保留 ${changedCount} 个改动文件` : ""}`
+                      : `${friendlyExecutorName(latestRun?.executorId)} 上一轮执行失败${hasFileChanges ? `，已保留 ${changedCount} 个改动文件` : ""}`}
                   </span>
-                )}
+                  {task.status === "rate_limited" && (
+                    <span style={{ fontSize: "12.5px", color: "var(--ink-secondary)" }}>
+                      {cooldownRemainingSec > 0
+                        ? `预计约 ${cooldownRemainingSec} 秒后可重新使用 ${friendlyExecutorName(rateLimitExecutorId)}（冷却结束不会自动续跑，需由你点击继续）`
+                        : `${friendlyExecutorName(rateLimitExecutorId)} 冷却时间已到，可以点击重试或切换其他助理`}
+                    </span>
+                  )}
+                  {latestRun?.errorMessage && (
+                    <span style={{ fontSize: "12.5px", color: "var(--ink-secondary)" }}>
+                      原因：{latestRun.errorMessage.slice(0, 180)}
+                    </span>
+                  )}
+                  {handoffAlternatives.length === 0 && unavailableExecutorReasons.length > 0 && (
+                    <span style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
+                      暂无可接管助理：{unavailableExecutorReasons.join("；")}
+                    </span>
+                  )}
+                </div>
+                <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
+                  {handoffAlternatives.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() => void handleToggleHandoffPreview(handoffAlternatives[0]?.executorId)}
+                    >
+                      <span>{handoffPreviewOpen ? "收起交接摘要" : "查看交接摘要"}</span>
+                    </button>
+                  )}
+                  {handoffAlternatives.slice(0, 2).map((alt, idx) => (
+                    <button
+                      key={alt.executorId}
+                      type="button"
+                      className={`btn ${idx === 0 ? "btn-primary" : ""}`}
+                      disabled={handingOff}
+                      onClick={() => void handleHandoffToExecutor(alt.executorId, true)}
+                    >
+                      <ArrowLeftRight size={13} aria-hidden="true" />
+                      <span>{handingOff ? "交接中…" : `切换至 ${friendlyExecutorName(alt.executorId)} 继续`}</span>
+                    </button>
+                  ))}
+                  {rateLimitExecutorId && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={handingOff || (task.status === "rate_limited" && cooldownRemainingSec > 0)}
+                      title={
+                        task.status === "rate_limited" && cooldownRemainingSec > 0
+                          ? `${friendlyExecutorName(rateLimitExecutorId)} 仍在冷却中（剩余 ${cooldownRemainingSec} 秒）`
+                          : undefined
+                      }
+                      onClick={() => void handleHandoffToExecutor(rateLimitExecutorId, false)}
+                    >
+                      <RefreshCw size={13} aria-hidden="true" />
+                      <span>
+                        {task.status === "rate_limited" && cooldownRemainingSec > 0
+                          ? `原助理冷却中 (${cooldownRemainingSec}s)`
+                          : "原助理重试"}
+                      </span>
+                    </button>
+                  )}
+                </div>
               </div>
-              <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
-                {handoffAlternatives.slice(0, 2).map((alt, idx) => (
-                  <button
-                    key={alt.executorId}
-                    type="button"
-                    className={`btn ${idx === 0 ? "btn-primary" : ""}`}
-                    disabled={handingOff}
-                    onClick={() => void handleHandoffToExecutor(alt.executorId, true)}
-                  >
-                    <ArrowLeftRight size={13} aria-hidden="true" />
-                    <span>{handingOff ? "交接中…" : `一键切到 ${friendlyExecutorName(alt.executorId)} 继续`}</span>
-                  </button>
-                ))}
-                {latestRun?.executorId && (
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={handingOff}
-                    onClick={() => void handleHandoffToExecutor(latestRun.executorId, false)}
-                  >
-                    <RefreshCw size={13} aria-hidden="true" />
-                    <span>原助理重试</span>
-                  </button>
-                )}
-              </div>
+
+              {handoffPreviewOpen && (
+                <div className="process-drawer-box" style={{ background: "var(--bg-canvas)" }}>
+                  {loadingPreview ? (
+                    <span style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>正在整理交接摘要…</span>
+                  ) : handoffPreview ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "12.5px" }}>
+                      <div style={{ fontWeight: 600 }}>
+                        即将交接给 {friendlyExecutorName(handoffPreview.targetExecutorId)}
+                        {handoffPreview.targetModelId ? ` (${handoffPreview.targetModelId})` : ""} · 权限：
+                        {handoffPreview.effectivePermLevel === "read_only"
+                          ? "只读分析"
+                          : `可写（${friendlyApprovalPolicyLabel(handoffPreview.approvalPolicy)}）`}
+                      </div>
+                      <div>目标：{handoffPreview.goal}</div>
+                      {handoffPreview.constraints.length > 0 && (
+                        <div>保留约束：{handoffPreview.constraints.join("；")}</div>
+                      )}
+                      <div>
+                        已改文件：
+                        {handoffPreview.changedFiles.length > 0
+                          ? `${handoffPreview.changedFiles.length} 个（${handoffPreview.changedFiles.slice(0, 6).join("、")}）`
+                          : "暂无"}
+                      </div>
+                      <div>校验状态：{handoffPreview.verificationSummary}</div>
+                      {handoffPreview.rejectedOperations.length > 0 && (
+                        <div style={{ color: "var(--rose)" }}>
+                          已拒绝操作（接手方严禁擅自重复）：{handoffPreview.rejectedOperations.join("；")}
+                        </div>
+                      )}
+                      {handoffPreview.queuedSupplements.length > 0 && (
+                        <div>待处理补充：{handoffPreview.queuedSupplements.join("；")}</div>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              )}
             </section>
           )}
 
@@ -712,18 +1023,22 @@ export function TaskWorkspace({
                 <span>改动了 {changedCount} 个文件</span>
                 <span
                   className={`pill ${
-                    latestSnapshot?.verificationStatus === "verified_pass"
-                      ? "sage"
-                      : latestSnapshot?.verificationStatus === "failed"
-                        ? "rose"
-                        : ""
+                    snapshotStale
+                      ? "amber"
+                      : latestSnapshot?.verificationStatus === "verified_pass"
+                        ? "sage"
+                        : latestSnapshot?.verificationStatus === "failed"
+                          ? "rose"
+                          : ""
                   }`}
                 >
-                  {friendlyVerificationLabel(
-                    latestSnapshot?.verificationStatus ?? "unverified",
-                    latestSnapshot?.verificationEvidence,
-                    latestSnapshot?.executorSelfReport
-                  )}
+                  {snapshotStale
+                    ? "历史验证（改动已变化，需复验）"
+                    : friendlyVerificationLabel(
+                        latestSnapshot?.verificationStatus ?? "unverified",
+                        latestSnapshot?.verificationEvidence,
+                        latestSnapshot?.executorSelfReport
+                      )}
                 </span>
               </div>
               <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
@@ -1047,15 +1362,17 @@ export function TaskWorkspace({
               id="task-composer-input"
               className="composer-input"
               rows={1}
-              disabled={isClosed}
+              disabled={dispatchBlocked}
               placeholder={
-                isClosed
-                  ? "该任务已归档或已取消；如需基于最新代码继续演进，请在「超级助理」中发起新任务"
-                  : isRunning
-                    ? appendMode === "queue"
-                      ? "排入下一轮补充说明（本轮完成后自动执行，不打断当前进度）…"
-                      : "立即插话补充约束或纠偏（会暂停当前步并替换旧排队项）…"
-                    : "向当前子代理追加新要求、补充约束或切换助理继续…"
+                isStopUnconfirmed
+                  ? "正在确认上轮进程是否已停止，请先在上方点击「重新检查」释放写锁后再继续…"
+                  : isClosed
+                    ? "该任务已归档或已取消；如需基于最新代码继续演进，请在「超级助理」中发起新任务"
+                    : isRunning
+                      ? appendMode === "queue"
+                        ? "排入下一轮补充说明（本轮完成后自动执行，不打断当前进度）…"
+                        : "立即插话补充约束或纠偏（会暂停当前步并替换旧排队项）…"
+                      : "向当前子代理追加新要求、补充约束或切换助理继续…"
               }
               value={draft}
               onChange={(e) => onChangeDraft(e.target.value)}
@@ -1127,7 +1444,7 @@ export function TaskWorkspace({
                 type="button"
                 className="send-circle-btn"
                 aria-label="发送补充"
-                disabled={isClosed || sending || !draft.trim()}
+                disabled={dispatchBlocked || sending || !draft.trim()}
                 onClick={() => void handleSendSupplement()}
               >
                 <ArrowUp size={16} aria-hidden="true" />
@@ -1136,6 +1453,64 @@ export function TaskWorkspace({
           </div>
         </div>
       </footer>
+
+      {/* M2-P04: Explicit secondary confirmation before enabling full_auto */}
+      {pendingFullAutoConfirm && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setPendingFullAutoConfirm(false);
+          }}
+        >
+          <div className="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="full-auto-title">
+            <div className="modal-header">
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <AlertTriangle size={17} style={{ color: "var(--rose)", flexShrink: 0 }} aria-hidden="true" />
+                <h2 id="full-auto-title" className="modal-title">
+                  确认切换为「完全跳过审批」？
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭"
+                onClick={() => setPendingFullAutoConfirm(false)}
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            </div>
+            <div className="modal-body" style={{ fontSize: "13.5px", color: "var(--ink-secondary)", lineHeight: 1.65 }}>
+              <p style={{ margin: 0 }}>
+                开启后，后续运行将直接透传 CLI 在 <strong>Git 独立分支沙箱</strong> 内跳过工具审批，不再逐条弹窗确认。
+              </p>
+              <p style={{ margin: 0 }}>
+                仅影响后续新发起的运行与审批，待处理审批仍需手动处理。日常开发建议优先使用「隔离区自动（红线拦截）」。
+              </p>
+            </div>
+            <div className="modal-footer" style={{ justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn"
+                autoFocus
+                onClick={() => setPendingFullAutoConfirm(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => {
+                  setPendingFullAutoConfirm(false);
+                  void applyApprovalPolicy("full_auto");
+                }}
+              >
+                确认切换为跳过审批
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

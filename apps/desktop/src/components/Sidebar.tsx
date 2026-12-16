@@ -50,6 +50,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [showDone, setShowDone] = useState(false);
+  const [onlyNeedsAction, setOnlyNeedsAction] = useState(false);
   const switcherRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -71,6 +72,11 @@ export function Sidebar({
   }, [switcherOpen]);
 
   const closedTasks = projectTasks.filter((t) => CLOSED_TASK_STATUSES.includes(t.status));
+  const needsActionStatuses: Task["status"][] = ["needs_input", "failed", "rate_limited", "paused", "ready_for_review"];
+  const needsActionCount = projectTasks.filter((t) => needsActionStatuses.includes(t.status)).length;
+  const visibleProjectTasks = onlyNeedsAction
+    ? projectTasks.filter((t) => needsActionStatuses.includes(t.status))
+    : projectTasks;
 
   const countPendingForProject = (pid: string) =>
     allTasks.filter((t) => t.projectId === pid && isProjectBadgeTaskStatus(t.status)).length;
@@ -178,8 +184,22 @@ export function Sidebar({
           </div>
         ) : (
           <>
+            {projectTasks.length > 0 && (
+              <div style={{ padding: "0 4px 6px", display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <button
+                  type="button"
+                  className={`chip-toggle ${onlyNeedsAction ? "active" : ""}`}
+                  style={{ fontSize: "11.5px", padding: "2px 8px" }}
+                  aria-pressed={onlyNeedsAction}
+                  onClick={() => setOnlyNeedsAction((v) => !v)}
+                >
+                  <span>只看需处理 ({needsActionCount})</span>
+                </button>
+              </div>
+            )}
+
             {ACTIVE_TASK_GROUPS.map((g) => {
-              const items = projectTasks.filter((t) => g.statuses.includes(t.status));
+              const items = visibleProjectTasks.filter((t) => g.statuses.includes(t.status));
               if (items.length === 0) return null;
               return (
                 <div key={g.key} className="sidebar-group">

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { Project, Task } from "@personal-agent/shared";
 import { Sparkles, Trash2 } from "lucide-react";
 import { friendlyStatusLabel, statusTone, TASK_GROUPS } from "../lib/labels.ts";
@@ -34,6 +35,13 @@ export function KanbanBoardView({
   onRequestDeleteTask,
   onOpenAssistant,
 }: KanbanBoardViewProps) {
+  const [onlyNeedsAction, setOnlyNeedsAction] = useState(false);
+  const needsActionStatuses: Task["status"][] = ["needs_input", "failed", "rate_limited", "paused", "ready_for_review"];
+  const needsActionCount = tasks.filter((t) => needsActionStatuses.includes(t.status)).length;
+  const visibleTasks = onlyNeedsAction
+    ? tasks.filter((t) => needsActionStatuses.includes(t.status))
+    : tasks;
+
   return (
     <>
       <div className="canvas-top-strip" />
@@ -44,10 +52,20 @@ export function KanbanBoardView({
               <h1 className="doc-title">
                 {activeProject ? `${activeProject.name} · 任务看板` : "任务看板"}
               </h1>
-              <button type="button" className="btn btn-primary" disabled={!activeProject} onClick={onOpenAssistant}>
-                <Sparkles size={14} aria-hidden="true" />
-                <span>去超级助理派发</span>
-              </button>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <button
+                  type="button"
+                  className={`chip-toggle ${onlyNeedsAction ? "active" : ""}`}
+                  aria-pressed={onlyNeedsAction}
+                  onClick={() => setOnlyNeedsAction((v) => !v)}
+                >
+                  只看需处理 ({needsActionCount})
+                </button>
+                <button type="button" className="btn btn-primary" disabled={!activeProject} onClick={onOpenAssistant}>
+                  <Sparkles size={14} aria-hidden="true" />
+                  <span>去超级助理派发</span>
+                </button>
+              </div>
             </div>
             <div className="doc-meta-line">
               <span>
@@ -60,7 +78,7 @@ export function KanbanBoardView({
 
           <div className="kanban-grid">
             {TASK_GROUPS.map((col) => {
-              const items = tasks.filter((t) => col.statuses.includes(t.status));
+              const items = visibleTasks.filter((t) => col.statuses.includes(t.status));
               return (
                 <section key={col.key} className="kanban-col" aria-label={col.label}>
                   <div className="kanban-col-head">

@@ -49,6 +49,9 @@ export const CommandRouteResultSchema = z.discriminatedUnion("action", [
     deduplicated: z.boolean().default(false),
     task: TaskSchema,
     runId: z.string().nullable(),
+    executorId: z.string().optional(),
+    modelId: z.string().nullable().optional(),
+    routingReason: z.string().optional(),
   }),
   z.object({
     action: z.literal("task_appended"),
@@ -132,6 +135,7 @@ export const UndeliveredSummarySchema = z.object({
 export type UndeliveredSummary = z.infer<typeof UndeliveredSummarySchema>;
 
 export const HandoffTaskInputSchema = z.object({
+  idempotencyKey: z.string().optional(),
   executorId: z.string().min(1),
   modelId: z.string().optional(),
   reasoningEffort: z.string().optional(),
@@ -141,6 +145,34 @@ export const HandoffTaskInputSchema = z.object({
   forceFreshSession: z.boolean().optional(),
 });
 export type HandoffTaskInput = z.infer<typeof HandoffTaskInputSchema>;
+
+export const TaskRecoveryInfoSchema = z.object({
+  kind: z.enum(["none", "user_paused", "interrupted_resumable", "stop_unconfirmed"]),
+  interruptedAt: z.string().nullable(),
+  lastRunId: z.string().nullable(),
+  lastExecutorId: z.string().nullable(),
+  lastCompletedStep: z.string().nullable(),
+  expiredApprovalCount: z.number().int().nonnegative(),
+  pendingSupplementCount: z.number().int().nonnegative(),
+  unconfirmedPid: z.number().int().nullable(),
+});
+export type TaskRecoveryInfo = z.infer<typeof TaskRecoveryInfoSchema>;
+
+export const HandoffPreviewSchema = z.object({
+  briefText: z.string(),
+  targetExecutorId: z.string(),
+  targetModelId: z.string().nullable(),
+  effectivePermLevel: PermissionLevelSchema,
+  approvalPolicy: ApprovalPolicySchema,
+  goal: z.string(),
+  constraints: z.array(z.string()),
+  changedFiles: z.array(z.string()),
+  verificationSummary: z.string(),
+  rejectedOperations: z.array(z.string()),
+  queuedSupplements: z.array(z.string()),
+  lastError: z.string().nullable(),
+});
+export type HandoffPreview = z.infer<typeof HandoffPreviewSchema>;
 
 export const WsServerMessageSchema = z.discriminatedUnion("type", [
   z.object({

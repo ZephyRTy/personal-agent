@@ -126,7 +126,7 @@ export function SettingsSheet({
               <div>
                 <div style={{ fontWeight: 600, fontSize: "14px" }}>已添加的本地项目</div>
                 <div style={{ fontSize: "12.5px", color: "var(--ink-muted)", marginBlockStart: 2 }}>
-                  Git 项目并行任务自动在独立分支推进；非 Git 普通目录默认只读，显式开启直接写入时同一目录串行互斥
+                  Git 项目在独立分支推进；非 Git 目录默认只读且串行互斥。审批方式采用「项目默认 + 单任务覆盖」两级控制。
                 </div>
               </div>
               <button
@@ -414,7 +414,8 @@ export function SettingsSheet({
             </div>
             {executors.map((ex) => {
               const h = healthMap[ex.executorId];
-              const catalog = (ex.config?.modelCatalog as ExecutorModelCatalog | undefined)?.models ?? [];
+              const catalogMeta = ex.config?.modelCatalog as ExecutorModelCatalog | undefined;
+              const catalog = catalogMeta?.models ?? [];
               const savedEffort = typeof ex.config?.defaultEffort === "string" ? ex.config.defaultEffort : "";
               const currentModelObj =
                 catalog.find((m) => m.id === ex.defaultModel) ??
@@ -423,6 +424,19 @@ export function SettingsSheet({
                 catalog[0] ??
                 null;
               const modelNotice = modelNoticeMap[ex.executorId];
+              const cooldownLeftSec =
+                ex.cooldownUntil && Date.parse(ex.cooldownUntil) > Date.now()
+                  ? Math.ceil((Date.parse(ex.cooldownUntil) - Date.now()) / 1000)
+                  : 0;
+              const healthKind = !h
+                ? null
+                : h.available
+                  ? "ready"
+                  : /not found|not installed/i.test(String(h.error ?? ""))
+                    ? "not_installed"
+                    : /login|signed in|auth|key/i.test(String(h.error ?? ""))
+                      ? "not_logged_in"
+                      : "error";
               const capBadges = [
                 ex.capabilities.approvalGate ? "双向审批" : null,
                 ex.capabilities.cooperativeCancel ? "协作取消" : null,
@@ -437,12 +451,26 @@ export function SettingsSheet({
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <span style={{ fontWeight: 500 }}>{friendlyExecutorName(ex.executorId)}</span>
                         <span style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>{ex.displayName}</span>
-                        <span className="pill">{ex.capabilities.verifiedLevel}</span>
+                        <span className={`pill ${ex.capabilities.verifiedLevel === "verified" ? "sage" : "amber"}`}>
+                          {ex.capabilities.verifiedLevel === "verified" ? "能力已验证" : "能力未验证"}
+                        </span>
+                        {cooldownLeftSec > 0 && <span className="pill rose">限流冷却剩 {cooldownLeftSec}s</span>}
                       </div>
-                      <div style={{ fontSize: "12px", color: "var(--ink-muted)" }}>{capBadges.join(" · ")}</div>
+                      <div style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
+                        {capBadges.join(" · ")}
+                        {catalogMeta?.fetchedAt
+                          ? ` · 模型目录：${catalogMeta.source === "official_live" ? "官方实时缓存" : "本地兜底"}（${catalogMeta.fetchedAt.slice(0, 19).replace("T", " ")}）`
+                          : " · 模型目录尚未拉取"}
+                      </div>
                       {h && (
                         <div style={{ fontSize: "12.5px", color: h.available ? "var(--sage)" : "var(--rose)" }}>
-                          {h.available ? `连接正常 · ${h.authSummary ?? ""}` : `未就绪 · ${h.error}`}
+                          {healthKind === "ready"
+                            ? `连接正常 · ${h.authSummary ?? ""}`
+                            : healthKind === "not_installed"
+                              ? `未安装 CLI · ${h.error}`
+                              : healthKind === "not_logged_in"
+                                ? `未登录 / 缺少凭证 · ${h.error}`
+                                : `检测异常 · ${h.error}`}
                         </div>
                       )}
                       {modelNotice && (

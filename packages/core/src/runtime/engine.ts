@@ -16,6 +16,7 @@ import {
   type CreateProjectInput,
   type ExecutorConfig,
   type ExecutorModelCatalog,
+  type HandoffPreview,
   type ModelCatalogEntry,
   type PermissionDecision,
   type PermissionLevel,
@@ -25,6 +26,7 @@ import {
   type Run,
   type StopEvidence,
   type Task,
+  type TaskRecoveryInfo,
   type TaskStatus,
   type UndeliveredSummary,
   type UpdateProjectInput,
@@ -153,6 +155,248 @@ export class TaskRuntimeEngine {
   /** T04 + CR-02: Recover any interrupted/unconfirmed runs on Daemon boot without silently re-running. */
   recoverOnBoot(isGroupAliveFn: (pid: number) => boolean = isProcessGroupAlive): Task[] {
     return this.store.recoverInterruptedRunsOnBoot(isGroupAliveFn);
+  }
+
+  /**
+   * M2-P01: Computes truthful recovery classification for paused/interrupted tasks so UI distinguishes
+   * active user pause vs daemon-restart resumable vs unconfirmed still-alive process lock.
+   */
+  getTaskRecoveryInfo(taskId: string): TaskRecoveryInfo {
+    const task = this.store.getTask(taskId);
+    const empty: TaskRecoveryInfo = {
+      kind: "none",
+      interruptedAt: null,
+      lastRunId: null,
+      lastExecutorId: null,
+      lastCompletedStep: null,
+      expiredApprovalCount: 0,
+      pendingSupplementCount: 0,
+      unconfirmedPid: null,
+    };
+    if (!task) return empty;
+
+    const runs = this.store.listRunsByTask(taskId);
+    const latestRun = runs[0] ?? null;
+    const events = this.store.listEventsByTask(taskId);
+    const approvals = this.store.listApprovals(taskId);
+    const pendingSupplements = this.store.listPendingSupplements(taskId);
+
+    const expiredApprovalCount = approvals.filter((a) => a.status === "expired").length;
+    const lastRecoveryEv = [...events]
+      .reverse()
+      .find((e) => e.eventType === "task_state_changed" && e.payload?.reason === "daemon_restart_recovery");
+
+    const meaningfulEvents = events.filter(
+      (e) =>
+        e.eventType === "snapshot_captured" ||
+        e.eventType === "approval_resolved" ||
+        e.eventType === "run_finished" ||
+        e.eventType === "handoff_started"
+    );
+    const lastStepEv = meaningfulEvents[meaningfulEvents.length - 1];
+    const lastCompletedStep = lastStepEv
+      ? lastStepEv.eventType === "snapshot_captured"
+        ? `已生成改动快照（${Number(lastStepEv.payload.changedFileCount ?? 0)} 个文件）`
+        : lastStepEv.eventType === "approval_resolved"
+          ? `完成审批：${String(lastStepEv.payload.toolSummary ?? lastStepEv.payload.status ?? "")}`
+          : lastStepEv.eventType === "handoff_started"
+            ? `交接给 ${String(lastStepEv.payload.toExecutor ?? "")}`
+            : `上轮执行结束（${String(lastStepEv.payload.to ?? "")}）`
+      : latestRun?.resultSummary
+        ? latestRun.resultSummary.slice(0, 80)
+        : null;
+
+    // Case 1: Persisted activeRunId still not stop_confirmed (not actively managed in memory)
+    if (task.activeRunId && !this.activeRuns.has(taskId)) {
+      const persisted = this.store.getRun(task.activeRunId);
+      if (persisted && persisted.stopState !== "stop_confirmed") {
+        return {
+          kind: "stop_unconfirmed",
+          interruptedAt: lastRecoveryEv?.createdAt ?? persisted.startedAt,
+          lastRunId: persisted.id,
+          lastExecutorId: persisted.executorId,
+          lastCompletedStep,
+          expiredApprovalCount,
+          pendingSupplementCount: pendingSupplements.length,
+          unconfirmedPid: persisted.pid ?? null,
+        };
+      }
+    }
+
+    // Case 2: Task is paused
+    if (task.status === "paused") {
+      const isRestartInterrupted = Boolean(
+        lastRecoveryEv &&
+          (!latestRun || lastRecoveryEv.runId === latestRun.id || Date.parse(lastRecoveryEv.createdAt) >= Date.parse(latestRun.startedAt))
+      );
+      return {
+        kind: isRestartInterrupted ? "interrupted_resumable" : "user_paused",
+        interruptedAt: lastRecoveryEv?.createdAt ?? latestRun?.endedAt ?? task.updatedAt,
+        lastRunId: latestRun?.id ?? null,
+        lastExecutorId: latestRun?.executorId ?? null,
+        lastCompletedStep,
+        expiredApprovalCount,
+        pendingSupplementCount: pendingSupplements.length,
+        unconfirmedPid: null,
+      };
+    }
+
+    return empty;
+  }
+
+  /**
+   * M2-P01: Re-probes an unconfirmed persisted run process group.
+   * Releases the write lock ONLY if the process group is confirmed exited (`!isGroupAliveFn(pid)`).
+   */
+  recheckUnconfirmedStop(
+    taskId: string,
+    isGroupAliveFn: (pid: number) => boolean = isProcessGroupAlive
+  ): { confirmed: boolean; alive: boolean; pid: number | null; task: Task } {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (this.activeRuns.has(taskId)) {
+      return { confirmed: false, alive: true, pid: this.activeRuns.get(taskId)?.observedPid ?? null, task };
+    }
+    if (!task.activeRunId) {
+      return { confirmed: true, alive: false, pid: null, task };
+    }
+    const persisted = this.store.getRun(task.activeRunId);
+    if (!persisted || persisted.stopState === "stop_confirmed") {
+      return { confirmed: true, alive: false, pid: persisted?.pid ?? null, task };
+    }
+
+    const alive = persisted.pid ? isGroupAliveFn(persisted.pid) : false;
+    if (alive) {
+      return { confirmed: false, alive: true, pid: persisted.pid ?? null, task };
+    }
+
+    const stopEvidence: StopEvidence = {
+      confirmed: true,
+      pid: persisted.pid ?? undefined,
+      cancelSent: false,
+      method: "already_exited",
+      exitCode: null,
+      exitSignal: null,
+      confirmedAt: new Date().toISOString(),
+    };
+    const res = this.store.confirmRunStopped(persisted.id, {
+      stopEvidence,
+      nextTaskStatus: "paused",
+      errorMessage: persisted.errorMessage ?? "Previous process confirmed exited after restart recheck",
+    });
+    return { confirmed: true, alive: false, pid: persisted.pid ?? null, task: res.task };
+  }
+
+  /** M2-P04: List active task-scoped "allow_for_task" patterns */
+  getTaskAllowPatterns(taskId: string): string[] {
+    return Array.from(this.taskAllowPatterns.get(taskId) ?? []);
+  }
+
+  /** M2-P04: Revoke one or all task-scoped "allow_for_task" patterns immediately */
+  revokeTaskAllowPatterns(taskId: string, patternKey?: string): string[] {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const existing = this.taskAllowPatterns.get(taskId);
+    if (existing) {
+      if (patternKey) {
+        existing.delete(patternKey);
+        if (existing.size === 0) this.taskAllowPatterns.delete(taskId);
+      } else {
+        this.taskAllowPatterns.delete(taskId);
+      }
+      this.store.appendEvent({
+        taskId,
+        runId: task.activeRunId,
+        eventType: "task_state_changed",
+        payload: {
+          reason: "allow_patterns_revoked",
+          revokedPattern: patternKey ?? "__all__",
+        },
+      });
+    }
+    return this.getTaskAllowPatterns(taskId);
+  }
+
+  /**
+   * P1-3: Checks whether the live worktree has mutated since the latest verified/failed snapshot.
+   */
+  isLatestSnapshotStale(taskId: string): boolean {
+    const task = this.store.getTask(taskId);
+    if (!task || !task.worktreePath || !task.worktreeBranch || !task.targetBranch || !task.baseCommit) {
+      return false;
+    }
+    const snapshots = this.store.listReviewSnapshots(taskId);
+    const latest = snapshots[0];
+    if (!latest || latest.verificationStatus === "unverified") return false;
+    try {
+      const live = this.worktrees.captureCandidateSnapshot(this.getWorktreeRef(task));
+      return live.candidateTreeHash !== latest.candidateTreeHash;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * M2-P03: Read-only preview of the exact handoff brief & metadata before user confirms cross-executor handoff.
+   */
+  previewHandoffBrief(
+    taskId: string,
+    opts: { targetExecutorId?: string; modelId?: string | null; permLevelOverride?: PermissionLevel } = {}
+  ): HandoffPreview {
+    const task = this.store.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const runs = this.store.listRunsByTask(taskId);
+    const prevRun = runs[0] ?? null;
+    const project = task.projectId ? this.store.getProject(task.projectId) : null;
+    const targetExecutorId = opts.targetExecutorId ?? prevRun?.executorId ?? project?.defaultExecutorId ?? "agy-acp";
+    const execCfg = this.store.getExecutorConfig(targetExecutorId);
+    const effectivePermLevel = narrowPermissionLevel(task.permLevel, opts.permLevelOverride);
+    const pending = this.store.listPendingSupplements(taskId);
+    const additionalInstruction = pending.length > 0 ? pending.map((p) => p.text).join("\n") : undefined;
+    const briefText = this.buildHandoffBrief(task, additionalInstruction, prevRun);
+
+    let changedFiles: string[] = [];
+    if (task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
+      try {
+        changedFiles = this.worktrees.captureCandidateSnapshot(this.getWorktreeRef(task)).changedFiles;
+      } catch {
+        changedFiles = [];
+      }
+    }
+
+    const snapshots = this.store.listReviewSnapshots(taskId);
+    const latestSnap = snapshots[0];
+    const stale = this.isLatestSnapshotStale(taskId);
+    const verificationSummary = !latestSnap
+      ? "尚未进行独立校验"
+      : latestSnap.verificationStatus === "verified_pass"
+        ? stale
+          ? "存在历史通过记录（当前代码已变化，交接后需复验）"
+          : "最近快照已独立校验通过"
+        : latestSnap.verificationStatus === "failed"
+          ? "最近校验未通过，待修复后复验"
+          : "尚未独立验证";
+
+    const rejectedOperations = this.store
+      .listApprovals(taskId)
+      .filter((a) => a.status === "rejected" || a.status === "cancelled_fail_closed" || a.status === "expired")
+      .slice(0, 5)
+      .map((a) => `${a.toolSummary}${a.rejectReason ? `（${a.rejectReason}）` : ""}`);
+
+    return {
+      briefText,
+      targetExecutorId,
+      targetModelId: opts.modelId ?? execCfg?.defaultModel ?? null,
+      effectivePermLevel,
+      approvalPolicy: task.approvalPolicy,
+      goal: task.goal,
+      constraints: task.constraints,
+      changedFiles,
+      verificationSummary,
+      rejectedOperations,
+      queuedSupplements: pending.map((p) => p.text),
+      lastError: prevRun?.errorMessage ?? null,
+    };
   }
 
   // ---------- Unified Write Ownership Guard (CR-02) ----------
@@ -943,6 +1187,7 @@ export class TaskRuntimeEngine {
   async handoffOrResumeTask(
     taskId: string,
     opts: {
+      idempotencyKey?: string;
       executorId?: string;
       modelId?: string | null;
       reasoningEffort?: string | null;
@@ -952,6 +1197,13 @@ export class TaskRuntimeEngine {
       forceFreshSession?: boolean;
     }
   ): Promise<Run> {
+    if (opts.idempotencyKey) {
+      const existingEv = this.store.getEventByIdempotencyKey(opts.idempotencyKey);
+      if (existingEv?.runId) {
+        const existingRun = this.store.getRun(existingEv.runId);
+        if (existingRun) return existingRun;
+      }
+    }
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     if (task.status === "archived" || task.status === "cancelled") {
@@ -1047,6 +1299,18 @@ export class TaskRuntimeEngine {
       permLevelOverride: resolvedPermOverride,
       approvalPolicy: opts.approvalPolicy,
     });
+    if (opts.idempotencyKey) {
+      this.store.appendEvent({
+        idempotencyKey: opts.idempotencyKey,
+        taskId,
+        runId: run.id,
+        eventType: "handoff_started",
+        payload: {
+          toExecutor: targetExecutorId,
+          dedupAnchor: true,
+        },
+      });
+    }
     if (pendingIdsToConsume.length > 0) {
       this.store.markSupplementsConsumed(pendingIdsToConsume);
     }

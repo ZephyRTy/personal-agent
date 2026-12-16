@@ -14,6 +14,7 @@ import {
 import {
   APPROVAL_POLICY_OPTIONS,
   friendlyApprovalPolicyLabel,
+  friendlyExecutorName,
   friendlyStatusLabel,
   statusTone,
 } from "../lib/labels.ts";
@@ -354,43 +355,56 @@ export function GlobalAssistantView({
                     )}
 
                     {r?.action === "task_created" && (
-                      <div className="delivery-bar neutral">
-                        <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
-                          <span>已派发子代理「{liveCreatedTask?.title ?? r.task.title}」</span>
-                          {liveCreatedTask ? (
-                            <span className={`pill ${statusTone(liveCreatedTask.status)}`}>
-                              {friendlyStatusLabel(liveCreatedTask.status)}
-                            </span>
-                          ) : (
-                            <span className="pill">任务已删除</span>
-                          )}
-                          {(liveCreatedTask?.permLevel ?? r.task.permLevel) === "read_only" && (
-                            <span className="pill amber">只读分析</span>
-                          )}
-                        </div>
-                        <div className="delivery-bar-actions">
-                          {liveCreatedTask &&
-                            liveCreatedTask.status !== "archived" &&
-                            liveCreatedTask.status !== "cancelled" &&
-                            effectiveScope === "project" && (
-                              <button
-                                type="button"
-                                className="btn btn-ghost"
-                                onClick={() => onAttachTask(liveCreatedTask)}
-                              >
-                                继续补充
-                              </button>
+                      <div className="delivery-bar neutral" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                          <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
+                            <span>已派发子代理「{liveCreatedTask?.title ?? r.task.title}」</span>
+                            {r.executorId && (
+                              <span className="pill">
+                                {friendlyExecutorName(r.executorId)}
+                                {r.modelId ? ` · ${r.modelId}` : ""}
+                              </span>
                             )}
-                          <button
-                            type="button"
-                            className="btn"
-                            disabled={!liveCreatedTask}
-                            onClick={() => onOpenTask(r.task.id)}
-                          >
-                            <span>{liveCreatedTask ? receiptActionLabel(liveCreatedTask.status) : "已删除"}</span>
-                            {liveCreatedTask && <ArrowUpRight size={14} aria-hidden="true" />}
-                          </button>
+                            {liveCreatedTask ? (
+                              <span className={`pill ${statusTone(liveCreatedTask.status)}`}>
+                                {friendlyStatusLabel(liveCreatedTask.status)}
+                              </span>
+                            ) : (
+                              <span className="pill">任务已删除</span>
+                            )}
+                            {(liveCreatedTask?.permLevel ?? r.task.permLevel) === "read_only" && (
+                              <span className="pill amber">只读分析</span>
+                            )}
+                          </div>
+                          <div className="delivery-bar-actions">
+                            {liveCreatedTask &&
+                              liveCreatedTask.status !== "archived" &&
+                              liveCreatedTask.status !== "cancelled" &&
+                              effectiveScope === "project" && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost"
+                                  onClick={() => onAttachTask(liveCreatedTask)}
+                                >
+                                  继续补充
+                                </button>
+                              )}
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={!liveCreatedTask}
+                              onClick={() => onOpenTask(r.task.id)}
+                            >
+                              <span>{liveCreatedTask ? receiptActionLabel(liveCreatedTask.status) : "已删除"}</span>
+                              {liveCreatedTask && <ArrowUpRight size={14} aria-hidden="true" />}
+                            </button>
+                          </div>
                         </div>
+                        {r.routingReason && (
+                          <div style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
+                            分流说明：{r.routingReason}
+                          </div>
+                        )}
                       </div>
                     )}
 

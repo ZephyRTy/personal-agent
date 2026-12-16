@@ -407,6 +407,20 @@ export class CoreDaemonServer {
         sendJson(res, 200, { task });
         return;
       }
+      const taskAllowPatterns = path.match(/^\/api\/tasks\/([^/]+)\/allow-patterns$/);
+      if (method === "DELETE" && taskAllowPatterns) {
+        const pattern = url.searchParams.get("pattern") ?? undefined;
+        const patterns = this.runtime.revokeTaskAllowPatterns(taskAllowPatterns[1], pattern);
+        sendJson(res, 200, { taskAllowPatterns: patterns });
+        return;
+      }
+      const taskHandoffPreview = path.match(/^\/api\/tasks\/([^/]+)\/handoff-preview$/);
+      if (method === "GET" && taskHandoffPreview) {
+        const targetExecutorId = url.searchParams.get("executorId") ?? undefined;
+        const preview = this.runtime.previewHandoffBrief(taskHandoffPreview[1], { targetExecutorId });
+        sendJson(res, 200, { preview });
+        return;
+      }
       const taskUndelivered = path.match(/^\/api\/tasks\/([^/]+)\/undelivered$/);
       if (method === "GET" && taskUndelivered) {
         const task = this.runtime.store.getTask(taskUndelivered[1]);
@@ -433,6 +447,9 @@ export class CoreDaemonServer {
           events: this.runtime.store.listEventsByTask(task.id),
           queuedSupplements: this.runtime.getQueuedSupplements(task.id),
           undelivered: this.runtime.inspectTaskUndelivered(task.id),
+          recoveryInfo: this.runtime.getTaskRecoveryInfo(task.id),
+          taskAllowPatterns: this.runtime.getTaskAllowPatterns(task.id),
+          snapshotStale: this.runtime.isLatestSnapshotStale(task.id),
         });
         return;
       }
@@ -446,10 +463,15 @@ export class CoreDaemonServer {
       }
 
       const taskAction = path.match(
-        /^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|append|snapshot|verify|apply|merge|complete|discard|open-ide|terminal-exec)$/
+        /^\/api\/tasks\/([^/]+)\/(pause|resume|cancel|handoff|append|snapshot|verify|apply|merge|complete|discard|open-ide|terminal-exec|recheck-stop)$/
       );
       if (method === "POST" && taskAction) {
         const [, taskId, action] = taskAction;
+        if (action === "recheck-stop") {
+          const out = this.runtime.recheckUnconfirmedStop(taskId);
+          sendJson(res, 200, out);
+          return;
+        }
         if (action === "open-ide") {
           const task = this.runtime.store.getTask(taskId);
           if (!task) {

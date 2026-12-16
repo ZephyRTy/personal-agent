@@ -178,18 +178,22 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <span
               className={`pill ${
-                latestSnapshot.verificationStatus === "verified_pass"
-                  ? "sage"
-                  : latestSnapshot.verificationStatus === "failed"
-                    ? "rose"
-                    : ""
+                detail.snapshotStale
+                  ? "amber"
+                  : latestSnapshot.verificationStatus === "verified_pass"
+                    ? "sage"
+                    : latestSnapshot.verificationStatus === "failed"
+                      ? "rose"
+                      : ""
               }`}
             >
-              {friendlyVerificationLabel(
-                latestSnapshot.verificationStatus,
-                latestSnapshot.verificationEvidence,
-                latestSnapshot.executorSelfReport
-              )}
+              {detail.snapshotStale
+                ? "历史验证（改动已变化，需复验）"
+                : friendlyVerificationLabel(
+                    latestSnapshot.verificationStatus,
+                    latestSnapshot.verificationEvidence,
+                    latestSnapshot.executorSelfReport
+                  )}
             </span>
             {!isRunning && (
               <button

@@ -8,6 +8,7 @@ import type {
   CreateProjectInput,
   ExecutorConfig,
   ExecutorModelCatalog,
+  HandoffPreview,
   HarnessEvent,
   PermissionDecision,
   Project,
@@ -15,6 +16,7 @@ import type {
   Run,
   SubmitCommandInput,
   Task,
+  TaskRecoveryInfo,
   UndeliveredSummary,
   UpdateProjectInput,
   VerificationStatus,
@@ -46,6 +48,9 @@ export interface TaskDetailPayload {
   events: HarnessEvent[];
   queuedSupplements?: QueuedSupplementItem[];
   undelivered?: UndeliveredSummary;
+  recoveryInfo?: TaskRecoveryInfo;
+  taskAllowPatterns?: string[];
+  snapshotStale?: boolean;
 }
 
 export class HarnessApiClient {
@@ -213,9 +218,24 @@ export class HarnessApiClient {
   updateTaskPolicy(id: string, approvalPolicy: ApprovalPolicy) {
     return this.request<{ task: Task }>("PATCH", `/api/tasks/${id}/policy`, { approvalPolicy });
   }
+  recheckTaskStop(id: string) {
+    return this.request<{ confirmed: boolean; alive: boolean; pid: number | null; task: Task }>(
+      "POST",
+      `/api/tasks/${id}/recheck-stop`
+    );
+  }
+  getHandoffPreview(id: string, targetExecutorId?: string) {
+    const q = targetExecutorId ? `?executorId=${encodeURIComponent(targetExecutorId)}` : "";
+    return this.request<{ preview: HandoffPreview }>("GET", `/api/tasks/${id}/handoff-preview${q}`);
+  }
+  revokeTaskAllowPatterns(id: string, pattern?: string) {
+    const q = pattern ? `?pattern=${encodeURIComponent(pattern)}` : "";
+    return this.request<{ taskAllowPatterns: string[] }>("DELETE", `/api/tasks/${id}/allow-patterns${q}`);
+  }
   handoffTask(
     id: string,
     body: {
+      idempotencyKey?: string;
       executorId: string;
       modelId?: string;
       reasoningEffort?: string;

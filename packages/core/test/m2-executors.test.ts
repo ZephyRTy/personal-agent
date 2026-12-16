@@ -446,15 +446,107 @@ test("M2 WP2+WP3+Policy: auto_workspace blacklist, allow_for_task isolation, bid
 
   // Clear AGY cooldown and test reverse handoff Codex -> AGY
   store.setExecutorCooldown("agy-acp", null);
-  await runtime.handoffOrResumeTask(handoffTask.task.id, {
+  // M2-P03: Preview handoff brief before invoking reverse handoff
+  const preview = runtime.previewHandoffBrief(handoffTask.task.id, { targetExecutorId: "agy-acp" });
+  assert.equal(preview.targetExecutorId, "agy-acp");
+  assert.ok(preview.changedFiles.includes("src/from-agy.ts"));
+  assert.ok(preview.changedFiles.includes("src/from-codex.ts"));
+  assert.ok(preview.constraints.includes("保持 API 向后兼容"));
+
+  const revRun1 = await runtime.handoffOrResumeTask(handoffTask.task.id, {
+    idempotencyKey: "t05-rev-dedup",
     executorId: "agy-acp",
     additionalInstruction: "复核 Codex 写的代码并整理总结",
     forceFreshSession: true,
   });
+  // Duplicate click with same idempotencyKey MUST return same run without spawning a second run
+  const revRunDup = await runtime.handoffOrResumeTask(handoffTask.task.id, {
+    idempotencyKey: "t05-rev-dedup",
+    executorId: "agy-acp",
+    additionalInstruction: "复核 Codex 写的代码并整理总结",
+    forceFreshSession: true,
+  });
+  assert.equal(revRunDup.id, revRun1.id);
   await waitForStatus(store, handoffTask.task.id, ["ready_for_review"]);
   const reverseAgyPrompt = receivedPrompts[receivedPrompts.length - 1];
   assert.equal(reverseAgyPrompt.executorId, "agy-acp");
   assert.match(reverseAgyPrompt.prompt, /src\/from-agy\.ts/);
   assert.match(reverseAgyPrompt.prompt, /src\/from-codex\.ts/);
   assert.match(reverseAgyPrompt.prompt, /保持 API 向后兼容/);
+
+  // --- P1-1: routingReason returned on task_created ---
+  assert.ok(rBackend.routingReason && rBackend.routingReason.includes("Codex"));
+  assert.equal(rBackend.executorId, "codex-exec");
+
+  // --- M2-P04: allow_for_task pattern visibility & immediate revocation ---
+  const patternTask = (
+    await runtime.createAndStartTask({
+      projectId: project.id,
+      title: "allow-pattern-revoke",
+      goal: "test revoke",
+      autoStart: false,
+    })
+  ).task;
+  const startedPatRun = store.startRun(patternTask.id, { executorId: "agy-acp" }).run;
+  const patApr = store.createApproval({
+    taskId: patternTask.id,
+    runId: startedPatRun.id,
+    externalRequestId: "pat_1",
+    toolName: "commandExecution",
+    toolSummary: "npm test",
+    toolArgs: { command: "npm test" },
+    options: [{ optionId: "a1", name: "Allow", kind: "allow_once" }],
+  }).approval;
+  runtime.resolveApproval(patApr.id, { runId: startedPatRun.id, decision: "allow_for_task" });
+  assert.deepEqual(runtime.getTaskAllowPatterns(patternTask.id), ["cmd:npm test"]);
+  assert.deepEqual(runtime.revokeTaskAllowPatterns(patternTask.id, "cmd:npm test"), []);
+  store.confirmRunStopped(startedPatRun.id, {
+    stopEvidence: {
+      confirmed: true,
+      cancelSent: false,
+      method: "already_exited",
+      exitCode: 0,
+      exitSignal: null,
+      confirmedAt: new Date().toISOString(),
+    },
+    nextTaskStatus: "paused",
+  });
+
+  // --- M2-P01: Stop unconfirmed recovery classification & recheckUnconfirmedStop ---
+  const recTask = (
+    await runtime.createAndStartTask({
+      projectId: project.id,
+      title: "restart-unconfirmed",
+      goal: "simulate crash with live pid",
+      autoStart: false,
+    })
+  ).task;
+  const recRun = store.startRun(recTask.id, { executorId: "codex-exec" }).run;
+  store.updateRunRuntimeInfo(recRun.id, { pid: 999991 });
+  runtime.recoverOnBoot(() => true);
+  assert.equal(runtime.getTaskRecoveryInfo(recTask.id).kind, "stop_unconfirmed");
+  const stillAlive = runtime.recheckUnconfirmedStop(recTask.id, () => true);
+  assert.equal(stillAlive.confirmed, false);
+  assert.equal(stillAlive.alive, true);
+  assert.equal(runtime.getTaskRecoveryInfo(recTask.id).kind, "stop_unconfirmed");
+
+  const nowExited = runtime.recheckUnconfirmedStop(recTask.id, () => false);
+  assert.equal(nowExited.confirmed, true);
+  assert.equal(nowExited.alive, false);
+  assert.equal(runtime.getTaskRecoveryInfo(recTask.id).kind, "interrupted_resumable");
+
+  // --- P1-3: Stale snapshot detection after external file edits ---
+  const staleTask = (
+    await runtime.createAndStartTask({
+      projectId: project.id,
+      title: "stale-verify-check",
+      goal: "verify then edit",
+      autoStart: false,
+    })
+  ).task;
+  writeFileSync(join(staleTask.worktreePath!, "src/v.ts"), "export const v = 1;\n");
+  await runtime.verifyTaskSnapshot(staleTask.id, { command: "node -e 'process.exit(0)'" });
+  assert.equal(runtime.isLatestSnapshotStale(staleTask.id), false);
+  writeFileSync(join(staleTask.worktreePath!, "src/v.ts"), "export const v = 2;\n");
+  assert.equal(runtime.isLatestSnapshotStale(staleTask.id), true, "Editing after verify MUST mark snapshot stale");
 });

@@ -673,6 +673,13 @@ export class CommandRouter {
       deduplicated: created.deduplicated,
       task: created.task,
       runId: created.run?.id ?? null,
+      executorId: created.run?.executorId ?? chosenExecutorId,
+      modelId: created.run?.modelId ?? input.modelId ?? null,
+      routingReason: autoRouted
+        ? autoRouted.reason
+        : executorId
+          ? `按你的显式指定派发给 ${executorId}`
+          : undefined,
     };
   }
 
