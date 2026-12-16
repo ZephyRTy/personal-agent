@@ -208,8 +208,8 @@ export class CodexExecAdapter implements ExecutorAdapter {
 
   private async startAppServerRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle> {
     const env = buildOfficialCodexEnv();
-    const sandbox = req.permLevel === "read_only" ? "read-only" : "workspace-write";
-    const approvalPolicy = mapCodexApprovalPolicy(req.permLevel, req.approvalPolicy);
+    const sandbox = (req.directProposal || req.permLevel === "read_only") ? "read-only" : "workspace-write";
+    const approvalPolicy = mapCodexApprovalPolicy(req.directProposal ? "read_only" : req.permLevel, req.approvalPolicy);
 
     const child: ChildProcessWithoutNullStreams = spawn("codex", ["app-server"], {
       cwd: req.cwd,
@@ -323,7 +323,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
 
       if (method === "item/fileChange/requestApproval") {
         // Hard B03 fail-closed guard in read_only mode
-        if (req.permLevel === "read_only") {
+        if (req.directProposal || req.permLevel === "read_only") {
           req.onDiagnostic?.({ kind: "write_denied", rawLine: method });
           trySendRaw({ jsonrpc: "2.0", id, result: { decision: "decline" } });
           return;
@@ -351,7 +351,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
       }
 
       if (method === "execCommandApproval" || method === "applyPatchApproval") {
-        if (method === "applyPatchApproval" && req.permLevel === "read_only") {
+        if (method === "applyPatchApproval" && (req.directProposal || req.permLevel === "read_only")) {
           req.onDiagnostic?.({ kind: "write_denied", rawLine: method });
           trySendRaw({ jsonrpc: "2.0", id, result: { decision: "denied" } });
           return;
@@ -655,7 +655,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
 
   private async startLegacyExecRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle> {
     const env = buildOfficialCodexEnv();
-    const sandbox = req.permLevel === "read_only" ? "read-only" : "workspace-write";
+    const sandbox = (req.directProposal || req.permLevel === "read_only") ? "read-only" : "workspace-write";
     const args = ["exec", "--json", "--ignore-user-config", "-C", req.cwd, "-s", sandbox];
     if (req.modelId) args.push("-m", req.modelId);
     args.push(req.prompt);

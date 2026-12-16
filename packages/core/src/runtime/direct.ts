@@ -56,7 +56,7 @@ const proposal = z.object({
     .max(64),
 });
 export const editProtocol =
-  '\n直接开发：仅只读查看当前仓库，不执行修改、Git 操作或命令校验。由宿主写入。最终答复仅返回 JSON {"summary":"说明","files":[{"path":"已有目录下的相对路径","content":"完整 UTF-8 文件内容"}]}。不能删除文件。无需修改则 files 为空。';
+  '\n直接开发：本任务可写。可搜索和查看当前仓库。所有文件修改均由宿主写入并记录撤销信息，禁止绕过宿主自行写文件、执行 Git 变更或命令校验。最终答复仅返回 JSON {"summary":"说明","files":[{"path":"已有目录下的相对路径","content":"完整 UTF-8 文件内容"}]}。不能删除文件。无需修改则 files 为空。';
 
 function safe(root: string, path: string) {
   const parts = path.split("/");

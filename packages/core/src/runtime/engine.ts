@@ -1202,7 +1202,7 @@ export class TaskRuntimeEngine {
         prompt: isDirect ? prompt+direct.editProtocol : prompt,
         modelId: resolvedWire.wireModelId,
         reasoningEffort: resolvedWire.wireEffort,
-        permLevel: isDirect ? "read_only" : effectivePermLevel,
+        permLevel: effectivePermLevel,
         approvalPolicy: isDirect ? "strict" : effectiveApprovalPolicy,
         resumeSessionId: isDirect ? undefined : opts.resumeSessionId,
         logFilePath,
@@ -1250,8 +1250,9 @@ export class TaskRuntimeEngine {
             isGitRepo: Boolean(project?.isGitRepo),
           });
           const evalRes = evaluateApprovalByPolicy({
+            directProposal: isDirect,
             policy: livePolicy,
-            permLevel: isDirect ? "read_only" : effectivePermLevel,
+            permLevel: effectivePermLevel,
             isGitRepo: Boolean(project?.isGitRepo),
             worktreePath: liveTask?.worktreePath ?? project?.rootPath ?? null,
             toolName: payload.toolName,

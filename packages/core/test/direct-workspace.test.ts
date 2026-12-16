@@ -93,7 +93,7 @@ test("direct: authorization, queue, pinning, undo conflict and archive", async (
   });
   let calls = 0;
   mock.startRun = async (req) => {
-    assert.equal(req.permLevel, "read_only");
+    assert.equal(req.permLevel, "worktree_write");
     assert.equal(req.cwd, root);
     const n = ++calls;
     return {
@@ -209,6 +209,19 @@ for (const mode of ["direct", "isolated"] as const) {
     mock.startRun = async req => {
       assert.ok(!req.resumeSessionId);
       assert.equal(req.directProposal, mode === "direct");
+      assert.equal(req.permLevel, "worktree_write");
+      if (mode === "direct") {
+        const command = 'grep -rn "已添加的本地项目" apps/ packages/ 2>/dev/null || true';
+        const pending = req.onPermissionRequest({
+          externalRequestId:"search", toolName:"run_command", toolSummary:command,
+          toolArgs:{CommandLine:command},
+          options:[{optionId:"allow",name:"允许",kind:"allow_once"},{optionId:"deny",name:"拒绝",kind:"reject_once"}],
+        });
+        const approval = store.listApprovals(task.id)[0];
+        assert.equal(approval.status,"pending");
+        rt.resolveApproval(approval.id,{runId:req.runId,decision:"allow_once"});
+        assert.equal((await pending).optionId,"allow");
+      }
       if (mode === "isolated") {
         assert.notEqual(req.cwd, root);
         assert.equal(req.permLevel, "worktree_write");

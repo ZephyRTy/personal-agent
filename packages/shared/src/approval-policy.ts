@@ -28,6 +28,7 @@ export interface ApprovalEvaluationInput {
   toolSummary: string;
   toolArgs: Record<string, unknown>;
   taskAllowPatterns?: Set<string>;
+  directProposal?: boolean;
 }
 
 export interface ApprovalEvaluationResult {
@@ -120,6 +121,7 @@ function extractCommandString(toolSummary: string, toolArgs: Record<string, unkn
     (typeof toolArgs.command === "string" && toolArgs.command) ||
     (typeof toolArgs.cmd === "string" && toolArgs.cmd) ||
     (Array.isArray(toolArgs.argv) ? toolArgs.argv.map(String).join(" ") : "") ||
+    (typeof toolArgs.CommandLine === "string" && toolArgs.CommandLine) ||
     (typeof toolArgs.commandLine === "string" && toolArgs.commandLine) ||
     "";
   return (direct || toolSummary || "").trim();
@@ -228,6 +230,9 @@ export function evaluateApprovalByPolicy(input: ApprovalEvaluationInput): Approv
   const isReadOnlyTool = READ_ONLY_TOOL_NAME_PATTERN.test(input.toolName) && !isWriteTool && !isShellTool;
   const cmd = extractCommandString(input.toolSummary, input.toolArgs);
 
+  const complexShell = isShellTool && !directoryInspection(cmd) && (!READ_ONLY_SHELL_SAFE_PREFIX.test(cmd) ||
+        SHELL_WRITE_METACHARS.test(cmd) || /[;&\x60$\n\r<>]|\|\||\|\s*(?!\s*(?:rg|grep|head|tail|wc|sort)\b)|\s-(?:exec|delete|execdir|ok|fprint)\b|--(?:output|pre|exec|ext-diff)(?:=|\s|$)/.test(cmd));
+
   // Layer 1: B03 read_only ceiling — never allow file edits or mutating shell commands
   if (input.permLevel === "read_only") {
     if (isWriteTool) {
@@ -238,8 +243,7 @@ export function evaluateApprovalByPolicy(input: ApprovalEvaluationInput): Approv
         patternKey,
       };
     }
-    if (isShellTool && !directoryInspection(cmd) && (!READ_ONLY_SHELL_SAFE_PREFIX.test(cmd) ||
-        SHELL_WRITE_METACHARS.test(cmd) || /[;&\x60$\n\r<>]|\|\||\|\s*(?!\s*(?:rg|grep|head|tail|wc|sort)\b)|\s-(?:exec|delete|execdir|ok|fprint)\b|--(?:output|pre|exec|ext-diff)(?:=|\s|$)/.test(cmd))) {
+    if (complexShell) {
       return {
         decision: "auto_deny",
         reason: "当前任务为只读模式，已自动拒绝可能产生写入副作用的命令",
@@ -260,7 +264,12 @@ export function evaluateApprovalByPolicy(input: ApprovalEvaluationInput): Approv
     };
   }
 
-  if (isShellTool && input.permLevel === "read_only") {
+  // Direct development journals edits through the host. A compound command
+  // requires a separate decision, even if its prefix was previously approved.
+  if (input.directProposal && (complexShell || isWriteTool)) {
+    return {decision:"require_user", reason:"直接开发中请确认原目录操作", matchedRule:"direct_confirmation", patternKey};
+  }
+  if (isShellTool && (input.directProposal || input.permLevel === "read_only")) {
     if (directoryInspection(cmd) && input.policy !== "strict" && input.worktreePath &&
         /^(?:ls(?: -[alh]+)?|git status(?: -s| --short)?)$/.test(cmd)) {
       return {decision:"auto_allow", reason:"当前目录只读检查", matchedRule:"directory_inspection",patternKey};
