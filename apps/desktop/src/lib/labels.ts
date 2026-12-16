@@ -131,7 +131,9 @@ export function friendlyVerificationLabel(
 export function friendlyMergeAdvice(reason?: string, detail?: string): string {
   switch (reason) {
     case "candidate_changed_since_review":
-      return "检测到工作区文件刚刚有新改动，已为你自动更新右侧改动预览，确认无误后再点一次「合并改动」。";
+      return "工作区或暂存区与审阅快照不一致，请重新核对改动后再交付。";
+    case "staged_content_conflict":
+      return "同一文件的暂存版本与磁盘版本不同，已暂停交付。请在任务工作区核对并保存两个版本，确认内容后重新审阅。";
     case "target_repo_dirty":
       return "你的本地主目录有尚未提交的改动，为避免覆盖你的代码已暂停合并。建议先提交或暂存本地改动，或点击「在 IDE 打开」处理。";
     case "target_branch_changed":
@@ -143,7 +145,7 @@ export function friendlyMergeAdvice(reason?: string, detail?: string): string {
     case "apply_conflict":
       return "目标工作区里的部分文件与这份改动存在冲突，已安全中止且未改动你的本地文件。建议先处理本地修改，或点击「在 IDE 打开」对照处理。";
     case "apply_verification_mismatch":
-      return "应用补丁后的文件内容字节校验与审阅快照不一致，已保留任务隔离工作区供你核对。";
+      return "补丁已写入目标目录，但交付后的检查未通过。任务工作区已保留，请先核对两处改动，避免重复应用。";
     case "empty_diff":
       return "当前没有可应用的代码文件改动。";
     default:

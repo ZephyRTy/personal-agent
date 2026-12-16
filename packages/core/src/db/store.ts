@@ -147,6 +147,7 @@ function mapReviewSnapshot(r: Row): ReviewSnapshot {
     baseCommit: r.base_commit,
     worktreeHead: r.worktree_head,
     candidateTreeHash: r.candidate_tree_hash,
+    indexTreeHash: r.index_tree_hash ?? null,
     changedFiles: JSON.parse(r.changed_files_json || "[]"),
     diffArtifactId: r.diff_artifact_id ?? null,
     verificationStatus: r.verification_status,
@@ -1134,6 +1135,7 @@ export class HarnessStore {
     baseCommit: string;
     worktreeHead: string;
     candidateTreeHash: string;
+    indexTreeHash: string;
     changedFiles: string[];
     diffArtifactId?: string | null;
     verificationStatus?: VerificationStatus;
@@ -1146,8 +1148,8 @@ export class HarnessStore {
       this.db
         .prepare(
           `INSERT INTO review_snapshots
-            (id, task_id, run_id, target_branch, base_commit, worktree_head, candidate_tree_hash, changed_files_json, diff_artifact_id, verification_status, verification_evidence, executor_self_report, merge_status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+            (id, task_id, run_id, target_branch, base_commit, worktree_head, candidate_tree_hash, index_tree_hash, changed_files_json, diff_artifact_id, verification_status, verification_evidence, executor_self_report, merge_status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
         )
         .run(
           id,
@@ -1157,6 +1159,7 @@ export class HarnessStore {
           input.baseCommit,
           input.worktreeHead,
           input.candidateTreeHash,
+          input.indexTreeHash,
           JSON.stringify(input.changedFiles),
           input.diffArtifactId ?? null,
           input.verificationStatus ?? "unverified",

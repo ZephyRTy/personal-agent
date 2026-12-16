@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS review_snapshots (
   base_commit              TEXT NOT NULL,
   worktree_head            TEXT NOT NULL,
   candidate_tree_hash      TEXT NOT NULL,
+  index_tree_hash          TEXT,
   changed_files_json       TEXT NOT NULL,
   diff_artifact_id         TEXT REFERENCES artifacts(id),
   verification_status      TEXT NOT NULL DEFAULT 'unverified',
@@ -190,6 +191,7 @@ export class HarnessDatabase {
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
       }
     };
+    ensureColumn("review_snapshots", "index_tree_hash", "TEXT");
     ensureColumn("projects", "default_model", "TEXT");
     ensureColumn("projects", "default_effort", "TEXT");
     ensureColumn("projects", "default_approval_policy", "TEXT NOT NULL DEFAULT 'on_request'");

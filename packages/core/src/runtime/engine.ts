@@ -330,9 +330,10 @@ export class TaskRuntimeEngine {
     if (!latest || latest.verificationStatus === "unverified") return false;
     try {
       const live = this.worktrees.captureCandidateSnapshot(this.getWorktreeRef(task));
-      return live.candidateTreeHash !== latest.candidateTreeHash;
+      return live.candidateTreeHash !== latest.candidateTreeHash ||
+        live.indexTreeHash !== latest.indexTreeHash || live.worktreeHead !== latest.worktreeHead;
     } catch {
-      return false;
+      return true;
     }
   }
 
@@ -1364,6 +1365,7 @@ export class TaskRuntimeEngine {
       baseCommit: captured.baseCommit,
       worktreeHead: captured.worktreeHead,
       candidateTreeHash: captured.candidateTreeHash,
+      indexTreeHash: captured.indexTreeHash,
       changedFiles: captured.changedFiles,
       diffArtifactId: diffArtifact.id,
       verificationStatus: opts.verificationStatus ?? "unverified",
@@ -1397,7 +1399,8 @@ export class TaskRuntimeEngine {
       project.rootPath,
       wt,
       snapshot.candidateTreeHash,
-      snapshot.worktreeHead
+      snapshot.worktreeHead,
+      snapshot.indexTreeHash
     );
 
     if (!result.applied) {
@@ -1406,8 +1409,12 @@ export class TaskRuntimeEngine {
       return result;
     }
 
+    if (!this.worktrees.removeAppliedWorktree(project.rootPath, wt, snapshot)) {
+      const detail = "目标目录已应用补丁，但任务工作区随后发生变化，已保留工作区，请核对两处改动。";
+      this.store.updateReviewSnapshotMerge(snapshot.id, "rejected_stale", null, detail);
+      return { applied: false, reason: "apply_verification_mismatch", detail };
+    }
     this.store.updateReviewSnapshotMerge(snapshot.id, "applied", null);
-    this.worktrees.removeWorktree(project.rootPath, wt, { forceDiscard: true });
     this.store.clearWorktree(taskId, "applied_to_workspace");
     this.store.transitionTaskStatus(taskId, "archived", {
       snapshotId: snapshot.id,
@@ -1436,7 +1443,8 @@ export class TaskRuntimeEngine {
       wt,
       snapshot.candidateTreeHash,
       commitMessage ?? `feat(${task.id}): ${task.title}`,
-      snapshot.worktreeHead
+      snapshot.worktreeHead,
+      snapshot.indexTreeHash
     );
 
     if (!result.merged) {
@@ -1512,10 +1520,8 @@ export class TaskRuntimeEngine {
 
     // Bind verification to live candidate snapshot when a Git worktree is present
     let snapshot: ReviewSnapshot | null = null;
-    let beforeTreeHash: string | null = null;
     if (task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
       snapshot = this.captureTaskSnapshot(taskId).snapshot;
-      beforeTreeHash = snapshot.candidateTreeHash;
     }
 
     const execRes = await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
@@ -1534,9 +1540,10 @@ export class TaskRuntimeEngine {
 
     // M1-04: Check whether workspace files mutated during verification
     let changedDuringVerify = false;
-    if (beforeTreeHash && task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
+    if (snapshot && task.worktreePath && task.targetBranch && task.baseCommit && task.worktreeBranch) {
       const afterSnap = this.worktrees.captureCandidateSnapshot(this.getWorktreeRef(task));
-      changedDuringVerify = afterSnap.candidateTreeHash !== beforeTreeHash;
+      changedDuringVerify = afterSnap.candidateTreeHash !== snapshot.candidateTreeHash ||
+        afterSnap.indexTreeHash !== snapshot.indexTreeHash || afterSnap.worktreeHead !== snapshot.worktreeHead;
     }
 
     const verificationStatus: VerificationStatus = changedDuringVerify

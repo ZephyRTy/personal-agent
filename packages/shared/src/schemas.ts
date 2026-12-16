@@ -231,6 +231,7 @@ export const ReviewSnapshotSchema = z.object({
   baseCommit: z.string(),
   worktreeHead: z.string(),
   candidateTreeHash: z.string(),
+  indexTreeHash: z.string().nullable(),
   changedFiles: z.array(z.string()),
   diffArtifactId: z.string().nullable(),
   verificationStatus: VerificationStatusSchema,

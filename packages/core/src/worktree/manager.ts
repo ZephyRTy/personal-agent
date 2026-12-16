@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -57,6 +57,7 @@ export interface CapturedSnapshot {
   baseCommit: string;
   worktreeHead: string;
   candidateTreeHash: string;
+  indexTreeHash: string;
   fullDiff: string;
   fullDiffBytes: Buffer;
   changedFiles: string[];
@@ -75,6 +76,7 @@ export type MergeFailureReason =
   | "worktree_branch_changed"
   | "target_repo_dirty"
   | "candidate_changed_since_review"
+  | "staged_content_conflict"
   | "merge_conflict"
   | "apply_conflict"
   | "apply_verification_mismatch"
@@ -152,23 +154,19 @@ export class WorktreeManager {
    * F03 + M1-03: Captures complete candidate state (branch commits + staged + unstaged + untracked)
    * using a temporary GIT_INDEX_FILE and raw untrimmed binary diff bytes.
    */
-  captureCandidateSnapshot(wt: WorktreeRef): CapturedSnapshot {
+  captureCandidateSnapshot(wt: WorktreeRef, indexEnv?: NodeJS.ProcessEnv): CapturedSnapshot {
     const worktreeHead = git(wt.worktreePath, ["rev-parse", "HEAD"]);
+    const indexTreeHash = git(wt.worktreePath, ["write-tree"], indexEnv);
     const tempIndexPath = join(
       tmpdir(),
       `harness-idx-${wt.taskId}-${Date.now()}-${Math.random().toString(16).slice(2)}`
     );
 
     try {
-      const realIndexPath = git(wt.worktreePath, ["rev-parse", "--git-path", "index"]);
-      const resolvedRealIndex = realIndexPath.startsWith("/")
-        ? realIndexPath
-        : join(wt.worktreePath, realIndexPath);
-      if (existsSync(resolvedRealIndex)) {
-        copyFileSync(resolvedRealIndex, tempIndexPath);
-      }
-
       const tempEnv = { ...process.env, GIT_INDEX_FILE: tempIndexPath };
+      // Seed from staged objects (including forced additions), never cached file stats.
+      // read-tree forces add to hash even same-second, equal-length disk edits.
+      git(wt.worktreePath, ["read-tree", indexTreeHash], tempEnv);
       git(wt.worktreePath, ["add", "-A"], tempEnv);
       const candidateTreeHash = git(wt.worktreePath, ["write-tree"], tempEnv);
 
@@ -185,6 +183,7 @@ export class WorktreeManager {
         targetBranch: wt.targetBranch,
         baseCommit: wt.baseCommit,
         worktreeHead,
+        indexTreeHash,
         candidateTreeHash,
         fullDiff,
         fullDiffBytes,
@@ -248,7 +247,7 @@ export class WorktreeManager {
     wt: WorktreeRef,
     expectedCandidateTreeHash: string,
     expectedWorktreeHead: string | undefined,
-    opts: { requireCleanTargetRepo: boolean }
+    opts: { requireCleanTargetRepo: boolean; expectedIndexTreeHash: string | null }
   ): { ok: true; live: CapturedSnapshot } | { ok: false; reason: MergeFailureReason; detail: string } {
     const currentBranch = this.getCurrentBranchOrNull(repoDir);
     if (currentBranch !== wt.targetBranch) {
@@ -287,6 +286,13 @@ export class WorktreeManager {
         detail: `Worktree HEAD changed since preview (reviewed=${expectedWorktreeHead}, live=${live.worktreeHead}).`,
       };
     }
+    if (live.indexTreeHash !== opts.expectedIndexTreeHash) {
+      return {
+        ok: false,
+        reason: "candidate_changed_since_review",
+        detail: "The reviewed Git index is missing or outdated. Review the current snapshot.",
+      };
+    }
     if (live.candidateTreeHash !== expectedCandidateTreeHash) {
       return {
         ok: false,
@@ -295,7 +301,57 @@ export class WorktreeManager {
       };
     }
 
+    // A fresh preview alone cannot protect a partially staged file: its disk
+    // version would replace the staged version even if neither has since changed.
+    if (live.indexTreeHash !== live.candidateTreeHash) {
+      const paths = (from: string, to: string) =>
+        gitRaw(wt.worktreePath, ["diff", "--name-only", "--no-renames", "-z", from, to])
+          .toString("utf8").split("\0").filter(Boolean);
+      const staged = new Set(paths(live.worktreeHead, live.indexTreeHash));
+      if (paths(live.indexTreeHash, live.candidateTreeHash).some(path => staged.has(path))) {
+        return {
+          ok: false,
+          reason: "staged_content_conflict",
+          detail: "Staged and disk versions differ on the same path. Preserve both versions before delivery.",
+        };
+      }
+    }
     return { ok: true, live };
+  }
+
+  // Reserve Git's index.lock exclusively. Only use the copy for staged objects,
+  // never for disk stat comparisons. A competing Git writer must keep its lock.
+  private withLockedIndex<T>(
+    wt: WorktreeRef,
+    action: (env: NodeJS.ProcessEnv, publish: () => void) => T
+  ): T {
+    const index = git(wt.worktreePath, ["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+    const lock = index + ".lock";
+    writeFileSync(lock, "", { flag: "wx", mode: 0o600 });
+    let owned = true;
+    try {
+      copyFileSync(index, lock);
+      return action({ ...process.env, GIT_INDEX_FILE: lock }, () => {
+        renameSync(lock, index);
+        owned = false;
+      });
+    } finally {
+      if (owned) rmSync(lock, { force: true });
+    }
+  }
+
+  removeAppliedWorktree(repoDir: string, wt: WorktreeRef, reviewed: {
+    candidateTreeHash: string; indexTreeHash: string | null; worktreeHead: string;
+  }): boolean {
+    return this.withLockedIndex(wt, env => {
+      const live = this.captureCandidateSnapshot(wt, env);
+      if (live.indexTreeHash !== reviewed.indexTreeHash ||
+          live.candidateTreeHash !== reviewed.candidateTreeHash ||
+          live.worktreeHead !== reviewed.worktreeHead ||
+          this.getCurrentBranchOrNull(wt.worktreePath) !== wt.worktreeBranch) return false;
+      this.removeWorktree(repoDir, wt, { forceDiscard: true });
+      return true;
+    });
   }
 
   /**
@@ -307,10 +363,12 @@ export class WorktreeManager {
     repoDir: string,
     wt: WorktreeRef,
     expectedCandidateTreeHash: string,
-    expectedWorktreeHead?: string
+    expectedWorktreeHead: string,
+    expectedIndexTreeHash: string | null
   ): SafeApplyResult {
     const check = this.verifyDeliveryPreconditions(repoDir, wt, expectedCandidateTreeHash, expectedWorktreeHead, {
       requireCleanTargetRepo: false,
+      expectedIndexTreeHash,
     });
     if (!check.ok) {
       return { applied: false, reason: check.reason, detail: check.detail };
@@ -346,7 +404,12 @@ export class WorktreeManager {
         };
       }
 
-      git(repoDir, ["apply", "--whitespace=nowarn", patchFile]);
+      const applied = this.withLockedIndex(wt, env => {
+        if (git(wt.worktreePath, ["write-tree"], env) !== expectedIndexTreeHash) return false;
+        git(repoDir, ["apply", "--whitespace=nowarn", patchFile]);
+        return true;
+      });
+      if (!applied) return { applied: false, reason: "candidate_changed_since_review" };
 
       // M1-03 Byte-fidelity check on every changed file (including UTF-8 filenames) without pre-existing local edits
       for (const relPath of live.changedFiles) {
@@ -386,6 +449,7 @@ export class WorktreeManager {
         }
       }
 
+      // removeAppliedWorktree rechecks both trees under the index lock before cleanup.
       return {
         applied: true,
         changedFiles: live.changedFiles,
@@ -404,19 +468,28 @@ export class WorktreeManager {
     wt: WorktreeRef,
     expectedCandidateTreeHash: string,
     commitMessage: string,
-    expectedWorktreeHead?: string
+    expectedWorktreeHead: string,
+    expectedIndexTreeHash: string | null
   ): SafeMergeResult {
     const check = this.verifyDeliveryPreconditions(repoDir, wt, expectedCandidateTreeHash, expectedWorktreeHead, {
       requireCleanTargetRepo: true,
+      expectedIndexTreeHash,
     });
     if (!check.ok) {
       return { merged: false, reason: check.reason, detail: check.detail };
     }
 
-    const wtStatus = git(wt.worktreePath, ["status", "--porcelain"]);
-    if (wtStatus) {
-      git(wt.worktreePath, ["add", "-A"]);
-      git(wt.worktreePath, ["commit", "-m", commitMessage]);
+    if (git(wt.worktreePath, ["rev-parse", "HEAD^{tree}"]) !== expectedCandidateTreeHash) {
+      // Commit exactly the reviewed tree, without staging newer disk edits.
+      const committed = this.withLockedIndex(wt, (env, publish) => {
+        if (git(wt.worktreePath, ["write-tree"], env) !== expectedIndexTreeHash) return false;
+        git(wt.worktreePath, ["read-tree", expectedCandidateTreeHash], env);
+        git(wt.worktreePath, ["commit", "-m", commitMessage], env);
+        if (git(wt.worktreePath, ["write-tree"], env) !== expectedCandidateTreeHash) return false;
+        publish();
+        return true;
+      });
+      if (!committed) return { merged: false, reason: "candidate_changed_since_review" };
     }
 
     // M1-02: Merge the exact verified commit SHA whose tree matches expectedCandidateTreeHash
@@ -483,7 +556,7 @@ export class WorktreeManager {
       }
     }
     if (existsSync(wt.worktreePath)) {
-      git(repoDir, ["worktree", "remove", "--force", wt.worktreePath]);
+      git(repoDir, ["worktree", "remove", ...(opts.forceDiscard ? ["--force"] : []), wt.worktreePath]);
     }
     try {
       git(repoDir, ["branch", "-D", wt.worktreeBranch]);
