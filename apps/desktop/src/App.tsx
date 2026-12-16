@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createLatestRequestGuard,
   type ApprovalPolicy,
+  type ContextSelection,
   type ExecutorConfig,
   type PermissionDecision,
   type Project,
@@ -512,13 +513,17 @@ export function App() {
       forceNewTask?: boolean;
       scopeLabel: string;
       resolvedEntryId?: string;
+      previewKey?: string;
+      contextSelection?: ContextSelection;
     }) => {
       if (!client) return;
-      const idempotencyKey = `assistant_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
-      const { scopeLabel, resolvedEntryId, ...cmdPayload } = payload;
+      const idempotencyKey = payload.previewKey ?? `assistant_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      const { scopeLabel, resolvedEntryId, previewKey, ...cmdPayload } = payload;
 
       // U01: Mark resolved disambiguation card immediately to prevent duplicate submissions
       setAssistantFeed((prev) => {
+        if (previewKey) return prev.map(item => item.id === previewKey
+          ? {...item,status:"pending",result:undefined} : item);
         const next = resolvedEntryId
           ? prev.map((item) => (item.id === resolvedEntryId ? { ...item, disambiguationResolved: true } : item))
           : prev;
@@ -531,6 +536,7 @@ export function App() {
             status: "pending",
             requestMeta: {
               projectId: payload.projectId,
+              forceNewTask: payload.forceNewTask,
               executorId: payload.executorId,
               modelId: payload.modelId,
               reasoningEffort: payload.reasoningEffort,

@@ -1542,3 +1542,31 @@
   background: var(--blue-bg);
   border-color: var(--accent-border);
 }
+
+.context-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--accent-border);
+  border-radius: 12px;
+  background: var(--bg-panel);
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.context-preview label { display: grid; gap: 6px; min-width: 0; }
+.context-preview select, .context-preview textarea { width: 100%; min-width: 0; max-width: 100%; }
+.context-preview textarea {
+  padding: 10px;
+  font: inherit;
+  color: inherit;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  resize: vertical;
+}
+.context-preview small, .context-receipt { color: var(--ink-secondary); }
+.context-receipt { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
+.context-receipt summary { cursor: pointer; color: var(--blue); }
+.context-preview [role="alert"] { color: var(--rose); }

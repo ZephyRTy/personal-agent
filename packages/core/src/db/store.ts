@@ -57,6 +57,7 @@ function mapTask(r: Row): Task {
     title: r.title,
     goal: r.goal,
     constraints: JSON.parse(r.constraints_json || "[]"),
+    dispatchContext: r.dispatch_context_json ? JSON.parse(r.dispatch_context_json) : undefined,
     completedItems: JSON.parse(r.completed_json || "[]"),
     nextStep: r.next_step ?? null,
     status: r.status,
@@ -410,6 +411,7 @@ export class HarnessStore {
   // ---------- Tasks (Atomic with Events) ----------
 
   createTaskWithEvent(input: {
+    dispatchContext?: Task["dispatchContext"];
     idempotencyKey?: string;
     requestFingerprint?: string;
     projectId?: string | null;
@@ -436,8 +438,8 @@ export class HarnessStore {
       this.db
         .prepare(
           `INSERT INTO tasks
-            (id, project_id, title, goal, constraints_json, completed_json, next_step, status, perm_level, approval_policy, reasoning_effort, lease_version, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, '[]', NULL, 'queued', ?, ?, ?, 0, ?, ?)`
+            (id, project_id, title, goal, constraints_json, dispatch_context_json, completed_json, next_step, status, perm_level, approval_policy, reasoning_effort, lease_version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, '[]', NULL, 'queued', ?, ?, ?, 0, ?, ?)`
         )
         .run(
           id,
@@ -445,6 +447,7 @@ export class HarnessStore {
           input.title,
           input.goal,
           JSON.stringify(input.constraints ?? []),
+          input.dispatchContext ? JSON.stringify(input.dispatchContext) : null,
           input.permLevel ?? "worktree_write",
           input.approvalPolicy ?? "on_request",
           input.reasoningEffort ?? null,

@@ -116,9 +116,9 @@ async function until(label, fn, ms = 15000) {
   } while (Date.now() < deadline);
   throw Error("timeout: " + label);
 }
-async function api(path, body) {
+async function api(path, body, method = body ? "POST" : "GET") {
   const r = await fetch(info.baseUrl + path, {
-    method: body ? "POST" : "GET",
+    method,
     signal: AbortSignal.timeout(15000),
     redirect: "error",
     headers: {
@@ -278,6 +278,152 @@ async function waitRun(n, executor) {
   await shot("run-" + n);
   record("run " + n + " " + executor + " / files and stop confirmed");
 }
+async function checkContext(project) {
+  step = "context";
+  const feedback = [
+    "我在自举开发中遇到四个产品问题，请先只在对话里简短回复收到，不要创建任务。",
+    "1. 只读分析产物无法复用到后续开发。",
+    "2. 缺少终止子代理的入口。",
+    "3. 写入被拒后没有提示，却显示待验收。",
+    "4. 无法设置模型族默认模型和思考强度。",
+  ].join("\n");
+  const send = async (text) => {
+    await page.locator("#global-composer-input").fill(text);
+    await page.locator('[aria-label="发送"]').click();
+  };
+  const messages = async () =>
+    (await api("/api/assistant/messages?projectId=" + project.id)).messages;
+  const path = "/api/projects/" + project.id;
+  await api(
+    path,
+    {
+      defaultExecutorId: "codex-exec",
+      defaultModel: process.env.M2_CODEX_MODEL ?? null,
+      defaultEffort: "low",
+      autoRouteEnabled: false,
+    },
+    "PATCH",
+  );
+  if (live) {
+    await send(feedback);
+  } else {
+    // The offline fixture has no semantic provider. Seed a single completed chat in its temporary DB.
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(join(data, "harness.db"));
+    try {
+      db.prepare(
+        "INSERT INTO assistant_messages (id,project_id,scope_label,input_text,result_json,created_at) VALUES (?,?,?,?,?,?)",
+      ).run(
+        "p05",
+        project.id,
+        project.name,
+        feedback,
+        JSON.stringify({
+          action: "direct_reply",
+          deduplicated: false,
+          reply: "收到",
+          executorId: "fixture",
+        }),
+        new Date().toISOString(),
+      );
+    } finally {
+      db.close();
+    }
+    await page.reload();
+  }
+  const first = await until(
+    "feedback",
+    async () => (await messages()).find((m) => m.inputText === feedback),
+    90000,
+  );
+  check(
+    first.result.action === "direct_reply",
+    "feedback was not a direct reply",
+  );
+  const request = "先出一份规划方案";
+  await send(request);
+  const card = page.getByRole("region", { name: "确认派发内容" });
+  await card.waitFor();
+  check(
+    (await card.locator("textarea").inputValue()) === feedback,
+    "incomplete context",
+  );
+  check(!(await api("/api/tasks")).tasks.length, "premature dispatch");
+  await shot("context-preview");
+  await card.getByRole("button", { name: "取消派发" }).click();
+  await send(request);
+  await card.getByRole("button", { name: "确认派发" }).click();
+  const receipt = await until("dispatch", async () =>
+    (await messages()).find((m) => m.inputText === request),
+  );
+  check(receipt.result.action === "task_created", "no context task");
+  const task = receipt.result.task;
+  check(
+    task.dispatchContext?.sourceId === first.id &&
+      task.dispatchContext.excerpt === feedback &&
+      task.permLevel === "read_only" &&
+      !task.worktreePath,
+    "scope or permission mismatch",
+  );
+  const d = await until(
+    "context response",
+    async () => {
+      const d = await api("/api/tasks/" + task.id);
+      if (
+        ["failed", "rate_limited", "cancelled", "needs_input"].includes(
+          d.task.status,
+        )
+      )
+        throw Error("context " + d.task.status);
+      return (
+        d.task.status === "ready_for_review" &&
+        d.runs[0]?.stopState === "stop_confirmed" &&
+        d
+      );
+    },
+    live ? 210000 : 20000,
+  );
+  const r = d.runs[0],
+    answer = r.resultSummary ?? "";
+  const coverage = [
+    /产物|成果|复用|分析结果/,
+    /终止|停止|取消|中止/,
+    /写入|拒绝|被拒|待验收|权限/,
+    /思考|推理|强度|effort/i,
+  ].map((re) => re.test(answer));
+  report.context = {
+    first: first.result.executorId,
+    executor: r.executorId,
+    model: r.modelId,
+    permission: r.permLevel,
+    coverage,
+    stop: r.stopState,
+  };
+  writeFileSync(join(out, "plan.txt"), answer, { mode: 0o600 });
+  check(
+    d.runs.length === 1 &&
+      r.executorId === "codex-exec" &&
+      r.permLevel === "read_only" &&
+      coverage.every(Boolean),
+    "plan missing issues",
+  );
+  check((await api("/api/tasks")).tasks.length === 1, "duplicate dispatch");
+  verifyFiles(repo, 0);
+  await page.getByText("查看实际派发内容", { exact: true }).click();
+  await shot("context-receipt");
+  await api(
+    path,
+    {
+      defaultExecutorId: project.defaultExecutorId,
+      defaultModel: project.defaultModel,
+      defaultEffort: project.defaultEffort,
+      autoRouteEnabled: project.autoRouteEnabled,
+    },
+    "PATCH",
+  );
+  record("P05 preview, cancel, confirm, read-only four-issue plan");
+}
+
 async function run() {
   console.log("Evidence:", out);
   save();
@@ -366,6 +512,7 @@ async function run() {
   check(p?.rootPath === repo && p.isGitRepo, "project registration");
   await shot("01-project");
   record("registered temporary Git project via UI");
+  await checkContext(p);
   step = "dispatch";
   await page
     .locator('[aria-label="权限审批方式"]')

@@ -12,6 +12,7 @@ export interface AssistantBrainDecision {
   targetTaskId?: string | null;
   control?: "pause" | "resume" | "cancel" | null;
   suggestedTitle?: string | null;
+  needsContext?: boolean;
   suggestedExecutorId?: string | null;
   permLevel?: PermissionLevel | null;
   addAsConstraint?: boolean;
@@ -32,6 +33,7 @@ export interface AssistantBrainContext {
     goal: string;
     constraints: string[];
   }>;
+  historyKey?: string;
   recentTurns: Array<{ role: "user" | "assistant"; text: string }>;
   preferredProvider: BrainProviderPref;
   availableExecutors: string[];
@@ -65,6 +67,7 @@ const BRAIN_SYSTEM_PROMPT = `你是本地研发工作台的「超级助理」（
   "targetTaskId": "已有任务 ID 或 null",
   "control": "pause" | "resume" | "cancel" | null,
   "suggestedTitle": "新任务简洁中文标题",
+  "needsContext": "仅当新任务需要引用前文才能确定范围时填布尔值 true；独立新需求填 false",
   "suggestedExecutorId": "agy-acp" | "codex-exec" | "direct-llm" | "opencode-acp" | null,
   "permLevel": "read_only" | "worktree_write" | null,
   "addAsConstraint": true | false,
@@ -135,6 +138,7 @@ function normalizeDecision(obj: Record<string, unknown>, providerLabel: string):
     reply: typeof obj.reply === "string" ? obj.reply : undefined,
     targetTaskId: typeof obj.targetTaskId === "string" ? obj.targetTaskId : null,
     control,
+    needsContext: obj.needsContext === true,
     suggestedTitle: typeof obj.suggestedTitle === "string" ? obj.suggestedTitle.trim() : null,
     suggestedExecutorId: typeof obj.suggestedExecutorId === "string" ? obj.suggestedExecutorId.trim() : null,
     permLevel: perm,
@@ -173,13 +177,14 @@ function buildUserContextPayload(ctx: AssistantBrainContext, activeModelDesc: st
  * Persistent warm read-only AGY ACP session dedicated to the Super Assistant brain.
  * - Uses official Google OAuth subscription (zero extra API key required).
  * - Strictly fail-closed on all tool permissions (pure dialogue & routing, never edits files).
- * - Reuses a single warm process & session across turns to avoid CLI cold-start latency.
+ * - Reuse a warm session only within one conversation scope and history epoch.
  */
 class AgyWarmBrainSession {
   private readonly logsDir: string;
   private readonly modelId: string;
   private transport: AcpTransport | null = null;
   private sessionId: string | null = null;
+  private historyKey?: string;
   private currentBuffer = "";
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -238,10 +243,12 @@ class AgyWarmBrainSession {
     return { transport, sessionId: sess.sessionId };
   }
 
-  askJson(systemPrompt: string, userPrompt: string, timeoutMs = 45_000): Promise<Record<string, unknown> | null> {
+  askJson(systemPrompt: string, userPrompt: string, historyKey: string, timeoutMs = 45_000): Promise<Record<string, unknown> | null> {
     const task = this.queue.then(async () => {
       try {
+        if (this.historyKey !== historyKey) await this.close();
         const { transport, sessionId } = await this.ensureSession();
+        this.historyKey = historyKey;
         this.currentBuffer = "";
         const combined = `${systemPrompt}\n\n---\n${userPrompt}`;
         await transport.prompt(sessionId, combined, timeoutMs);
@@ -302,7 +309,8 @@ export class HybridAssistantBrain implements AssistantBrain {
 
     if (this.agyWarm && (pref === "agy" || pref === "auto")) {
       const desc = `AGY 官方订阅常驻主脑 (${this.agyWarm.model})`;
-      const raw = await this.agyWarm.askJson(BRAIN_SYSTEM_PROMPT, buildUserContextPayload(ctx, desc));
+      const raw = await this.agyWarm.askJson(BRAIN_SYSTEM_PROMPT, buildUserContextPayload(ctx, desc),
+        ctx.historyKey ?? ctx.activeProject?.id ?? "__global__");
       if (raw) {
         const parsed = normalizeDecision(raw, `agy-brain (${this.agyWarm.model})`);
         if (parsed) return parsed;

@@ -449,6 +449,7 @@ export class CoreDaemonServer {
         // CR-06: Skip writing back to SQLite if the user cleared this scope while this command was in flight
         if (
           body.source === "assistant" &&
+          result.action !== "context_preview" &&
           !result.deduplicated &&
           this.router.getScopeEpochForProject(scopePid) === beforeEpoch
         ) {

@@ -94,6 +94,13 @@ export const UpdateProjectInputSchema = z.object({
 export type UpdateProjectInput = z.infer<typeof UpdateProjectInputSchema>;
 
 export const TaskSchema = z.object({
+  dispatchContext: z.object({
+    version: z.literal(1),
+    sourceId: z.string(),
+    digest: z.string(),
+    instruction: z.string(),
+    excerpt: z.string(),
+  }).optional(),
   id: z.string(),
   projectId: z.string().nullable(),
   title: z.string().min(1),

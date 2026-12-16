@@ -1,4 +1,5 @@
 import {
+  CONTEXT_LIMIT,
   detectExecutorDirective,
   executorForAlias,
   selectExecutorByPolicy,
@@ -11,6 +12,9 @@ import {
 import { DirectLlmAdapter } from "../executors/direct-llm.ts";
 import { detectReadOnlyConstraint, TaskRuntimeEngine } from "../runtime/engine.ts";
 import type { AssistantBrain, BrainProviderPref } from "./assistant-brain.ts";
+
+import { createHash, randomBytes } from "node:crypto";
+import { buildContextPreview, independentRequest, referencesHistory } from "./dispatch-context.ts";
 
 interface ParsedAnchors {
   cleanText: string;
@@ -170,6 +174,7 @@ function computeCommandFingerprint(input: SubmitCommandInput): string {
     forceNewTask: Boolean(input.forceNewTask),
     controlAction: input.controlAction ?? null,
     disambiguationId: input.disambiguationId ?? null,
+    ...(input.contextSelection ? { selectionHash: createHash("sha256").update(JSON.stringify(input.contextSelection)).digest("hex") } : {}),
   });
 }
 
@@ -185,6 +190,7 @@ interface PendingControlChoice {
 
 export class CommandRouter {
   private readonly runtime: TaskRuntimeEngine;
+  private readonly previewSecret = randomBytes(32);
   private readonly directLlm?: DirectLlmAdapter;
   private readonly brain?: AssistantBrain;
   private recentTurnsByScope = new Map<string, Array<{ role: "user" | "assistant"; text: string }>>();
@@ -456,6 +462,9 @@ export class CommandRouter {
     // 1. Explicit control intent fast-path (pause / resume / cancel) — scoped to active project when provided
     // U06: Respect forceNewTask so explicit "dispatch as new task" can never loop back into control disambiguation
     const control = input.forceNewTask ? null : detectControlIntent(anchors.cleanText);
+    if (input.contextSelection && (input.source !== "assistant" || control || explicitTaskId || input.controlAction)) {
+      throw new Error("无效的上下文确认请求，请重新派发。");
+    }
     if (control) {
       const res = await this.executeControl(
         control,
@@ -556,6 +565,49 @@ export class CommandRouter {
       return res;
     }
 
+    // Resolve references before provider-specific and fallback routes. Never turn a
+    // quote into a new command; control and explicit task anchors were handled above.
+    const resolveContext = () => {
+      if ((input.projectId ?? null) !== (resolvedProject?.id ?? null)) {
+        throw new Error("请先切换到目标项目，再引用该项目的对话。");
+      }
+      const messages = this.runtime.store.listAssistantMessages({ projectId: resolvedProject?.id ?? null, limit: 12 })
+        .reverse().filter(m => {
+          if (m.result.action !== "direct_reply" && m.result.action !== "task_created") return false;
+          const source = parseAnchors(m.inputText);
+          return !source.projectAnchor && !source.taskAnchor && !detectSimpleMetaChat(source.cleanText) &&
+            !detectControlIntent(source.cleanText) && !(m.result.action === "task_created" && m.result.task.dispatchContext) &&
+            !(m.result.action === "direct_reply" && m.result.executorId === "router");
+        }).slice(0, 6);
+      const binding = JSON.stringify([input.idempotencyKey, reqEpoch, computeCommandFingerprint({...input, contextSelection:undefined})]);
+      const preview = buildContextPreview(messages, anchors.cleanText,
+        !resolvedProject?.isGitRepo || resolvedProject.defaultPermLevel === "read_only" ||
+        input.permLevel === "read_only" || detectReadOnlyConstraint(anchors.cleanText) ||
+        !!input.constraints?.some(detectReadOnlyConstraint), this.previewSecret, binding, detectReadOnlyConstraint);
+      const selection = input.contextSelection;
+      if (!selection) {
+        if (!preview.sources.length) return {
+          action: "direct_reply", deduplicated:false, executorId:"router",
+          reply:"当前范围内没有可引用的用户反馈。请贴出要处理的内容或切换回原项目，尚未派发任务。",
+        } as const;
+        return preview;
+      }
+      const source = preview.sources.find(s => s.sourceId === selection.sourceId && s.digest === selection.digest);
+      if (!source || !selection.excerpt.trim() || selection.excerpt.length > CONTEXT_LIMIT) {
+        throw new Error("引用来源已失效或超出范围，请重新发起并确认。");
+      }
+      const context: NonNullable<Task["dispatchContext"]> = {
+        version:1, instruction:input.text, sourceId:source.sourceId, excerpt:selection.excerpt.trim(),
+        digest:createHash("sha256").update(JSON.stringify([source.sourceId,source.objective,selection.excerpt.trim()])).digest("hex"),
+      };
+      const title = deriveReadableTitle(anchors.cleanText + " · " + context.excerpt);
+      return this.dispatchNewSubagent(input, source.objective, resolvedProject?.id ?? null,
+        explicitExecutorId, title, source.permLevel, scopeKey, reqEpoch, undefined, context);
+    };
+    if (input.contextSelection || (input.source === "assistant" && referencesHistory(anchors.cleanText))) {
+      return resolveContext();
+    }
+
     // 3. Explicit @deepseek direct Q&A (WP-06 E5: strictly enforce enabled + cooldown before calling direct-llm)
     if (explicitExecutorId === "direct-llm") {
       const directCfg = this.runtime.store.getExecutorConfig("direct-llm");
@@ -592,7 +644,8 @@ export class CommandRouter {
 
     // 4. Semantic LLM Brain Routing (only when not forced to create a new task directly and no explicit non-brain executor forced)
     if (!input.forceNewTask && this.brain && !explicitExecutorId) {
-      const projectTasks = this.runtime.store.listTasks(resolvedProject ? { projectId: resolvedProject.id } : undefined);
+      const projectTasks = independentRequest(anchors.cleanText) ? [] :
+        this.runtime.store.listTasks(resolvedProject ? { projectId: resolvedProject.id } : undefined);
       const decision = await this.brain.decide({
         userText: anchors.cleanText,
         activeProject: resolvedProject
@@ -611,7 +664,8 @@ export class CommandRouter {
           goal: t.goal,
           constraints: t.constraints,
         })),
-        recentTurns: this.getRecentTurns(scopeKey, resolvedProject?.id ?? null),
+        historyKey: JSON.stringify([scopeKey, reqEpoch, independentRequest(anchors.cleanText) ? input.idempotencyKey : null]),
+        recentTurns: independentRequest(anchors.cleanText) ? [] : this.getRecentTurns(scopeKey, resolvedProject?.id ?? null),
         preferredProvider: this.getBrainPreference(),
         availableExecutors: this.runtime.store
           .listExecutorConfigs()
@@ -789,6 +843,9 @@ export class CommandRouter {
         }
 
         if (decision.intent === "new_task") {
+          if (decision.needsContext && input.source === "assistant" && !independentRequest(anchors.cleanText)) {
+            return resolveContext();
+          }
           // WP-02 (A3): Deterministic user read-only text constraint ALWAYS overrides brain write inference
           const explicitReadOnly = input.permLevel === "read_only" || detectReadOnlyConstraint(anchors.cleanText);
           return this.dispatchNewSubagent(
@@ -934,7 +991,8 @@ export class CommandRouter {
     permLevel: PermissionLevel | undefined,
     scopeKey: string,
     reqEpoch: string,
-    suggestedExecutorId?: string
+    suggestedExecutorId?: string,
+    dispatchContext?: Task["dispatchContext"]
   ): Promise<CommandRouteResult> {
     const initialConstraints = [...(input.constraints ?? [])];
     const readOnlyFromText = detectReadOnlyConstraint(cleanText);
@@ -952,6 +1010,7 @@ export class CommandRouter {
       projectId,
       title,
       goal: cleanText,
+      dispatchContext,
       constraints: initialConstraints,
       executorId: chosenExecutorId,
       modelId: input.modelId,

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { ApprovalPolicy, CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
+import { ContextPreview } from "./ContextPreview.tsx";
+import type { ContextSelection, ApprovalPolicy, CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
 import {
   ArrowUp,
   ArrowUpRight,
@@ -29,6 +30,7 @@ export interface GlobalFeedEntry {
   result?: CommandRouteResult;
   error?: string;
   requestMeta?: {
+    forceNewTask?: boolean;
     projectId?: string;
     executorId?: string;
     modelId?: string;
@@ -80,6 +82,8 @@ interface GlobalAssistantViewProps {
     forceNewTask?: boolean;
     scopeLabel: string;
     resolvedEntryId?: string;
+    previewKey?: string;
+    contextSelection?: ContextSelection;
   }) => Promise<void>;
   onOpenTask: (taskId: string) => void;
 }
@@ -356,6 +360,15 @@ export function GlobalAssistantView({
                       </div>
                     )}
 
+                    {r?.action === "context_preview" && (
+                      <ContextPreview preview={r} onConfirm={contextSelection =>
+                        onSubmitAssistant({
+                          ...entry.requestMeta,
+                          text:entry.inputText, scopeLabel:entry.scopeLabel,
+                          previewKey:entry.id, contextSelection,
+                        })
+                      } />
+                    )}
                     {r?.action === "task_created" && (
                       <div className="delivery-bar neutral" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
@@ -402,6 +415,13 @@ export function GlobalAssistantView({
                             </button>
                           </div>
                         </div>
+                        {r.task.dispatchContext && (
+                          <details className="context-receipt">
+                            <summary>查看实际派发内容</summary>
+                            <p>{r.task.goal}</p>
+                            <div>{r.task.dispatchContext.excerpt}</div>
+                          </details>
+                        )}
                         {r.routingReason && (
                           <div style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
                             分流说明：{r.routingReason}

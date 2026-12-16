@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   project_id          TEXT REFERENCES projects(id) ON DELETE SET NULL,
   title               TEXT NOT NULL,
   goal                TEXT NOT NULL,
+  dispatch_context_json TEXT,
   constraints_json    TEXT NOT NULL DEFAULT '[]',
   completed_json      TEXT NOT NULL DEFAULT '[]',
   next_step           TEXT,
@@ -201,6 +202,7 @@ export class HarnessDatabase {
     ensureColumn("projects", "auto_route_enabled", "INTEGER NOT NULL DEFAULT 1");
     ensureColumn("tasks", "approval_policy", "TEXT NOT NULL DEFAULT 'on_request'");
     ensureColumn("tasks", "reasoning_effort", "TEXT");
+    ensureColumn("tasks", "dispatch_context_json", "TEXT");
     ensureColumn("runs", "reasoning_effort", "TEXT");
     ensureColumn("runs", "cwd", "TEXT");
     ensureColumn("runs", "perm_level", "TEXT");

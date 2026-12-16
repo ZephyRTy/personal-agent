@@ -1,7 +1,16 @@
 import { z } from "zod";
 import { ApprovalPolicySchema, EventSchema, PermissionLevelSchema, TaskSchema } from "./schemas.ts";
 
+export const CONTEXT_LIMIT = 6000;
+const ContextSelectionSchema = z.object({
+  sourceId: z.string().min(1),
+  digest: z.string().length(64),
+  excerpt: z.string().trim().min(1).max(CONTEXT_LIMIT),
+});
+export type ContextSelection = z.infer<typeof ContextSelectionSchema>;
+
 export const SubmitCommandInputSchema = z.object({
+  contextSelection: ContextSelectionSchema.optional(),
   idempotencyKey: z.string().min(1),
   text: z.string().min(1),
   projectId: z.string().optional(),
@@ -46,6 +55,20 @@ export const DisambiguationCandidateSchema = z.object({
 export type DisambiguationCandidate = z.infer<typeof DisambiguationCandidateSchema>;
 
 export const CommandRouteResultSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("context_preview"),
+    deduplicated: z.boolean(),
+    sources: z.array(z.object({
+      sourceId: z.string(),
+      createdAt: z.string(),
+      digest: z.string(),
+      original: z.string(),
+      excerpt: z.string(),
+      warning: z.string().optional(),
+      permLevel: PermissionLevelSchema,
+      objective: z.string(),
+    })),
+  }),
   z.object({
     action: z.literal("task_created"),
     deduplicated: z.boolean().default(false),
