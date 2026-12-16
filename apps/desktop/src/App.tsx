@@ -414,6 +414,7 @@ export function App() {
         const history: GlobalFeedEntry[] = res.messages.map((m) => ({
           id: m.id,
           inputText: m.inputText,
+          fileNames:m.fileNames,
           scopeLabel: m.scopeLabel,
           status: "done",
           result: m.result,
@@ -506,6 +507,7 @@ export function App() {
 
   const handleSubmitAssistant = useCallback(
     async (payload: {
+      attachments?:import("@personal-agent/shared").Attachment[];
       text: string;
       projectId?: string;
       executorId?: string;
@@ -541,6 +543,7 @@ export function App() {
           {
             id: idempotencyKey,
             inputText: payload.text,
+            attachments: payload.attachments,
             scopeLabel,
             status: "pending",
             requestMeta: {
@@ -581,6 +584,7 @@ export function App() {
           const scopeDraftKey = payload.projectId ?? "__all__";
           setAssistantDraftByScope((prev) => (prev[scopeDraftKey] ? prev : { ...prev, [scopeDraftKey]: payload.text }));
         }
+        if(payload.attachments?.length) throw err;
       }
     },
     [client, refreshAll]

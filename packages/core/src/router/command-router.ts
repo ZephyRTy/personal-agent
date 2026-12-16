@@ -163,10 +163,12 @@ function inferInitialPermLevel(text: string): PermissionLevel | undefined {
   return undefined;
 }
 
+import {fileId,checkFiles} from "../runtime/attachments.ts";
 function computeCommandFingerprint(input: SubmitCommandInput): string {
   // WP-04 (C2): Include normalized constraints, controlAction, and disambiguationId so altered requests never reuse old receipts
   const normalizedConstraints = (input.constraints ?? []).map((c) => c.trim()).filter(Boolean);
   return JSON.stringify({
+    attachments:input.attachments?.map(f=>[f.name,fileId(f)]),
     text: input.text.trim(),
     projectId: input.projectId ?? null,
     taskId: input.taskId ?? null,
@@ -523,6 +525,22 @@ export class CommandRouter {
     const reqEpoch = this.getScopeEpoch(scopeKey);
 
     const text = anchors.cleanText;
+    if(input.attachments?.length) {
+      if(forbidsDispatch(input.text)||input.constraints?.some(forbidsDispatch)||input.controlAction||detectControlIntent(text))
+        throw Error("附件需要派发给执行器，请单独发送控制或不派发指令。");
+      if(input.projectId && resolvedProject?.id!==input.projectId) throw Error("请切换到目标项目后再发送附件");
+      checkFiles(input.attachments,explicitExecutorId);
+      if(!explicitTaskId){
+        const chosen=explicitExecutorId ?? (resolvedProject?.autoRouteEnabled===false?resolvedProject.defaultExecutorId:undefined) ?? ["agy-acp","codex-exec"].find(id=>{
+          const config=this.runtime.store.getExecutorConfig(id);
+          return config?.enabled && this.runtime.registry.get(id) && (!config.cooldownUntil || Date.parse(config.cooldownUntil)<=Date.now());
+        });
+        if(!chosen)throw Error("请启用 AGY 或 Codex 后再发送附件");
+        const write=/(修改|修复|实现|编写|新增|重构|写一个|开发|改一下|还原|做一个|创建|更新|调整|保存|fix|implement|edit|create|write)/i.test(text);
+        const permission=input.permLevel ?? (write && resolvedProject ? resolvedProject.defaultPermLevel : "read_only");
+        return this.dispatchNewSubagent(input,text,resolvedProject?.id??null,chosen,deriveReadableTitle(text),permission,scopeKey,reqEpoch);
+      }
+    }
     const manualPreview = /(?:先|让我|我要|请)(?:看|确认|预览)(?:一下)?派发内容/.test(text);
     const references = referencesHistory(text) || (!independentRequest(text) && requestsResult.test(text));
     const explanation = /怎么|为什么|如何|是什么|什么意思|区别|建议|[?？]$/.test(text) &&
@@ -656,6 +674,7 @@ export class CommandRouter {
       }
       const readOnlyByText = inferInitialPermLevel(anchors.cleanText) === "read_only";
       const out = await this.runtime.appendInstruction(explicitTaskId, {
+        attachments:input.attachments,
         text: anchors.cleanText,
         mode: "queue",
         executorId: explicitExecutorId,
@@ -1214,6 +1233,7 @@ export class CommandRouter {
       requestFingerprint: computeCommandFingerprint(input),
       projectId,
       title,
+      attachments:input.attachments,
       goal: cleanText,
       dispatchContext,
       constraints: initialConstraints,

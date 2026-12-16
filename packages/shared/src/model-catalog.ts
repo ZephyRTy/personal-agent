@@ -20,6 +20,7 @@ export const ModelCatalogEntrySchema = z.object({
   efforts: z.array(ModelEffortOptionSchema).default([]),
   defaultEffort: z.string().nullable().optional(),
   isDefault: z.boolean().optional(),
+  acceptsImages: z.boolean().optional(),
   /** Direct wire modelId when the model has no effort variants */
   wireModelId: z.string().optional(),
 });
@@ -176,6 +177,7 @@ export function normalizeCodexModelList(rawData: unknown): ModelCatalogEntry[] {
       description: typeof m.description === "string" ? m.description : undefined,
       efforts,
       defaultEffort: typeof m.defaultReasoningEffort === "string" ? m.defaultReasoningEffort : efforts[0]?.id ?? null,
+      ...(Array.isArray(m.inputModalities)?{acceptsImages:m.inputModalities.includes("image")}:{}),
       isDefault: Boolean(m.isDefault),
       wireModelId: id,
     });

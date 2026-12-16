@@ -1,3 +1,4 @@
+import {challenge} from "./vision-image.mjs";
 import { _electron as electron } from "playwright-core";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -806,6 +807,50 @@ async function run() {
     await until("archive direct",async()=>(await api("/api/tasks/"+directTask.id)).task.status==="archived");
     check(git(repo,"rev-parse","HEAD")===report.baseline,"direct task committed");
     record("direct workspace preview, undo and archive");
+
+    step="attachments";
+    await page.getByRole("button",{name:"超级助理",exact:true}).click();
+    const {image}=challenge();
+    const box=page.locator("#global-composer-input");
+    const addImage=(kind,name)=>box.evaluate((el,{kind,name,data})=>{
+      const files=new DataTransfer();
+      files.items.add(new File([Uint8Array.from(atob(data),c=>c.charCodeAt(0))],name,{type:"image/png"}));
+      el.dispatchEvent(kind==="paste"?new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:files}):new DragEvent("drop",{bubbles:true,cancelable:true,dataTransfer:files}));
+    },{kind,name,data:image.data});
+    await addImage("paste","clipboard.png");
+    await page.getByRole("button",{name:"预览 clipboard.png"}).click();
+    await page.getByRole("button",{name:"关闭预览"}).click();
+    await addImage("drop","second.png");
+    await page.getByRole("button",{name:"移除 second.png"}).click();
+    const picker=page.locator('.composer-box input[type=file]');
+    await picker.setInputFiles({name:"notes.txt",mimeType:"text/plain",buffer:Buffer.from("NOTES")});
+    await page.getByRole("button",{name:"移除 notes.txt"}).waitFor();
+    await box.fill("@agy VISIONCHECK 只读分析图片和附件");
+    await page.locator('[aria-label="发送"]').click();
+    const vision=await until("vision task",async()=>(await api("/api/tasks")).tasks.find(t=>t.goal.includes("VISIONCHECK")));
+    const visualResult=await until("vision reply",async()=>{
+      const d=await api("/api/tasks/"+vision.id);
+      return d.runs[0]?.resultSummary?.includes("VISION_OK") && d;
+    });
+    check(visualResult.attachments.length===2 && visualResult.task.permLevel==="read_only","files or permission mismatch");
+    check(!JSON.stringify(visualResult.events).includes(image.data),"raw image in event");
+    await page.locator(".sidebar-task-btn").filter({hasText:"VISIONCHECK"}).first().click();
+    await page.getByRole("button",{name:"预览 notes.txt"}).click();
+    await page.getByText("NOTES",{exact:true}).waitFor();
+    await page.keyboard.press("Escape");
+    await picker.setInputFiles({name:"extra.md",mimeType:"text/markdown",buffer:Buffer.from("follow-up")});
+    await page.getByRole("button",{name:"移除 extra.md"}).waitFor();
+    await page.locator("#task-composer-input").fill("补充说明，继续分析");
+    await page.getByRole("button",{name:"发送补充",exact:true}).click();
+    await until("attached supplement",async()=>{
+      const d=await api("/api/tasks/"+vision.id);
+      return d.attachments.length===3 && d.runs.length===2 && !d.task.activeRunId;
+    });
+    await page.reload();
+    await page.locator(".sidebar-task-btn").filter({hasText:"VISIONCHECK"}).first().click();
+    await page.getByRole("button",{name:"预览 extra.md"}).waitFor();
+    await shot("06-attachments");
+    record("paste, drop, preview, remove, picker, task supplement and reload");
   }
 }
 async function cleanup() {

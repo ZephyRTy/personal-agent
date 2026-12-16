@@ -1,3 +1,4 @@
+import { AttachmentsSchema } from "./attachments.ts";
 import { z } from "zod";
 import { ApprovalPolicySchema, EventSchema, PermissionLevelSchema, TaskSchema } from "./schemas.ts";
 
@@ -10,6 +11,7 @@ const ContextSelectionSchema = z.object({
 export type ContextSelection = z.infer<typeof ContextSelectionSchema>;
 
 export const SubmitCommandInputSchema = z.object({
+  attachments: AttachmentsSchema.optional(),
   expectedBranch: z.string().optional(),
   deliveryMode: z.enum(["isolated","direct"]).optional(),
   referenceRunId: z.string().min(1).optional(),
@@ -38,6 +40,7 @@ export const VerifyTaskInputSchema = z.object({
 export type VerifyTaskInput = z.infer<typeof VerifyTaskInputSchema>;
 
 export const AppendTaskInputSchema = z.object({
+  attachments: AttachmentsSchema.optional(),
   text: z.string().min(1),
   mode: z.enum(["interrupt", "queue"]).default("interrupt"),
   executorId: z.string().optional(),
@@ -115,6 +118,7 @@ export const CommandRouteResultSchema = z.discriminatedUnion("action", [
 export type CommandRouteResult = z.infer<typeof CommandRouteResultSchema>;
 
 export const AssistantMessageRecordSchema = z.object({
+  fileNames: z.array(z.string()).optional(),
   id: z.string(),
   projectId: z.string().nullable(),
   scopeLabel: z.string(),

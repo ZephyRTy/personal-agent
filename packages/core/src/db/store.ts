@@ -193,7 +193,23 @@ function mapExecutorConfig(r: Row): ExecutorConfig {
 
 export type EventListener = (event: HarnessEvent) => void;
 
+import type { Attachment } from "@personal-agent/shared";
+import {fileId} from "../runtime/attachments.ts";
 export class HarnessStore {
+  saveFiles(taskId:string,source:string,files:Attachment[]) {
+    for (const file of files) this.db.prepare("INSERT OR IGNORE INTO task_files (task_id,source,digest,filename,mime,data) VALUES (?,?,?,?,?,?)")
+      .run(taskId,source,fileId(file),file.name,file.mime,file.data);
+  }
+
+  taskFiles(taskId:string, pending:string[] | "all"=[]):Attachment[] {
+    const rows=this.db.prepare(`SELECT f.filename AS name,f.mime,f.data,f.source,q.status
+      FROM task_files f LEFT JOIN queued_supplements q ON q.id=f.source AND q.task_id=f.task_id
+      WHERE f.task_id=? ORDER BY f.rowid`).all(taskId) as (Attachment & {source:string;status:string|null})[];
+    return rows.filter(r=>!r.status || r.status==="consumed" ||
+      (r.status==="pending" && (pending==="all" || pending.includes(r.source))))
+      .map(({name,mime,data})=>({name,mime,data}));
+  }
+
   public readonly database: HarnessDatabase;
   private listeners = new Set<EventListener>();
 
@@ -422,6 +438,7 @@ export class HarnessStore {
   // ---------- Tasks (Atomic with Events) ----------
 
   createTaskWithEvent(input: {
+    attachments?:Attachment[];
     direct?: {root:string; branch:string; head:string};
     dispatchContext?: Task["dispatchContext"];
     idempotencyKey?: string;
@@ -467,6 +484,7 @@ export class HarnessStore {
           ts
         );
 
+      if(input.attachments) this.saveFiles(id,"initial",input.attachments);
       if (input.direct) this.db.prepare("UPDATE tasks SET direct_root=?, target_branch=?, base_commit=? WHERE id=?")
         .run(input.direct.root,input.direct.branch,input.direct.head,id);
       const ev = this.appendEvent({
@@ -691,6 +709,7 @@ export class HarnessStore {
       executorId: string;
       modelId?: string | null;
       reasoningEffort?: string | null;
+      attachments?: Attachment[];
       logFilePath?: string | null;
       idempotencyKey?: string | null;
       requestFingerprint?: string | null;
@@ -746,6 +765,7 @@ export class HarnessStore {
         )
         .run(runId, nextLease, ts, taskId);
 
+      if(input.attachments) this.saveFiles(taskId,runId,input.attachments);
       const ev = this.appendEvent({
         idempotencyKey: input.idempotencyKey ?? undefined,
         taskId,
@@ -1452,6 +1472,7 @@ export class HarnessStore {
   // ---------- Super Assistant Persistent Chat History ----------
 
   appendAssistantMessage(input: {
+    fileNames?:string[];
     id: string;
     projectId: string | null;
     scopeLabel: string;
@@ -1462,8 +1483,8 @@ export class HarnessStore {
     this.db
       .prepare(
         `INSERT OR REPLACE INTO assistant_messages
-          (id, project_id, scope_label, input_text, result_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
+          (id, project_id, scope_label, input_text, result_json, file_names, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.id,
@@ -1471,6 +1492,7 @@ export class HarnessStore {
         input.scopeLabel,
         input.inputText,
         JSON.stringify(input.result),
+        input.fileNames?.length?JSON.stringify(input.fileNames):null,
         createdAt
       );
     return {
@@ -1504,6 +1526,7 @@ export class HarnessStore {
       projectId: (r.project_id as string | null) ?? null,
       scopeLabel: String(r.scope_label),
       inputText: String(r.input_text),
+      ...(r.file_names?{fileNames:JSON.parse(String(r.file_names))}:{}),
       result: JSON.parse(String(r.result_json)) as CommandRouteResult,
       createdAt: String(r.created_at),
     }));
@@ -1522,6 +1545,7 @@ export class HarnessStore {
   // ---------- Persisted Queued Supplements (CR-07) ----------
 
   enqueueSupplement(input: {
+    attachments?:Attachment[];
     taskId: string;
     text: string;
     executorId?: string;
@@ -1540,7 +1564,9 @@ export class HarnessStore {
     approvalPolicy?: ApprovalPolicy;
     createdAt: string;
   } {
+    return this.database.transaction(()=>{
     const id = createId("qsp");
+    if(input.attachments) this.saveFiles(input.taskId,id,input.attachments);
     const createdAt = nowIso();
     this.db
       .prepare(
@@ -1570,6 +1596,7 @@ export class HarnessStore {
       approvalPolicy: input.approvalPolicy,
       createdAt,
     };
+    });
   }
 
   listPendingSupplements(taskId: string): Array<{

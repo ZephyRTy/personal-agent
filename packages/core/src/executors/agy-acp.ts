@@ -190,7 +190,8 @@ export class AgyAcpAdapter implements ExecutorAdapter {
     const startedAt = Date.now();
     const done: Promise<ExecutorRunResult> = (async () => {
       try {
-        await transport.initialize();
+        const caps=await transport.initialize();
+        if(req.images?.length && !caps?.agentCapabilities?.promptCapabilities?.image) throw Error("当前 AGY 不支持图片输入");
         await transport.authenticate("oauth-personal");
 
         if (req.resumeSessionId) {
@@ -216,7 +217,7 @@ export class AgyAcpAdapter implements ExecutorAdapter {
         const prompt = req.permLevel === "read_only"
           ? "你是本轮已派发的只读执行者，请自行回答，不要再派发子代理。\n" + req.prompt + "\n请在最后一条消息用单独一行 [FINAL] 标记最终答复，直接回答原问题并附证据和限制。报告正文请在回复内交付，勿只给私有路径。"
           : req.prompt;
-        const promptRes = await transport.prompt(activeSessionId!, prompt, req.timeoutMs ?? 180_000);
+        const promptRes = await transport.prompt(activeSessionId!, prompt, req.timeoutMs ?? 180_000,req.images);
         const upstreamReason = String(promptRes?.stopReason ?? "unknown");
         const stopReason = transport.cancelSent ? "cancelled" : rateLimited ? "rate_limited"
           : upstreamReason === "end_turn" ? "completed" : "failed";

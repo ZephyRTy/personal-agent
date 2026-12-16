@@ -280,8 +280,8 @@ export class AcpTransport {
     return this.request("session/set_mode", { sessionId, modeId });
   }
 
-  prompt(sessionId: string, text: string, timeoutMs = 180_000): Promise<any> {
-    return this.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }, timeoutMs);
+  prompt(sessionId: string, text: string, timeoutMs = 180_000,images:import("@personal-agent/shared").Attachment[] = []): Promise<any> {
+    return this.request("session/prompt", { sessionId, prompt: [{ type: "text", text },...images.map(f=>({type:"image",mimeType:f.mime,data:f.data}))] }, timeoutMs);
   }
 
   cancel(sessionId: string): void {

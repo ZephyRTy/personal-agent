@@ -1,3 +1,5 @@
+import {checkFiles,combine,withFiles} from "./attachments.ts";
+import type { Attachment } from "@personal-agent/shared";
 import * as direct from "./direct.ts";
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
@@ -893,6 +895,7 @@ export class TaskRuntimeEngine {
     approvalPolicy?: ApprovalPolicy;
     expectedBranch?: string;
     deliveryMode?: "isolated"|"direct";
+    attachments?:Attachment[];
     autoStart?: boolean;
   }): Promise<{ deduplicated: boolean; task: Task; run: Run | null }> {
     const project = input.projectId ? this.store.getProject(input.projectId) : null;
@@ -905,6 +908,15 @@ export class TaskRuntimeEngine {
       isGitRepo: Boolean(project?.isGitRepo),
     });
 
+    checkFiles(input.attachments??[],executorId);
+    if(input.attachments?.length){
+      const cfg=this.store.getExecutorConfig(executorId);
+      if(!this.registry.get(executorId)||!cfg?.enabled) throw Error("执行器不可用，请选择可用的 AGY 或 Codex");
+      const catalog=cfg.config?.modelCatalog as ExecutorModelCatalog|undefined;
+      const selected=input.modelId??(project?.defaultExecutorId===executorId?project.defaultModel:null)??cfg.defaultModel;
+      if(input.attachments.some(f=>f.mime!=="text/plain")&&catalog?.models.find(m=>selected?m.id===selected:m.isDefault)?.acceptsImages===false)
+        throw Error("所选模型不支持图片，请切换支持视觉输入的模型");
+    }
     const useDirect = permLevel==="worktree_write" && (input.deliveryMode ?? project?.defaultDeliveryMode)==="direct";
     if (useDirect && (!project?.directAuthorized || !project.isGitRepo || !["agy-acp","codex-exec"].includes(executorId)))
       throw Error("直接开发需要项目明确授权并使用 AGY 或 Codex");
@@ -912,6 +924,7 @@ export class TaskRuntimeEngine {
     if (binding && input.expectedBranch!==undefined && binding.branch!==input.expectedBranch)
       throw Error("预览后分支发生变化，请刷新后重试");
     const created = this.store.createTaskWithEvent({
+      attachments:input.attachments,
       direct: binding,
       dispatchContext: input.dispatchContext,
       idempotencyKey: input.idempotencyKey,
@@ -1001,6 +1014,8 @@ export class TaskRuntimeEngine {
       executorId: string;
       modelId?: string | null;
       reasoningEffort?: string | null;
+      attachments?:Attachment[];
+      fileQueueIds?:string[];
       prompt: string;
       resumeSessionId?: string | null;
       permLevelOverride?: PermissionLevel;
@@ -1121,7 +1136,14 @@ export class TaskRuntimeEngine {
       isGitRepo: Boolean(project?.isGitRepo),
     });
 
+    const files=combine(this.store.taskFiles(taskId,opts.fileQueueIds),opts.attachments??[]);
+    checkFiles(files,adapter.id);
+    const images=files.filter(f=>f.mime!=="text/plain");
+    const model=savedCatalog.find(m=>m.id===resolvedWire.wireModelId||m.efforts.some(e=>e.wireModelId===resolvedWire.wireModelId));
+    if(images.length && model?.acceptsImages===false) throw Error("所选模型不支持图片，请切换支持视觉输入的模型");
+    const prompt=withFiles(opts.prompt,files);
     const started = this.store.startRun(taskId, {
+      attachments:opts.attachments,
       executorId: adapter.id,
       modelId: resolvedWire.wireModelId,
       reasoningEffort: resolvedWire.wireEffort ?? (adapter.id === "agy-acp" ? requestedEffort : null),
@@ -1164,7 +1186,8 @@ export class TaskRuntimeEngine {
         runId: run.id,
         cwd,
         directProposal: isDirect,
-        prompt: isDirect ? opts.prompt+direct.editProtocol : opts.prompt,
+        images,
+        prompt: isDirect ? prompt+direct.editProtocol : prompt,
         modelId: resolvedWire.wireModelId,
         reasoningEffort: resolvedWire.wireEffort,
         permLevel: isDirect ? "read_only" : effectivePermLevel,
@@ -1697,6 +1720,10 @@ export class TaskRuntimeEngine {
       throw new Error("该任务已归档或已取消，无法直接追加执行；请在超级助理中基于当前分支发起新任务。");
     }
 
+    if(opts.attachments?.length) {
+      const target=opts.executorId ?? detectExecutorDirective(opts.text) ?? this.store.listRunsByTask(taskId)[0]?.executorId;
+      checkFiles(combine(this.store.taskFiles(taskId,"all"),opts.attachments),target);
+    }
     const inferredReadOnly = detectReadOnlyConstraint(opts.text);
     const executorId = opts.executorId ?? detectExecutorDirective(opts.text);
     const effectivePermOverride = opts.permLevelOverride ?? (inferredReadOnly ? "read_only" : undefined);
@@ -1728,6 +1755,7 @@ export class TaskRuntimeEngine {
 
     if (shouldQueue) {
       this.store.enqueueSupplement({
+        attachments:opts.attachments,
         taskId,
         text: opts.text,
         executorId,
@@ -1750,6 +1778,7 @@ export class TaskRuntimeEngine {
     // WP-03 (B5): If `queue` mode on a non-paused idle task still has pending items, drain them together without superseding!
     if (opts.mode === "queue" && existingPending.length > 0) {
       this.store.enqueueSupplement({
+        attachments:opts.attachments,
         taskId,
         text: opts.text,
         executorId,
@@ -1775,6 +1804,7 @@ export class TaskRuntimeEngine {
       executorId,
       modelId: opts.modelId,
       reasoningEffort: opts.reasoningEffort,
+      attachments:opts.attachments,
       additionalInstruction: opts.text,
       permLevelOverride: effectivePermOverride,
       approvalPolicy: opts.approvalPolicy,
@@ -1799,6 +1829,7 @@ export class TaskRuntimeEngine {
       executorId?: string;
       modelId?: string | null;
       reasoningEffort?: string | null;
+      attachments?:Attachment[];
       additionalInstruction?: string;
       permLevelOverride?: PermissionLevel;
       approvalPolicy?: ApprovalPolicy;
@@ -1895,6 +1926,7 @@ export class TaskRuntimeEngine {
       const preProject = task.projectId ? this.store.getProject(task.projectId) : null;
       const preTargetExecutorId =
         opts.executorId ?? preLast?.executorId ?? prePrevRun?.executorId ?? preProject?.defaultExecutorId ?? "agy-acp";
+      checkFiles(combine(this.store.taskFiles(taskId,prePending.map(p=>p.id)),opts.attachments??[]),preTargetExecutorId);
       const preAdapter = this.registry.get(preTargetExecutorId);
       if (!preAdapter) {
         throw new Error(`Unknown executor: ${preTargetExecutorId}`);
@@ -2014,6 +2046,8 @@ export class TaskRuntimeEngine {
       }
 
       const run = await this.dispatchRun(taskId, {
+        fileQueueIds: pendingIdsToConsume,
+        attachments:opts.attachments,
         executorId: targetExecutorId,
         modelId: resolvedModelOverride,
         reasoningEffort: resolvedEffortOverride,

@@ -61,6 +61,7 @@ export interface TaskDetailPayload {
   queuedSupplements?: QueuedSupplementItem[];
   undelivered?: UndeliveredSummary;
   recoveryInfo?: TaskRecoveryInfo;
+  attachments?:import("@personal-agent/shared").Attachment[];
   directChanges?: {edits:{path:string;before:string|null;after:string}[];interrupted:boolean;verification?:string};
   taskAllowPatterns?: string[];
   snapshotStale?: boolean;

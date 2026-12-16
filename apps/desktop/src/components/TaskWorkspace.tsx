@@ -1,3 +1,4 @@
+import {FileStrip,useFiles} from "./Attachments.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   detectExecutorDirective,
@@ -310,9 +311,10 @@ export function TaskWorkspace({
       .filter((x): x is { seq: number; time: string; label: string } => Boolean(x.label));
   }, [events]);
 
+  const uploads=useFiles(task.id,sending);
   const handleSendSupplement = async () => {
-    const trimmed = draft.trim();
-    if (!trimmed || sending || dispatchBlocked) return;
+    const trimmed = draft.trim() || (uploads.files.length ? "请只读分析所附文件并描述主要内容。" : "");
+    if (!trimmed || uploads.loading || sending || dispatchBlocked) return;
     const effectiveMode = isRunning ? appendMode : "interrupt";
     // Optimistically clear draft and append bubble into the thread immediately
     onChangeDraft("");
@@ -324,6 +326,7 @@ export function TaskWorkspace({
     setNotice(null);
     try {
       const out = await client.appendTask(task.id, {
+        attachments:uploads.files.length?uploads.files:undefined,
         text: trimmed,
         mode: effectiveMode,
         executorId: selectedExecutor || undefined,
@@ -332,6 +335,7 @@ export function TaskWorkspace({
         permLevelOverride: readOnlyFollowUp ? "read_only" : undefined,
         addAsConstraint: readOnlyFollowUp,
       });
+      uploads.reset();
       if (out.queued) {
         setNotice({ tone: "sage", text: "已排入下一轮，当前步骤完成后会自动按你的补充继续推进。" });
       } else if ((out.supersededQueuedCount ?? 0) > 0) {
@@ -808,6 +812,7 @@ export function TaskWorkspace({
         <div className="reading-column">
           {/* Notion-style clean Document Header */}
           <header className="doc-header">
+            <FileStrip files={detail.attachments}/>
             <div className="doc-title-row">
               <h1 className="doc-title">{task.title}</h1>
             </div>
@@ -1473,7 +1478,8 @@ export function TaskWorkspace({
 
       {/* Subagent-Level Append / Supplement Composer */}
       <footer className="composer-dock">
-        <div className="composer-box">
+        <div className="composer-box" {...uploads.handlers}>
+          {uploads.strip}
           {isRunning && appendMode === "interrupt" && queuedSupplements.length > 0 && (
             <div className="composer-context-bar" style={{ background: "var(--amber-bg)", borderColor: "var(--amber-border)", color: "var(--amber)" }}>
               <span>
@@ -1555,6 +1561,7 @@ export function TaskWorkspace({
             </div>
 
             <div className="composer-tools">
+              {uploads.button}
               <ModelPickerPopover
                 executors={executors}
                 executorId={activeExecutorId}
@@ -1571,7 +1578,7 @@ export function TaskWorkspace({
                 type="button"
                 className="send-circle-btn"
                 aria-label="发送补充"
-                disabled={dispatchBlocked || sending || !draft.trim()}
+                disabled={dispatchBlocked || sending || uploads.loading || (!draft.trim() && !uploads.files.length)}
                 onClick={() => void handleSendSupplement()}
               >
                 <ArrowUp size={16} aria-hidden="true" />

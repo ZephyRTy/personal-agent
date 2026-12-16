@@ -152,6 +152,15 @@ CREATE TABLE IF NOT EXISTS assistant_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_messages_project ON assistant_messages(project_id, created_at ASC);
 
+CREATE TABLE IF NOT EXISTS task_files (
+ task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ source TEXT NOT NULL,
+ digest TEXT NOT NULL,
+ filename TEXT NOT NULL,
+ mime TEXT NOT NULL,
+ data TEXT NOT NULL,
+ PRIMARY KEY(task_id,source,digest)
+);
 CREATE TABLE IF NOT EXISTS queued_supplements (
   id                  TEXT PRIMARY KEY,
   task_id             TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -196,6 +205,7 @@ export class HarnessDatabase {
       }
     };
     ensureColumn("review_snapshots", "index_tree_hash", "TEXT");
+    ensureColumn("assistant_messages","file_names","TEXT");
     ensureColumn("projects", "default_model", "TEXT");
     ensureColumn("projects", "default_effort", "TEXT");
     ensureColumn("projects", "default_approval_policy", "TEXT NOT NULL DEFAULT 'on_request'");

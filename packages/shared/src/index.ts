@@ -7,3 +7,4 @@ export * from "./executor-intent.ts";
 export * from "./model-routing.ts";
 export * from "./approval-policy.ts";
 export * from "./model-catalog.ts";
+export * from "./attachments.ts";

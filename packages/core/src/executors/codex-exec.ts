@@ -200,6 +200,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
 
   async startRun(req: ExecutorRunRequest): Promise<ExecutorRunHandle> {
     if (this.transportMode === "exec") {
+      if(req.images?.length) throw Error("Codex 旧执行模式不支持图片");
       return this.startLegacyExecRun(req);
     }
     return this.startAppServerRun(req);
@@ -559,7 +560,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
 
         const turnParams: Record<string, unknown> = {
           threadId: activeThreadId,
-          input: [{ type: "text", text: req.prompt, text_elements: [] }],
+          input: [{ type: "text", text: req.prompt, text_elements: [] },...(req.images??[]).map(f=>({type:"image",url:"data:"+f.mime+";base64,"+f.data}))],
           cwd: req.cwd,
           approvalPolicy,
         };

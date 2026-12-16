@@ -79,7 +79,10 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
+  let size=0;
   for await (const chunk of req) {
+    size+=Buffer.byteLength(chunk);
+    if(size>12*1024*1024) throw Error("请求过大，附件合计最多 8 MB");
     chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
@@ -479,6 +482,7 @@ export class CoreDaemonServer {
             projectId: scopePid,
             scopeLabel: body.scopeLabel ?? (body.projectId ? "当前项目" : "全部项目"),
             inputText: body.text,
+            fileNames:body.attachments?.map(f=>f.name),
             result,
           });
         }
@@ -540,6 +544,7 @@ export class CoreDaemonServer {
           undelivered: this.runtime.inspectTaskUndelivered(task.id),
           recoveryInfo: this.runtime.getTaskRecoveryInfo(task.id),
           taskAllowPatterns: this.runtime.getTaskAllowPatterns(task.id),
+          attachments: this.runtime.store.taskFiles(task.id,"all"),
           directChanges: this.runtime.directChanges(task.id),
           snapshotStale: this.runtime.isLatestSnapshotStale(task.id),
         });

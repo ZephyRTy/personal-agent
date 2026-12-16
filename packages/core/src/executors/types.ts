@@ -39,6 +39,7 @@ export interface ExecutorRunRequest {
   approvalPolicy?: ApprovalPolicy;
   resumeSessionId?: string | null;
   logFilePath: string;
+  images?:import("@personal-agent/shared").Attachment[];
   directProposal?: boolean;
   timeoutMs?: number;
   onStream: (event: StreamEvent) => void;

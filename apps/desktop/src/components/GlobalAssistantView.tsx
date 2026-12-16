@@ -1,3 +1,4 @@
+import {FileStrip,useFiles} from "./Attachments.tsx";
 import { useEffect, useRef, useState } from "react";
 import { ContextPreview } from "./ContextPreview.tsx";
 import type { ContextSelection, ApprovalPolicy, CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
@@ -23,6 +24,8 @@ import { MarkdownContent } from "./MarkdownContent.tsx";
 import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
 
 export interface GlobalFeedEntry {
+  fileNames?:string[];
+  attachments?:import("@personal-agent/shared").Attachment[];
   id: string;
   inputText: string;
   scopeLabel: string;
@@ -74,6 +77,7 @@ interface GlobalAssistantViewProps {
   onCancelPreview: (key:string) => Promise<boolean>;
   onStopAssistant: (key: string) => Promise<boolean>;
   onSubmitAssistant: (payload: {
+    attachments?:import("@personal-agent/shared").Attachment[];
     text: string;
     projectId?: string;
     executorId?: string;
@@ -180,14 +184,16 @@ export function GlobalAssistantView({
     approvalPolicy ||
     (effectiveScope === "project" && activeProject ? activeProject.defaultApprovalPolicy : "on_request");
 
+  const uploads=useFiles(JSON.stringify([effectiveScope,activeProject?.id,attachedTask?.id]),sending||!!pendingKey);
   const handleSend = async () => {
-    const trimmed = draft.trim();
-    if (!trimmed || sending || pendingKey) return;
+    const trimmed = draft.trim() || (uploads.files.length ? "请只读分析所附文件并描述主要内容。" : "");
+    if (!trimmed || uploads.loading || sending || pendingKey) return;
     onChangeDraft("");
     setSending(true);
     setError(null);
     try {
       await onSubmitAssistant({
+        attachments:uploads.files.length?uploads.files:undefined,
         text: trimmed,
         projectId: effectiveScope === "project" && activeProject ? activeProject.id : undefined,
         taskId: attachedTask?.id,
@@ -200,6 +206,7 @@ export function GlobalAssistantView({
         approvalPolicy: approvalPolicy || undefined,
         scopeLabel,
       });
+      uploads.reset();
       setOverride(undefined);
     } catch (err: any) {
       setError(err?.message ?? String(err));
@@ -368,6 +375,9 @@ export function GlobalAssistantView({
                         {entry.requestMeta?.permLevel === "read_only" ? " · 仅分析不改代码" : ""}
                       </div>
                       {entry.inputText}
+                      <FileStrip files={entry.attachments}/>
+                      {!entry.attachments && !!entry.fileNames?.length && (r?.action==="task_created"||r?.action==="task_appended") &&
+                        <button type="button" className="btn btn-ghost" onClick={()=>onOpenTask(r.action==="task_created"?r.task.id:r.taskId)}>查看附件 · {entry.fileNames.join("、")}</button>}
                     </div>
                   </div>
 
@@ -621,7 +631,8 @@ export function GlobalAssistantView({
       </div>
 
       <footer className="composer-dock">
-        <div className="composer-box">
+        <div className="composer-box" {...uploads.handlers}>
+          {uploads.strip}
           {attachedTask && (
             <div className="composer-context-bar">
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minInlineSize: 0 }}>
@@ -730,6 +741,7 @@ export function GlobalAssistantView({
             </div>
 
             <div className="composer-tools">
+              {uploads.button}
               <ModelPickerPopover
                 executors={executors}
                 allowAuto
@@ -743,7 +755,7 @@ export function GlobalAssistantView({
                 type="button"
                 className="send-circle-btn"
                 aria-label={pendingKey ? "停止生成" : "发送"}
-                disabled={!pendingKey && (sending || !draft.trim())}
+                disabled={!pendingKey && (sending || uploads.loading || (!draft.trim() && !uploads.files.length))}
                 onClick={() => pendingKey ? void stop() : void handleSend()}
               >
                 {pendingKey ? "■" : <ArrowUp size={16} aria-hidden="true" />}
