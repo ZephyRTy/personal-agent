@@ -968,6 +968,7 @@ export class HarnessStore {
       idempotencyKey?: string | null;
       requestFingerprint?: string | null;
       epoch?: number;
+      resumeAttempt?:boolean;
       claims?: string[];
       cwd?: string | null;
       permLevel?: PermissionLevel | null;
@@ -1052,6 +1053,7 @@ export class HarnessStore {
           leaseVersion: nextLease,
           requirementVersion: control.requirements,
           supplementIds: input.claims ?? [],
+          ...(input.resumeAttempt?{resumeAttempt:true}:{}),
           ...(input.requestFingerprint ? { requestFingerprint: input.requestFingerprint } : {}),
         },
       });

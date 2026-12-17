@@ -154,6 +154,7 @@ export function createDraftStream(
   file: string,
   runId: string,
   canSave: () => boolean = () => true,
+  inspectTarget?: (path:string)=>void,
 ) {
   const state = loadJournal(file);
   let view: ReturnType<typeof openDraftView> | undefined;
@@ -203,6 +204,7 @@ export function createDraftStream(
         )
           continue;
         if (!checked.has(draft.change.path)) {
+          inspectTarget?.(draft.change.path);
           safe(current.base.root, draft.change.path);
           checked.add(draft.change.path);
         }
@@ -325,7 +327,7 @@ function write(
 export function deliver(file: string, raw: string) {
   return deliverWithEvidence(file, raw).summary;
 }
-export function deliverWithEvidence(file: string, raw: string, runId?: string, preview = false) {
+export function deliverWithEvidence(file: string, raw: string, runId?: string, preview = false, checkPaths?: (paths:string[])=>void) {
   const state = loadJournal(file);
   check(state);
   if (raw.length > 2_000_000) throw Error("变更过大，请拆分任务");
@@ -378,6 +380,7 @@ export function deliverWithEvidence(file: string, raw: string, runId?: string, p
   }
   if (!result.summary.trim() || result.files.length > 64)
     throw Error("交付说明为空或文件过多");
+  checkPaths?.(result.files.map(f=>f.path));
   const seen = new Set<string>();
   const edits: Edit[] = [];
   for (const { path, content } of result.files) {

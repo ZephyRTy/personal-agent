@@ -186,7 +186,8 @@ export function GlobalAssistantView({
   const uploads=useFiles(JSON.stringify([effectiveScope,activeProject?.id,attachedTask?.id]),sending||!!pendingKey);
   const options = snapshotOptions(runDefaults, runOverrides);
   const [split, setSplit] = useState(false);
-  useEffect(() => setSplit(false), [effectiveScope, activeProject?.id, attachedTask?.id]);
+  const [targets,setTargets] = useState("");
+  useEffect(() => { setSplit(false); setTargets("") }, [effectiveScope, activeProject?.id, attachedTask?.id]);
   const canSplit = !attachedTask && !uploads.files.length && /^---[ \t]*\r?$/m.test(draft);
   const latestDraft = useRef(draft);
   latestDraft.current = draft;
@@ -202,6 +203,7 @@ export function GlobalAssistantView({
     scrollToBottom();
     try {
       const payload = {
+        targetPaths: !attachedTask && targets.trim() ? targets.split("\n").map(v=>v.trim()).filter(Boolean) : undefined,
         attachments: uploads.files.length ? uploads.files : undefined,
         projectId: effectiveScope === "project" && activeProject ? activeProject.id : undefined,
         taskId: attachedTask?.id,
@@ -229,6 +231,7 @@ export function GlobalAssistantView({
       }
       onRunOverrides({});
       setSplit(false);
+      setTargets("");
       setBase(undefined);
       uploads.reset();
       setOverride(undefined);
@@ -477,6 +480,12 @@ export function GlobalAssistantView({
             <button type="button" className="btn btn-ghost" disabled={!Object.keys(runOverrides).length}
               onClick={() => onRunOverrides({})}>恢复默认</button>
             <p>仅影响新任务。对话和补充已有任务不会更改任务配置。</p>
+            {!attachedTask&&<details>
+              <summary>预检目标文件（可选）{targets.trim()?" · 已指定":""}</summary>
+              <textarea aria-label="预检目标文件" rows={2} value={targets} onChange={e=>setTargets(e.target.value)}
+                placeholder="每行一个项目相对文件路径，最多 64 项" />
+              <p>仅检查已声明路径。分段时每个新任务共用此列表，不会创建目录。</p>
+            </details>}
             {!canSplit && !attachedTask && !uploads.files.length &&
               <p>多项需求可用独占一行的 --- 分隔，再勾选分段发送。</p>}
             {canSplit && <label>
@@ -710,12 +719,17 @@ export function GlobalAssistantView({
                               ...entry.requestMeta, text: entry.inputText, attachments: entry.attachments,
                               scopeLabel: entry.scopeLabel, previewKey: entry.id,
                             });
-                            if (!sent || latestDraft.current !== draft) return;
+                            if (!sent) return;
+                            if (latestDraft.current !== draft) {
+                              setError("重试已成功。草稿在等待期间有修改，已保留，请删除已受理的内容后再发送。");
+                              return;
+                            }
                             if (split && draft.startsWith(entry.inputText + partSeparator)) {
                               onChangeDraft(draft.slice(entry.inputText.length + partSeparator.length));
                             } else if (draft === entry.inputText) {
                               onChangeDraft("");
                               onRunOverrides({});
+                              setTargets("");
                               uploads.reset();
                             }
                           }}>原样重试</button>

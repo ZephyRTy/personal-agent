@@ -160,7 +160,7 @@ function normalizeDecision(obj: Record<string, unknown>, providerLabel: string):
   };
 }
 
-function buildUserContextPayload(ctx: AssistantBrainContext, activeModelDesc: string): string {
+export function buildUserContextPayload(ctx: AssistantBrainContext, activeModelDesc: string): string {
   const payload = {
     routingConstraint: ctx.replyOnly ? '只能返回 direct_reply。基于对话直接回答，不能访问文件、操作任务或声称已执行。合并同一主题连续补充的问题，保留原约束，引用不明确时仅询问缺失信息。' : undefined,
     activeBrainModel: activeModelDesc,
@@ -173,13 +173,13 @@ function buildUserContextPayload(ctx: AssistantBrainContext, activeModelDesc: st
       title: t.title,
       status: t.status,
       permLevel: t.permLevel,
-      goal: t.goal.slice(0, 160),
-      constraints: t.constraints.slice(0, 5),
+      goal: t.title===t.goal ? undefined : t.goal.slice(0, 160),
+      constraints: [...new Set(t.constraints)],
     })),
     recentConversation: ctx.recentTurns.slice(ctx.replyOnly ? -16 : -8),
     userMessage: ctx.userText,
   };
-  return `当前工作台上下文：\n${JSON.stringify(payload, null, 2)}\n\n请只返回一个严格符合 Schema 的 JSON 对象。`;
+  return `当前工作台上下文：\n${JSON.stringify(payload)}\n\n请只返回一个严格符合 Schema 的 JSON 对象。`;
 }
 
 /**

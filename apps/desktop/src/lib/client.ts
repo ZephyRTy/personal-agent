@@ -54,13 +54,46 @@ function displayTask(task: Task, delivery = task.latestResult?.delivery): Task {
 export interface BasePreview {
   branch:string;head:string;ref:string;digest:string;base:string;files:string[];status:string[];excluded:string[];
 }
+export interface BatchReport {
+  batch: string;
+  accepted: number;
+  first: number;
+  pending: number;
+  known: number;
+  unknown: number;
+  average: number | null;
+  items: {
+    ticket: string;
+    ids: string[];
+    tokens: number;
+    known: number;
+    unknown: number;
+    roles: Record<string, number>;
+    manual: number;
+    resumes: number;
+    first: boolean;
+    accepted: boolean;
+    pending: boolean;
+  }[];
+}
 export interface ReviewReport {
-  checklist: {items: {assertion: string; source: string; manual: boolean}[]};
-  review: {findings: {item: number; result: string; reason: string}[]; suggestions: string[]};
+  evidence?: {
+    checks: string;
+    omitted: number;
+    changes: { path: string; excerpt?: string; omitted: boolean }[];
+    runs: { seq: number; command: string; status: string; observations?: string }[];
+  };
+  checklist: { items: { assertion: string; source: string; manual: boolean }[] };
+  review: { findings: { item: number; result: string; reason: string }[]; suggestions: string[] };
   requirementVersion: number;
   evidenceDigest: string;
 }
 export interface TaskDetailPayload {
+  bootTag?:import("@personal-agent/shared").BootTag
+  requirementVersion?:number
+  plan?:{version:number;items:{source:string;assertion:string;setup?:string;action?:string;evidence?:string;manual:boolean;risk?:boolean}[]}
+  repair?:{files?:string[];state:string;first:string;command:string;diagnostic:string}
+  preflight?:{ok:boolean;at:string;phase:string;targets:string[];checks:{name:string;ok:boolean;reason:string}[]}
   independentReview?: {stale:boolean; report?:ReviewReport};
   idlePrompt?: { id: string; runId: string } | null;
   task: Task;
@@ -393,6 +426,9 @@ export class HarnessApiClient {
   }
   reconcile(id:string,item:string,requeue:boolean) {
     return this.request("POST",`/api/tasks/${id}/receipt`,{item,requeue});
+  }
+  quality(id:string,body:unknown){
+    return this.request<Partial<BatchReport>&{state?:string}>("POST",`/api/tasks/${id}/quality`,body)
   }
   reviewDelivery(id:string) {
     return this.request<ReviewReport>("POST",`/api/tasks/${id}/shadow-review`);

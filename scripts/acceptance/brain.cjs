@@ -14,7 +14,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line", line 
   if (method === "session/new") return send({id,result:{sessionId:"fixture"}});
   if (method !== "session/prompt") return send({id,result:{}});
   const text = params.prompt[0].text;
-  if (text.includes('"userMessage": "等待中止')) return;
+  if (/"userMessage"\s*:\s*"等待中止/.test(text)) return;
   if (params.prompt.some(p=>p.type==="image")) {
     if (!params.prompt.some(p=>p.mimeType==="image/png" && p.data.startsWith("iVBOR"))) process.exit(8);
     send({method:"session/update",params:{sessionId:"fixture",update:{

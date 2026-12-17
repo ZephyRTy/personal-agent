@@ -1,5 +1,5 @@
 import {metering} from "../runtime/cost.ts";
-import {shadowReview} from "./acceptance.ts";
+import {shadowReview,makePlan} from "./acceptance.ts";
 import {progressQuery} from "../runtime/supervision.ts";
 import {
   CONTEXT_LIMIT,
@@ -151,6 +151,10 @@ export function deriveReadableTitle(raw: string): string {
   return singleLine.length > 42 ? `${singleLine.slice(0, 42)}…` : singleLine;
 }
 
+export function explicitDispatchRequest(text:string){
+  return /^(?:请|你|帮我|给我|麻烦|现在|直接|立即|先|再|新|重新|\s)*(?:派发|创建|新建|启动|派|调用)(?:一个|个|新的|新|子|多个|该|此|后台|开发|\s)*(?:任务|子代理)/.test(text)
+}
+
 function forbidsDispatch(text: string) {
   return /(?:不要|不需要|无需|别|禁止|不得|不允许|先不|暂不|不用)\s*(?:再|去|自动|帮我|给我|实际|直接|进行|继续)*\s*(?:派发|下发|分派|调度|(?:分配|创建|新建|启动|开启|调用|派|开|执行|运行|交给|使用).{0,10}(?:任务|子代理|子智能体|agent|codex|agy))|(?:仅|只)在(?:当前)?对话|(?:do not|don't|never)\s+(?:dispatch|delegate|spawn|create a task)/i.test(text);
 }
@@ -160,6 +164,7 @@ function computeCommandFingerprint(input: SubmitCommandInput): string {
   // WP-04 (C2): Include normalized constraints, controlAction, and disambiguationId so altered requests never reuse old receipts
   const normalizedConstraints = (input.constraints ?? []).map((c) => c.trim()).filter(Boolean);
   return JSON.stringify({
+    targetPaths: input.targetPaths,
     runOptions: input.runOptions && [input.runOptions.shadow, input.runOptions.kernel],
     attachments:input.attachments?.map(f=>[f.name,fileId(f)]),
     text: input.text.trim(),
@@ -216,6 +221,20 @@ export class CommandRouter {
         payload:{action:"context_preview",stage:"cancelled",count:shown.payload.count,reason:shown.payload.reason}});
     }
     return true;
+  }
+
+  planDelivery(id: string, extra: string) {
+    const brain = this.brain;
+    if (!brain?.consult) throw Error("未配置复核模型");
+    return makePlan(
+      this.runtime,
+      id,
+      (instruction, data, signal) =>
+        metering.run({ store: this.runtime.store, task: id, role: "验收规划" }, () =>
+          brain.consult!(instruction, data, this.getBrainPreference(), signal),
+        ),
+      extra,
+    );
   }
 
   reviewDelivery(id:string) {
@@ -500,7 +519,7 @@ export class CommandRouter {
     const explicitTaskId = input.taskId ?? anchors.taskAnchor;
     const directive = anchors.executorAnchor ?? detectExecutorDirective(anchors.cleanText);
     const explicitExecutorId = input.executorId ?? directive;
-    const explicitDispatch = !!directive || /(?:派发|创建|新建|启动|派|调用).{0,6}(?:任务|子代理)/.test(anchors.cleanText);
+    const explicitDispatch = !!directive || explicitDispatchRequest(anchors.cleanText);
 
     // R4: Strictly distinguish "global mode (no project specified)" vs "specified project does not exist (stale/removed)"
     let resolvedProject: Project | null = null;
@@ -537,6 +556,39 @@ export class CommandRouter {
     const reqEpoch = this.getScopeEpoch(scopeKey);
 
     const text = anchors.cleanText;
+    const acceptance = /^(?:请|现在|帮我|直接|你|开始|继续|\s)*验收\s*([a-z][\w]*-\d+[a-z]?)\s*[。！!]?$/i.exec(
+      text,
+    );
+    if (
+      acceptance &&
+      input.source === "assistant" &&
+      !explicitTaskId &&
+      !input.controlAction &&
+      !input.forceNewTask &&
+      !input.attachments?.length &&
+      !input.contextSelection &&
+      !input.referenceRunId &&
+      !input.parent
+    ) {
+      const code = acceptance[1];
+      const tasks = this.runtime.store
+        .listTasks(resolvedProject ? { projectId: resolvedProject.id } : undefined)
+        .filter((t) => new RegExp("(^|[^a-z0-9_-])" + code + "(?![a-z0-9_-])", "i").test(t.title));
+      const reply = tasks.length
+        ? "请打开对应任务，在交付检查中核对验收证据。\n" +
+          tasks.map((t) => t.title + " · " + this.runtime.checkSummary(t)).join("\n")
+        : "未找到 " + code + "，请核对工单号或切换项目。";
+      const res: CommandRouteResult = {
+        action: "direct_reply",
+        reply,
+        executorId: "router",
+        deduplicated: false,
+        evidence: tasks.map((t) => ({ taskId: t.id, title: t.title, seq: this.runtime.progress(t).seq })),
+      };
+      this.recordRouteDecisionEvent(input, res, { extraPayload: { reason: "acceptance_lookup" } });
+      this.recordTurn(scopeKey, reqEpoch, text, reply);
+      return res;
+    }
     if(input.parent){
       if(!input.forceNewTask || explicitTaskId || forbidsDispatch(input.text) || input.constraints?.some(forbidsDispatch) || input.controlAction || detectControlIntent(text))
         throw Error("后续任务请单独发送明确的新需求");
@@ -1318,6 +1370,7 @@ export class CommandRouter {
     this.thinking.delete(input.idempotencyKey);
     if (dispatchContext && this.getScopeEpoch(scopeKey) !== reqEpoch) throw new Error("引用来源已失效。");
     const created = await this.runtime.createAndStartTask({
+      targetPaths: input.targetPaths,
       runOptions: input.runOptions,
       idempotencyKey: input.idempotencyKey,
       requestFingerprint: computeCommandFingerprint(input),

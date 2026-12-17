@@ -17,6 +17,7 @@ export const RunOptionsSchema = z.object({
 export type RunOptions = z.infer<typeof RunOptionsSchema>;
 
 export const SubmitCommandInputSchema = z.object({
+  targetPaths: z.array(z.string().min(1).max(512)).max(64).optional(),
   runOptions: RunOptionsSchema.optional(),
   attachments: AttachmentsSchema.optional(),
   baseline:z.object({ref:z.string().min(1).max(256),digest:z.string().length(64)}).optional(),
@@ -251,3 +252,6 @@ export const WsServerMessageSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;
+
+export const BootTagSchema=z.object({batch:z.string().trim().min(1).max(64),ticket:z.string().trim().min(1).max(64),manual:z.number().int().min(0).max(10000)})
+export type BootTag=z.infer<typeof BootTagSchema>

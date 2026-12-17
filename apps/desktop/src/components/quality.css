@@ -1,0 +1,60 @@
+.quality-panel {
+  margin: 8px 0;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.quality-panel summary {
+  cursor: pointer;
+  color: var(--ink-secondary);
+  padding: 4px 0;
+}
+.quality-panel fieldset {
+  display: grid;
+  justify-items: start;
+  grid-template-columns: minmax(0, 1fr);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  gap: 6px;
+  padding: 12px 16px;
+  min-width: 0;
+}
+.quality-panel strong:not(:first-child) {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  margin-top: 6px;
+  width: 100%;
+}
+.quality-panel small {
+  display: block;
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+.quality-panel input:not([type="checkbox"]) {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px;
+  background: transparent;
+  color: inherit;
+  max-width: 100%;
+}
+.quality-panel input[type="number"] {
+  width: 65px;
+}
+.quality-panel .qa-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.quality-panel .qa-warning {
+  color: var(--rose, #ac3434);
+}
+.quality-panel pre {
+  white-space: pre-wrap;
+  max-height: 190px;
+  overflow: auto;
+}
+.quality-panel details {
+  max-width: 100%;
+}

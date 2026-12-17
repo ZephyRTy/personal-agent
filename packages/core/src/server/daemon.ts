@@ -1,6 +1,9 @@
 import { currentReview } from "../router/acceptance.ts";
 import {preview} from "../worktree/baseline.ts";
 import { readProjectWorkspaceDiff } from "../worktree/workspace-diff.ts";
+import {BootTagSchema} from "@personal-agent/shared"
+import {batchReport,preflight} from "../runtime/quality.ts"
+import {appendManualCheck,type Plan} from "../router/acceptance.ts"
 import {costReport,setBudget} from "../runtime/cost.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -607,6 +610,11 @@ export class CoreDaemonServer {
         }
         sendJson(res, 200, {
           task:{...task,progress:this.runtime.progress(task)},
+          preflight:this.runtime.store.meta(task.id,"preflight"),
+          bootTag:this.runtime.store.meta(task.id,"bootTag"),
+          plan:this.runtime.store.meta<Plan>(task.id,"qaPlan"),
+          requirementVersion:this.runtime.store.coordination(task.id).requirements,
+          repair:publicRepair(this.runtime.store.meta(task.id,"repair")),
           independentReview: currentReview(this.runtime, task.id),
           runs: this.runtime.dialogueRuns(task.id),
           idlePrompt: this.runtime.getIdlePrompt(task.id),
@@ -641,10 +649,40 @@ export class CoreDaemonServer {
       }
 
       const taskAction = path.match(
-        /^\/api\/tasks\/([^/]+)\/(baseline|accept-round|restore|budget|idle-decision|discard-drafts|undo-direct|pause|resume|cancel|handoff|append|snapshot|verify|apply|merge|complete|discard|open-ide|terminal-exec|recheck-stop)$/
+        /^\/api\/tasks\/([^/]+)\/(quality|baseline|accept-round|restore|budget|idle-decision|discard-drafts|undo-direct|pause|resume|cancel|handoff|append|snapshot|verify|apply|merge|complete|discard|open-ide|terminal-exec|recheck-stop)$/
       );
       if (method === "POST" && taskAction) {
         const [, taskId, action] = taskAction;
+        if (action === "quality") {
+          const store = this.runtime.store;
+          if (!store.getTask(taskId)) throw Error("任务不存在");
+          const b = z
+            .discriminatedUnion("kind", [
+              z.object({ kind: z.literal("preflight") }),
+              z.object({ kind: z.literal("manual"), extra: z.string().trim().min(1).max(500) }),
+              z.object({ kind: z.literal("plan"), extra: z.string().max(500) }),
+              z.object({ kind: z.literal("repair"), confirm: z.literal(true) }),
+              z.object({ kind: z.literal("tag"), tag: BootTagSchema.nullable() }),
+              z.object({ kind: z.literal("batch") }),
+            ])
+            .parse(await readJsonBody(req));
+          if (b.kind === "tag") store.saveMeta(taskId, "bootTag", b.tag);
+          const tag = store.meta<z.infer<typeof BootTagSchema>>(taskId, "bootTag");
+          const result =
+            b.kind === "preflight"
+              ? preflight(store, taskId, "手动复查")
+              : b.kind === "manual"
+                ? appendManualCheck(this.runtime, taskId, b.extra)
+                : b.kind === "plan"
+                  ? await this.router.planDelivery(taskId, b.extra)
+                  : b.kind === "repair"
+                    ? await this.runtime.checkWithRepair(taskId)
+                    : tag
+                      ? batchReport(store, tag.batch)
+                      : {};
+          sendJson(res, 200, result);
+          return;
+        }
         if(action==="baseline"){
           const selection=z.union([z.literal("rollback"),z.object({ref:z.string(),digest:z.string().length(64)})]).parse(await readJsonBody(req));
           this.runtime.updateBaseline(taskId,selection);
@@ -848,4 +886,10 @@ export class CoreDaemonServer {
       this.httpServer = null;
     }
   }
+}
+
+function publicRepair(record?:Record<string,unknown>){
+ if(!record)return
+ const {command,first,diagnostic,files,state}=record
+ return {command,first,diagnostic,files,state}
 }

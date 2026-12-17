@@ -372,7 +372,7 @@ async function checkContext(project) {
   await card.getByRole("button", { name: "取消派发" }).click();
   if (!live) {
     const options = page.locator(".run-options");
-    await options.locator("summary").click();
+    await options.locator(":scope > summary").click();
     for (const label of ["影子监督", "TaskKernel 调度"]) {
       const toggle = options.getByRole("combobox", {name:label});
       check(await toggle.inputValue() === "default", "expected opt-in " + label);
@@ -380,7 +380,7 @@ async function checkContext(project) {
     }
     const shadow = options.getByRole("combobox", {name:"影子监督"});
     await shadow.selectOption("false");
-    check((await options.locator("summary").innerText()).includes("影子监督关 · TaskKernel 开"), "independent overrides");
+    check((await options.locator(":scope > summary").innerText()).includes("影子监督关 · TaskKernel 开"), "independent overrides");
     await shadow.selectOption("default");
     await shadow.selectOption("true");
     const keys = [];
@@ -398,7 +398,7 @@ async function checkContext(project) {
     await send(request);
     await page.getByText(/发送失败/).first().waitFor();
     check(await options.getByRole("combobox", {name:"TaskKernel 调度"}).inputValue() === "true", "override lost on error");
-    await options.locator("summary").click();
+    await options.locator(":scope > summary").click();
     await send(request);
     await card.waitFor();
     await page.unroute("**/api/commands", intercept);

@@ -7,7 +7,7 @@ import { createDraftStream, deliverWithEvidence, loadJournal } from "./direct.ts
 
 // The executor may stage and preflight, never apply. The active lease must still
 // return a terminal receipt and pass the normal stop, approval and disk guards.
-export async function deliveryChannel(file: string, runId: string, authorized: () => boolean, report?: (text: string) => void) {
+export async function deliveryChannel(file: string, runId: string, authorized: () => boolean, report?: (text: string) => void, inspectTarget?:(path:string)=>void) {
   const dir = mkdtempSync(join(tmpdir(), "sa-"));
   const socketPath = join(dir, "host.sock");
   const tool = join(dir, "check.cjs");
@@ -37,7 +37,7 @@ export async function deliveryChannel(file: string, runId: string, authorized: (
           socket.destroy();
           return;
         }
-        stream = createDraftStream(file, runId, authorized);
+        stream = createDraftStream(file, runId, authorized,inspectTarget);
         stream.push(raw + "\n");
         const result = deliverWithEvidence(file, raw, runId, true);
         if (!result.changed) throw Error("尚无有效修改");

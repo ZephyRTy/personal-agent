@@ -22,7 +22,8 @@
     "acceptance": "npm run build:desktop && node scripts/acceptance/run.mjs",
     "test:ui": "npm run acceptance -- --settings",
     "acceptance:live": "npm run acceptance -- --live",
-    "acceptance:all": "node docs/audit/m2-batch.mjs --acceptance"
+    "acceptance:all": "node docs/audit/m2-batch.mjs --acceptance",
+    "test:delivery": "npm run build:desktop && node evals/delivery/run.mjs && node evals/delivery/run.mjs panel"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

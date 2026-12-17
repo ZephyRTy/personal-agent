@@ -1,4 +1,5 @@
 import { mergeCodexMessages } from "../lib/codex-messages.ts";
+import { QualityPanel } from "./QualityPanel.tsx";
 import { ReviewResults } from "./ReviewResults.tsx";
 import { ShadowAdviceCard } from "./ShadowAdviceCard.tsx";
 import {BasePicker} from "./BasePicker.tsx";
@@ -134,7 +135,7 @@ export function TaskWorkspace({
 
   const [selectedExecutor, setSelectedExecutor] = useState<string>("");
   const [selectedModel, setSelectedModel] = useState<string>("");
-  const [selectedEffort, setSelectedEffort] = useState<string>(task.reasoningEffort ?? "");
+  const [effortChoice, setSelectedEffort] = useState<string>();
   const [reviewing,setReviewing]=useState(false);
   const [appendMode, setAppendMode] = useState<"interrupt" | "queue">("queue");
   const [sending, setSending] = useState(false);
@@ -246,7 +247,8 @@ export function TaskWorkspace({
     return ordered.length > 0 ? ordered.join(" → ") : friendlyExecutorName(initialExecutor ?? project?.defaultExecutorId);
   }, [runs, initialExecutor, project?.defaultExecutorId]);
 
-  const latestRun = runs[0] ?? null;
+  const latestRun = runs.find(r => r.id === task.activeRunId) ?? runs[0] ?? null;
+  const selectedEffort = effortChoice ?? latestRun?.reasoningEffort ?? task.reasoningEffort ?? "";
   const draftVersion = detail.directChanges?.draftVersion;
   const canClearDrafts = draftVersion && !isRunning && !isStopUnconfirmed && !task.activeRunId &&
     ["paused", "failed", "cancelled", "rate_limited"].includes(task.status);
@@ -1125,7 +1127,7 @@ export function TaskWorkspace({
                 <>
                   <span className="meta-sep">·</span>
                   <span>
-                    {latestRun.modelId}
+                    {task.activeRunId ? "当前轮" : "最近轮"} · {latestRun.modelId}
                     {latestRun.reasoningEffort ? ` (${friendlyEffortLabel(latestRun.reasoningEffort).split(" ")[0]})` : ""}
                   </span>
                 </>
@@ -1156,6 +1158,7 @@ export function TaskWorkspace({
               />
             )}
 
+            <QualityPanel detail={detail} client={client} refresh={onRefresh} open={onOpenTask}/>
             {detail.independentReview?.stale ? (
               <div className="delivery-bar amber">复核材料已变化或无法核实，请重新复核。</div>
             ) : detail.independentReview?.report && (
@@ -2058,6 +2061,7 @@ export function TaskWorkspace({
 
               <div className="composer-tools">
                 {uploads.button}
+                <span className="muted">{isRunning && appendMode==="interrupt"?"插话":"下一轮"}</span>
                 <ModelPickerPopover
                   executors={executors}
                   executorId={activeExecutorId}
