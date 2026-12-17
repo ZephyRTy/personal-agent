@@ -490,6 +490,11 @@ export class CodexExecAdapter implements ExecutorAdapter {
         if (item?.type === "agentMessage" && typeof item.text === "string") {
           if (item.phase === "commentary") {
             sawProgress = true;
+            if (deltaText && !deltaText.endsWith("\n\n")) {
+              const sep = deltaText.endsWith("\n") ? "\n" : "\n\n";
+              deltaText += sep;
+              req.onStream({ channel: "text", data: { text: sep } });
+            }
             req.onStream({ channel: "progress", data: { text: item.text } });
             return;
           }

@@ -1,8 +1,10 @@
 import { resolveModelEffort } from "@personal-agent/shared";
 import { useEffect, useRef, useState } from "react";
 import type { ExecutorConfig, ExecutorModelCatalog, ModelCatalogEntry } from "@personal-agent/shared";
-import { ChevronDown, RefreshCw, Sparkles } from "lucide-react";
+import { ChevronDown, RefreshCw, Settings, Sparkles } from "lucide-react";
 import { friendlyEffortLabel, friendlyExecutorName } from "../lib/labels.ts";
+
+export type BrainProviderPref = "auto" | "agy" | "direct-llm";
 
 interface ModelPickerPopoverProps {
   executors: ExecutorConfig[];
@@ -12,6 +14,10 @@ interface ModelPickerPopoverProps {
   reasoningEffort: string;
   onChange: (next: { executorId: string; modelId: string; reasoningEffort: string }) => void;
   onRefreshModels: (executorId: string) => Promise<void>;
+  brainProvider?: BrainProviderPref;
+  brainModelLabel?: string;
+  onChangeBrainProvider?: (next: BrainProviderPref) => Promise<void>;
+  onOpenSettings?: () => void;
 }
 
 function getCatalogModels(ex: ExecutorConfig | undefined): ModelCatalogEntry[] {
@@ -36,9 +42,14 @@ export function ModelPickerPopover({
   reasoningEffort,
   onChange,
   onRefreshModels,
+  brainProvider,
+  brainModelLabel,
+  onChangeBrainProvider,
+  onOpenSettings,
 }: ModelPickerPopoverProps) {
   const [open, setOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [savingBrain, setSavingBrain] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
   const enabledExecutors = executors.filter((ex) => ex.enabled);
@@ -113,7 +124,7 @@ export function ModelPickerPopover({
         <div className="model-picker-popover" role="dialog" aria-label="选择模型与思考强度">
           <div className="model-picker-section">
             <div className="model-picker-head">
-              <span>助理 / 模型族</span>
+              <span>{allowAuto ? "子任务派发模型" : "助理 / 模型族"}</span>
               {activeExec && (
                 <button
                   type="button"
@@ -252,6 +263,60 @@ export function ModelPickerPopover({
                 </div>
               )}
             </>
+          )}
+
+          {allowAuto && brainProvider && onChangeBrainProvider && (
+            <div className="model-picker-brain-bar">
+              <div className="model-picker-head">
+                <span>主脑对话模型</span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  {brainModelLabel && (
+                    <span className="model-picker-brain-label">{brainModelLabel}</span>
+                  )}
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      style={{ minBlockSize: 20, padding: "1px 5px", fontSize: "11px" }}
+                      title="打开设置配置主脑 API 与模型"
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenSettings();
+                      }}
+                    >
+                      <Settings size={11} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="model-picker-chips">
+                {(
+                  [
+                    { id: "auto", label: "自动" },
+                    { id: "agy", label: "AGY 订阅" },
+                    { id: "direct-llm", label: "DeepSeek" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={savingBrain}
+                    className={`chip-toggle ${brainProvider === opt.id ? "active" : ""}`}
+                    onClick={async () => {
+                      if (opt.id === brainProvider) return;
+                      setSavingBrain(true);
+                      try {
+                        await onChangeBrainProvider(opt.id);
+                      } finally {
+                        setSavingBrain(false);
+                      }
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
         </div>
       )}

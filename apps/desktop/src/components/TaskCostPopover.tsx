@@ -1,6 +1,6 @@
 import { TokenBreakdown } from "./TokenBreakdown.tsx";
 import { useEffect, useRef, useState } from "react";
-import { Coins } from "lucide-react";
+import { ChevronRight, Coins } from "lucide-react";
 import type { TaskDetailPayload } from "../lib/client.ts";
 
 interface TaskCostPopoverProps {
@@ -8,7 +8,15 @@ interface TaskCostPopoverProps {
   cost: NonNullable<TaskDetailPayload["cost"]>;
   hasShadow: boolean;
   busy: boolean;
+  align?: "start" | "end";
   onSaveBudget: (limit: number, isProject: boolean) => void;
+}
+
+function formatCompactTokens(total: number): string {
+  if (!Number.isFinite(total)) return "0";
+  if (total >= 1_000_000) return `${(total / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+  if (total >= 10_000) return `${(total / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
+  return total.toLocaleString();
 }
 
 export function TaskCostPopover({
@@ -16,6 +24,7 @@ export function TaskCostPopover({
   cost,
   hasShadow,
   busy,
+  align = "end",
   onSaveBudget,
 }: TaskCostPopoverProps) {
   const [open, setOpen] = useState(false);
@@ -48,22 +57,28 @@ export function TaskCostPopover({
     Boolean(cost.project && cost.project.budget > 0 && cost.project.total >= cost.project.budget);
   const hasSupervision = hasShadow || cost.rows.some((r) => r.role === "监督");
 
+  const hasBudgetLimit = cost.budget > 0 || Boolean(cost.project && cost.project.budget > 0);
+
   return (
     <div className="popover-anchor" ref={wrapRef}>
       <button
         type="button"
         className={`cost-pill-btn ${overBudget ? "is-warning" : ""}`}
         aria-expanded={open}
-        title="查看 Token 用量明细与预算提醒阈值"
+        title={`总计 ${cost.total.toLocaleString()} Token · 点击查看明细与预算提醒阈值`}
         onClick={() => setOpen((v) => !v)}
       >
         <Coins size={12} aria-hidden="true" />
-        <span>{cost.total.toLocaleString()} Token</span>
+        <span>{formatCompactTokens(cost.total)} Token</span>
         {overBudget && <span>· 已达预算</span>}
       </button>
 
       {open && (
-        <div className="popover-panel popover-panel--down-start" role="dialog" aria-label="Token 用量与预算设置">
+        <div
+          className={`popover-panel ${align === "end" ? "popover-panel--down-end" : "popover-panel--down-start"}`}
+          role="dialog"
+          aria-label="Token 用量与预算设置"
+        >
           <div className="popover-section">
             <div className="popover-section-title">
               <span>用量概览</span>
@@ -108,9 +123,10 @@ export function TaskCostPopover({
                       <span>合计 {r.usage?.totalTokens?.toLocaleString() ?? "未知"}</span>
                     </div>
                     <div className="cost-row-sub">
-                      输入 {r.usage?.inputTokens ?? "—"} · 缓存读 {r.usage?.cachedReadTokens ?? "—"} · 输出{" "}
-                      {r.usage?.outputTokens ?? "—"}
-                      {r.usage?.thoughtTokens != null ? ` · 推理 ${r.usage.thoughtTokens}` : ""}
+                      输入 {r.usage?.inputTokens?.toLocaleString() ?? "—"} · 缓存读{" "}
+                      {r.usage?.cachedReadTokens?.toLocaleString() ?? "—"} · 输出{" "}
+                      {r.usage?.outputTokens?.toLocaleString() ?? "—"}
+                      {r.usage?.thoughtTokens != null ? ` · 推理 ${r.usage.thoughtTokens.toLocaleString()}` : ""}
                     </div>
                   </div>
                 ))}
@@ -119,47 +135,57 @@ export function TaskCostPopover({
           )}
 
           <div className="popover-section">
-            <div className="popover-section-title">
-              <span>提醒阈值（设为 0 关闭）</span>
-            </div>
-            {[cost, cost.project].map(
-              (scope, i) =>
-                scope && (
-                  <form
-                    key={`${taskId}/${i}/${scope.budget}`}
-                    className="budget-form-row"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      const limit = Number(new FormData(event.currentTarget).get("limit"));
-                      if (Number.isSafeInteger(limit) && limit >= 0) {
-                        onSaveBudget(limit, i === 1);
-                      }
-                    }}
-                  >
-                    <span style={{ flex: 1 }}>
-                      {i ? "项目" : "任务"}（已用 {scope.total.toLocaleString()}）
-                    </span>
-                    <input
-                      type="number"
-                      name="limit"
-                      className="field-input"
-                      required
-                      min="0"
-                      step="1"
-                      defaultValue={scope.budget}
-                    />
-                    <button
-                      type="submit"
-                      disabled={busy}
-                      className="btn"
-                      style={{ minBlockSize: 28, padding: "2px 10px", fontSize: "12px" }}
-                    >
-                      保存
-                    </button>
-                  </form>
-                )
-            )}
-            <p className="popover-desc">超出阈值仅提醒，不会中止执行或更换模型。</p>
+            <details className="popover-disclosure" open={overBudget}>
+              <summary className="popover-disclosure-summary">
+                <span className="popover-disclosure-title">
+                  <ChevronRight size={13} className="popover-disclosure-chevron" aria-hidden="true" />
+                  <span>提醒阈值设置</span>
+                </span>
+                <span className="popover-disclosure-meta">
+                  {hasBudgetLimit ? "已开启" : "未设置"}
+                </span>
+              </summary>
+              <div className="popover-disclosure-body">
+                {[cost, cost.project].map(
+                  (scope, i) =>
+                    scope && (
+                      <form
+                        key={`${taskId}/${i}/${scope.budget}`}
+                        className="budget-form-row"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          const limit = Number(new FormData(event.currentTarget).get("limit"));
+                          if (Number.isSafeInteger(limit) && limit >= 0) {
+                            onSaveBudget(limit, i === 1);
+                          }
+                        }}
+                      >
+                        <span style={{ flex: 1 }}>
+                          {i ? "项目" : "任务"}（已用 {formatCompactTokens(scope.total)}）
+                        </span>
+                        <input
+                          type="number"
+                          name="limit"
+                          className="field-input"
+                          required
+                          min="0"
+                          step="1"
+                          defaultValue={scope.budget}
+                        />
+                        <button
+                          type="submit"
+                          disabled={busy}
+                          className="btn"
+                          style={{ minBlockSize: 28, padding: "2px 10px", fontSize: "12px" }}
+                        >
+                          保存
+                        </button>
+                      </form>
+                    )
+                )}
+                <p className="popover-desc">设为 0 关闭；超出阈值仅提醒，不会中止执行或更换模型。</p>
+              </div>
+            </details>
           </div>
         </div>
       )}

@@ -711,6 +711,23 @@ export function App() {
     [client, refreshAll]
   );
 
+  const handleChangeBrainProvider = useCallback(
+    async (next: "auto" | "agy" | "direct-llm") => {
+      if (!client) return;
+      const directExec = executors.find((e) => e.executorId === "direct-llm");
+      await client.updateExecutor("direct-llm", {
+        config: {
+          ...(directExec?.config ?? {}),
+          assistantBrainProvider: next,
+        },
+      });
+      await refreshAll(client);
+      const label = next === "auto" ? "自动" : next === "agy" ? "AGY 订阅" : "DeepSeek";
+      pushToast("sage", `主脑对话模型已切换为「${label}」`);
+    },
+    [client, executors, refreshAll]
+  );
+
   const projectTasks = useMemo(
     () => (activeProject ? tasks.filter((t) => t.projectId === activeProject.id) : []),
     [tasks, activeProject]
@@ -823,6 +840,7 @@ export function App() {
               setAssistantApprovalPolicyByScope((prev) => ({ ...prev, [assistantScopeKey]: val }))
             }
             onRefreshModels={handleRefreshExecutorModels}
+            onChangeBrainProvider={handleChangeBrainProvider}
             feed={assistantFeed}
             attachedTask={liveAttachedTask}
             onAttachTask={(task) =>

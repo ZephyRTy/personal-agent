@@ -1,4 +1,48 @@
+import type { TaskPlanStep } from "@personal-agent/shared";
+
 const ISO_EVENT_RE = /最后活动\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)(?:\s+#\d+)?/g;
+const INTERNAL_PROGRESS_RE = /^(本轮重复查阅|上轮预检|预检通道|尝试续接|新建会话|执行器已确认续接|未能加载原会话|已保存 \d+ 个修改片段|部分草稿无法保存)/;
+
+function summarizeStepSentence(raw: string): string {
+  const cleaned = raw
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || INTERNAL_PROGRESS_RE.test(cleaned)) return "";
+  const firstClause = cleaned.split(/(?:。|\n|(?<=\.)\s)/)[0]?.trim() ?? cleaned;
+  if (!firstClause) return "";
+  return firstClause.length > 64 ? `${firstClause.slice(0, 63)}…` : firstClause;
+}
+
+/**
+ * Fallback step derivation when an executor (e.g. Codex) narrates progress via commentary
+ * without calling its native structured plan tool.
+ */
+export function deriveFallbackPlanSteps(
+  events: Array<{ eventType: string; runId?: string | null; payload?: Record<string, unknown> }>,
+  targetRunId: string | null | undefined,
+  isActivelyRunning: boolean
+): TaskPlanStep[] {
+  const titles: string[] = [];
+  for (const ev of events) {
+    if (ev.eventType !== "run_progress") continue;
+    if (targetRunId && ev.runId && ev.runId !== targetRunId) continue;
+    const ch = ev.payload?.channel;
+    if (ch === "tool_update" || ch === "tool_call") continue;
+    const text = typeof ev.payload?.text === "string" ? ev.payload.text : "";
+    const title = summarizeStepSentence(text);
+    if (!title) continue;
+    if (titles[titles.length - 1] === title) continue;
+    titles.push(title);
+  }
+  if (titles.length === 0) return [];
+  if (!isActivelyRunning && titles.length < 2) return [];
+  const capped = titles.slice(-10);
+  return capped.map((title, idx) => ({
+    title,
+    status: idx === capped.length - 1 && isActivelyRunning ? "in_progress" : "done",
+  }));
+}
 
 export function formatRelativeOrClock(iso: string, nowMs = Date.now()): string {
   const ts = Date.parse(iso);

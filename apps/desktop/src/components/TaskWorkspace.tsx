@@ -50,7 +50,7 @@ import {
   friendlyVerificationLabel,
   statusTone,
 } from "../lib/labels.ts";
-import { formatProgressSummary } from "../lib/format-progress.ts";
+import { deriveFallbackPlanSteps, formatProgressSummary } from "../lib/format-progress.ts";
 import { pushToast } from "../lib/toast.ts";
 import { useStickToBottom } from "../lib/useStickToBottom.ts";
 import { AppDialog, ConfirmDialog } from "./AppDialog.tsx";
@@ -148,6 +148,7 @@ export function TaskWorkspace({
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const [reportCopied, setReportCopied] = useState(false);
+  const [constraintsExpanded, setConstraintsExpanded] = useState(false);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     description: string;
@@ -413,8 +414,8 @@ export function TaskWorkspace({
         if (parsed.length > 0) return parsed;
       }
     }
-    return [];
-  }, [livePlanSteps, events]);
+    return deriveFallbackPlanSteps(events, latestRun?.id, isActivelyRunning);
+  }, [livePlanSteps, events, latestRun?.id, isActivelyRunning]);
 
   const lastAssistantIdx = useMemo(() => {
     for (let i = threadItems.length - 1; i >= 0; i -= 1) {
@@ -804,7 +805,21 @@ export function TaskWorkspace({
 
   return (
     <>
-      <div className="canvas-top-strip">
+      <div className="canvas-top-strip canvas-top-strip--task">
+        <div className="canvas-top-summary">
+          <span className={`pill ${statusTone(task.status)}`}>
+            {friendlyStatusLabel(task.status, latestRun?.delivery)}
+          </span>
+          <span className="canvas-top-title" title={task.title}>
+            {task.title}
+          </span>
+          {task.progress?.shadow && (
+            <span className="pill blue" title={task.progress.shadow.summary ?? "影子监督已开启"}>
+              影子 · {task.progress.shadow.calls}次
+            </span>
+          )}
+          {task.progress?.kernel && <span className="pill blue">TaskKernel</span>}
+        </div>
         {latestRun?.delivery?.artifactId && (
           <button
             className="btn btn-ghost"
@@ -856,6 +871,18 @@ export function TaskWorkspace({
           <pre className="app-dialog-pre">{report?.text ?? ""}</pre>
         </AppDialog>
         <div className="canvas-top-actions">
+          {detail.cost && (
+            <TaskCostPopover
+              taskId={task.id}
+              cost={detail.cost}
+              hasShadow={Boolean(task.progress?.shadow)}
+              busy={busy}
+              align="end"
+              onSaveBudget={(limit, isProject) =>
+                void perform(() => client.changeTask(task.id, "budget", { limit, project: isProject }))
+              }
+            />
+          )}
           {(isRunning || ["paused", "queued", "rate_limited"].includes(task.status)) && (
             <button
               type="button"
@@ -1076,14 +1103,6 @@ export function TaskWorkspace({
             </div>
 
             <div className="doc-meta-line">
-              <span className={`pill ${statusTone(task.status)}`}>{friendlyStatusLabel(task.status, latestRun?.delivery)}</span>
-              {task.progress?.shadow && (
-                <span className="pill blue" title={task.progress.shadow.summary ?? "影子监督已开启"}>
-                  影子监督 · {task.progress.shadow.calls}次
-                </span>
-              )}
-              {task.progress?.kernel && <span className="pill blue">TaskKernel</span>}
-              <span className="meta-sep">·</span>
               <span>{project?.name ?? "全局"}</span>
               {task.targetBranch && (
                 <>
@@ -1101,46 +1120,6 @@ export function TaskWorkspace({
                     {latestRun.reasoningEffort ? ` (${friendlyEffortLabel(latestRun.reasoningEffort).split(" ")[0]})` : ""}
                   </span>
                 </>
-              )}
-              <select
-                aria-label="本任务审批方式"
-                className="agent-select"
-                style={{
-                  minBlockSize: 26,
-                  fontSize: "11.5px",
-                  padding: "2px 7px",
-                  color:
-                    approvalPolicyTone(displayPolicy) === "rose"
-                      ? "var(--rose)"
-                      : approvalPolicyTone(displayPolicy) === "amber"
-                        ? "var(--amber)"
-                        : undefined,
-                }}
-                disabled={isClosed}
-                value={displayPolicy}
-                onChange={(e) => void handleChangeApprovalPolicy(e.target.value as ApprovalPolicy)}
-              >
-                {APPROVAL_POLICY_OPTIONS.map((opt) => {
-                  const isolatedOnly = !!task.directRoot && opt.value === "full_auto";
-                  const disabled = isolatedOnly || (opt.requiresGitIsolation && !project?.isGitRepo);
-                  return (
-                    <option key={opt.value} value={opt.value} disabled={disabled}>
-                      审批：{opt.shortLabel}
-                      {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git）" : ""}
-                    </option>
-                  );
-                })}
-              </select>
-              {detail.cost && (
-                <TaskCostPopover
-                  taskId={task.id}
-                  cost={detail.cost}
-                  hasShadow={Boolean(task.progress?.shadow)}
-                  busy={busy}
-                  onSaveBudget={(limit, isProject) =>
-                    void perform(() => client.changeTask(task.id, "budget", { limit, project: isProject }))
-                  }
-                />
               )}
             </div>
 
@@ -1225,15 +1204,43 @@ export function TaskWorkspace({
               </div>
             )}
 
-            {task.constraints.length > 0 && (
-              <div className="constraints-strip">
-                {task.constraints.map((c, idx) => (
-                  <span key={`${idx}_${c}`} className="pill amber">
-                    约束：{c}
-                  </span>
-                ))}
-              </div>
-            )}
+            {task.constraints.length > 0 && (() => {
+              const isLongConstraints =
+                task.constraints.length > 1 || task.constraints.some((c) => c.length > 90 || c.includes("\n"));
+              return (
+                <div className="constraints-card">
+                  <div className="constraints-card-head">
+                    <span className="constraints-card-label">
+                      <span className="dot amber" aria-hidden="true" />
+                      <span>任务约束{task.constraints.length > 1 ? ` (${task.constraints.length})` : ""}</span>
+                    </span>
+                    {isLongConstraints && (
+                      <button
+                        type="button"
+                        className="constraints-card-toggle"
+                        aria-expanded={constraintsExpanded}
+                        onClick={() => setConstraintsExpanded((v) => !v)}
+                      >
+                        <span>{constraintsExpanded ? "收起" : "展开全部"}</span>
+                        {constraintsExpanded ? (
+                          <ChevronDown size={13} aria-hidden="true" />
+                        ) : (
+                          <ChevronRight size={13} aria-hidden="true" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                  <div className={`constraints-card-body ${isLongConstraints && !constraintsExpanded ? "is-clamped" : ""}`}>
+                    {task.constraints.map((c, idx) => (
+                      <p key={`${idx}_${c}`} className="constraints-card-item">
+                        {task.constraints.length > 1 ? `${idx + 1}. ` : ""}
+                        {c}
+                      </p>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* M2-P04: Visible & revocable task-scoped allow_for_task patterns */}
             {taskAllowPatterns.length > 0 && (
@@ -1482,129 +1489,6 @@ export function TaskWorkspace({
             </section>
           )}
 
-          {/* Calm Delivery Summary Bar (isolated worktree tasks only; deduplicates actions when DiffPanel is open) */}
-          {!task.directRoot && ["ready_for_review", "accepted"].includes(task.status) && hasFileChanges && (
-            <section
-              className={`delivery-bar ${rightPanelOpen ? "compact" : ""}`}
-              aria-label="交付验收摘要"
-            >
-              <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
-                <Check size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
-                <span>改动了 {changedCount} 个文件</span>
-                <span
-                  className={`pill ${
-                    snapshotStale
-                      ? "amber"
-                      : task.progress?.verification.includes("失败")
-                        ? "rose"
-                        : latestSnapshot?.verificationStatus === "verified_pass"
-                          ? "sage"
-                          : latestSnapshot?.verificationStatus === "failed"
-                            ? "rose"
-                            : ""
-                  }`}
-                >
-                  {snapshotStale
-                    ? "历史验证（改动已变化，需复验）"
-                    : task.progress?.verification.includes("失败")
-                      ? "存在失败的检查"
-                      : task.progress?.verification === "验证中"
-                        ? "验证中"
-                        : friendlyVerificationLabel(
-                            latestSnapshot?.verificationStatus ?? "unverified",
-                            latestSnapshot?.verificationEvidence,
-                            latestSnapshot?.executorSelfReport,
-                          )}
-                </span>
-              </div>
-              <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
-                {rightPanelOpen ? (
-                  <span style={{ fontSize: "12px", color: "var(--ink-secondary)" }}>
-                    已在右侧审阅栏中操作校验与交付
-                  </span>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-ghost"
-                      disabled={verifying}
-                      onClick={() => void handleVerify()}
-                    >
-                      <FlaskConical size={13} aria-hidden="true" />
-                      <span>{verifying ? "校验中…" : "运行校验"}</span>
-                    </button>
-                    <button type="button" className="btn" onClick={() => onToggleRightPanel(true)}>
-                      查看改动
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={merging || verifying}
-                      title="将改动直接应用到本地工作区，不自动生成 Git Commit"
-                      onClick={() => void handleQuickApply()}
-                    >
-                      {merging ? "应用中…" : "应用改动（不提交）"}
-                    </button>
-                  </>
-                )}
-              </div>
-            </section>
-          )}
-
-          {!isRunning && !isStopUnconfirmed && !task.activeRunId && (
-            <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
-              {task.status === "ready_for_review" && (task.directRoot || hasFileChanges) && (
-                <button
-                  type="button"
-                  className={`btn ${hasFileChanges && !task.directRoot ? "" : "btn-primary"}`}
-                  disabled={busy}
-                  onClick={() => void accept()}
-                >
-                  验收通过，保留会话
-                </button>
-              )}
-              {task.status === "accepted" && (
-                <button type="button" className="btn" onClick={handleComplete}>
-                  归档任务
-                </button>
-              )}
-              {task.status === "archived" && (
-                <button type="button" className="btn" disabled={busy} onClick={() => void perform(() => client.changeTask(task.id, "restore"))}>
-                  恢复归档
-                </button>
-              )}
-              {["accepted", "archived"].includes(task.status) && project && (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() =>
-                    setFollow({
-                      goal: "",
-                      round: detail.acceptances?.at(-1)?.runId,
-                      note: referenceFor(detail.acceptances?.at(-1)?.runId),
-                    })
-                  }
-                >
-                  创建后续任务
-                </button>
-              )}
-              {!task.directRoot && project?.isGitRepo && !isClosed && task.status !== "queued" && (
-                <BasePicker
-                  projectId={project.id}
-                  client={client}
-                  update
-                  placement="down"
-                  onSelect={(v) => v && void perform(() => client.changeTask(task.id, "baseline", v))}
-                />
-              )}
-              {detail.hasPreviousBase && !isClosed && (
-                <button type="button" className="btn" onClick={() => void perform(() => client.changeTask(task.id, "baseline", "rollback"))}>
-                  切回上一工作区
-                </button>
-              )}
-            </div>
-          )}
-
           {follow && (
             <FollowupFormCard
               task={task}
@@ -1675,32 +1559,6 @@ export function TaskWorkspace({
               }}
             />
           )}
-          {/* Zero-file-diff completion bar (read-only tasks OR writable tasks that produced no code edits) */}
-          {(task.status === "ready_for_review" || task.status === "answered") &&
-            !task.directRoot &&
-            !hasFileChanges && (
-              <section className="delivery-bar neutral" aria-label="无代码改动收尾">
-                <div className="delivery-bar-text">
-                  <CheckCircle2 size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
-                  <span>
-                    {task.status === "answered"
-                      ? "分析完成，可继续补充修改要求。"
-                      : "本轮未产生代码文件改动，确认结果无误后可验收，或继续补充指令"}
-                  </span>
-                </div>
-                <div className="delivery-bar-actions">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={merging}
-                    onClick={() => void accept()}
-                  >
-                    验收通过
-                  </button>
-                </div>
-              </section>
-            )}
-
           {verifyLog && (
             <details open={latestSnapshot?.verificationStatus === "failed"} className="process-drawer-box">
               <summary style={{ cursor: "pointer", fontSize: "12.5px", color: "var(--ink-secondary)", fontWeight: 500 }}>
@@ -1937,111 +1795,301 @@ export function TaskWorkspace({
       )}
       </div>
 
-      {/* Subagent-Level Append / Supplement Composer */}
+      {/* Persistent Bottom Delivery Dock + Subagent Composer (always reachable without scrolling up) */}
       <footer className="composer-dock">
-        <div className="composer-box" {...uploads.handlers}>
-          {uploads.strip}
-          {/(只分析|不改代码|只读|不要修改)/.test(draft) && (
-            <div className="composer-context-bar">执行器仍有写权限，请核对文件改动。</div>
-          )}
-          {isRunning && appendMode === "interrupt" && queuedSupplements.length > 0 && (
-            <div className="composer-context-bar" style={{ background: "var(--amber-bg)", borderColor: "var(--amber-border)", color: "var(--amber)" }}>
-              <span>
-                注意：当前有 {queuedSupplements.length}{" "}
-                条已排队补充，使用「立即插话」将暂停当前步骤并替换旧排队项；改选「排入下一轮」可保留队列。
+        {(!task.directRoot && ["ready_for_review", "accepted"].includes(task.status) && hasFileChanges) && (
+          <section
+            className={`delivery-bar compact workspace-dock-bar ${rightPanelOpen ? "is-panel-open" : ""}`}
+            aria-label="交付验收摘要"
+          >
+            <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
+              <Check size={15} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
+              <span>改动了 {changedCount} 个文件</span>
+              <span
+                className={`pill ${
+                  snapshotStale
+                    ? "amber"
+                    : task.progress?.verification.includes("失败")
+                      ? "rose"
+                      : latestSnapshot?.verificationStatus === "verified_pass"
+                        ? "sage"
+                        : latestSnapshot?.verificationStatus === "failed"
+                          ? "rose"
+                          : ""
+                }`}
+              >
+                {snapshotStale
+                  ? "历史验证（需复验）"
+                  : task.progress?.verification.includes("失败")
+                    ? "存在失败检查"
+                    : task.progress?.verification === "验证中"
+                      ? "验证中"
+                      : friendlyVerificationLabel(
+                          latestSnapshot?.verificationStatus ?? "unverified",
+                          latestSnapshot?.verificationEvidence,
+                          latestSnapshot?.executorSelfReport,
+                        )}
               </span>
             </div>
-          )}
-          <div className="composer-row">
-            <label htmlFor="task-composer-input" className="visually-hidden">
-              向当前子代理追加或补充说明
-            </label>
-            <textarea
-              id="task-composer-input"
-              className="composer-input"
-              rows={1}
-              disabled={dispatchBlocked}
-              placeholder={
-                isStopUnconfirmed
-                  ? "正在确认上轮进程是否已停止，请先在上方点击「重新检查」释放写锁后再继续…"
-                  : isClosed
-                    ? "该任务已归档或已取消；如需基于最新代码继续演进，请在「超级助理」中发起新任务"
-                    : task.status === "paused"
-                      ? "已暂停，补充将排队，恢复后执行…"
-                      : isRunning
-                        ? appendMode === "queue"
-                          ? "排入下一轮补充说明（本轮完成后自动执行，不打断当前进度）…"
-                          : "立即插话补充约束或纠偏（会暂停当前步并替换旧排队项）…"
-                        : "向当前子代理追加新要求、补充约束或切换助理继续…"
-              }
-              value={draft}
-              onChange={(e) => onChangeDraft(e.target.value)}
-              onKeyDown={(e) => {
-                // U07: Never submit while IME composition is active
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSendSupplement();
-                }
-              }}
-            />
-          </div>
-
-          <div className="composer-subbar">
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              {isRunning && (
-                <div className="scope-segment" role="tablist" aria-label="补充生效方式">
+            <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
+              {rightPanelOpen ? (
+                <span style={{ fontSize: "12px", color: "var(--ink-secondary)" }}>
+                  已在右侧审阅栏中操作校验与交付
+                </span>
+              ) : (
+                <>
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={appendMode === "queue"}
-                    className={`scope-segment-btn ${appendMode === "queue" ? "active" : ""}`}
-                    style={{ padding: "2px 9px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: 4 }}
-                    onClick={() => setAppendMode("queue")}
+                    className="btn btn-ghost"
+                    disabled={verifying}
+                    onClick={() => void handleVerify()}
                   >
-                    <Clock size={11} aria-hidden="true" />
-                    <span>排入下一轮</span>
+                    <FlaskConical size={13} aria-hidden="true" />
+                    <span>{verifying ? "校验中…" : "运行校验"}</span>
+                  </button>
+                  <button type="button" className="btn" onClick={() => onToggleRightPanel(true)}>
+                    查看改动
                   </button>
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={appendMode === "interrupt"}
-                    className={`scope-segment-btn ${appendMode === "interrupt" ? "active" : ""}`}
-                    style={{ padding: "2px 9px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: 4 }}
-                    onClick={() => setAppendMode("interrupt")}
+                    className="btn btn-primary"
+                    disabled={merging || verifying}
+                    title="将改动直接应用到本地工作区，不自动生成 Git Commit"
+                    onClick={() => void handleQuickApply()}
                   >
-                    <Zap size={11} aria-hidden="true" />
-                    <span>立即插话</span>
+                    {merging ? "应用中…" : "应用改动（不提交）"}
                   </button>
-                </div>
+                </>
               )}
             </div>
+          </section>
+        )}
 
-            <div className="composer-tools">
-              {uploads.button}
-              <ModelPickerPopover
-                executors={executors}
-                executorId={activeExecutorId}
-                modelId={selectedModel || latestRun?.modelId || ""}
-                reasoningEffort={selectedEffort}
-                onChange={({ executorId: ex, modelId: m, reasoningEffort: ef }) => {
-                  setSelectedExecutor(ex);
-                  setSelectedModel(m);
-                  setSelectedEffort(ef);
-                }}
-                onRefreshModels={onRefreshModels}
-              />
+        {(task.status === "ready_for_review" || task.status === "answered") &&
+          !task.directRoot &&
+          !hasFileChanges && (
+            <section className="delivery-bar compact neutral workspace-dock-bar" aria-label="无代码改动收尾">
+              <div className="delivery-bar-text">
+                <CheckCircle2 size={15} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
+                <span>
+                  {task.status === "answered"
+                    ? "分析完成，可继续补充修改要求。"
+                    : "本轮未产生代码文件改动，确认无误后可验收"}
+                </span>
+              </div>
+              <div className="delivery-bar-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={merging}
+                  onClick={() => void accept()}
+                >
+                  验收通过
+                </button>
+              </div>
+            </section>
+          )}
+
+        {!isRunning && !isStopUnconfirmed && !task.activeRunId && (
+          (task.status === "ready_for_review" && (task.directRoot || hasFileChanges)) ||
+          task.status === "accepted" ||
+          task.status === "archived" ||
+          (!task.directRoot && project?.isGitRepo && !isClosed && task.status !== "queued") ||
+          (detail.hasPreviousBase && !isClosed)
+        ) && (
+          <div className="workspace-dock-actions">
+            {task.status === "ready_for_review" && (task.directRoot || hasFileChanges) && (
               <button
                 type="button"
-                className="send-circle-btn"
-                aria-label="发送补充"
-                disabled={dispatchBlocked || sending || uploads.loading || (!draft.trim() && !uploads.files.length)}
-                onClick={() => void handleSendSupplement()}
+                className={`btn ${hasFileChanges && !task.directRoot ? "" : "btn-primary"}`}
+                disabled={busy}
+                onClick={() => void accept()}
               >
-                <ArrowUp size={16} aria-hidden="true" />
+                验收通过，保留会话
               </button>
+            )}
+            {task.status === "accepted" && (
+              <button type="button" className="btn" onClick={handleComplete}>
+                归档任务
+              </button>
+            )}
+            {task.status === "archived" && (
+              <button type="button" className="btn" disabled={busy} onClick={() => void perform(() => client.changeTask(task.id, "restore"))}>
+                恢复归档
+              </button>
+            )}
+            {["accepted", "archived"].includes(task.status) && project && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  setFollow({
+                    goal: "",
+                    round: detail.acceptances?.at(-1)?.runId,
+                    note: referenceFor(detail.acceptances?.at(-1)?.runId),
+                  })
+                }
+              >
+                创建后续任务
+              </button>
+            )}
+            {!task.directRoot && project?.isGitRepo && !isClosed && task.status !== "queued" && (
+              <BasePicker
+                projectId={project.id}
+                client={client}
+                update
+                placement="up"
+                onSelect={(v) => v && void perform(() => client.changeTask(task.id, "baseline", v))}
+              />
+            )}
+            {detail.hasPreviousBase && !isClosed && (
+              <button type="button" className="btn" onClick={() => void perform(() => client.changeTask(task.id, "baseline", "rollback"))}>
+                切回上一工作区
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="composer-stack">
+          <div className="composer-box" {...uploads.handlers}>
+            {uploads.strip}
+            <div className="composer-row">
+              <label htmlFor="task-composer-input" className="visually-hidden">
+                向当前子代理追加或补充说明
+              </label>
+              <textarea
+                id="task-composer-input"
+                className="composer-input"
+                rows={1}
+                disabled={dispatchBlocked}
+                placeholder={
+                  isStopUnconfirmed
+                    ? "正在确认上轮进程是否已停止，请先在上方点击「重新检查」释放写锁后再继续…"
+                    : isClosed
+                      ? "该任务已归档或已取消；如需基于最新代码继续演进，请在「超级助理」中发起新任务"
+                      : task.status === "paused"
+                        ? "已暂停，补充将排队，恢复后执行…"
+                        : isRunning
+                          ? appendMode === "queue"
+                            ? "排入下一轮补充说明（本轮完成后自动执行，不打断当前进度）…"
+                            : "立即插话补充约束或纠偏（会暂停当前步并替换旧排队项）…"
+                          : "向当前子代理追加新要求、补充约束或切换助理继续…"
+                }
+                value={draft}
+                onChange={(e) => onChangeDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  // U07: Never submit while IME composition is active
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSendSupplement();
+                  }
+                }}
+              />
+            </div>
+
+            <div className="composer-subbar">
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {isRunning && (
+                  <div className="scope-segment" role="tablist" aria-label="补充生效方式">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={appendMode === "queue"}
+                      className={`scope-segment-btn ${appendMode === "queue" ? "active" : ""}`}
+                      style={{ padding: "2px 9px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: 4 }}
+                      onClick={() => setAppendMode("queue")}
+                    >
+                      <Clock size={11} aria-hidden="true" />
+                      <span>排入下一轮</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={appendMode === "interrupt"}
+                      className={`scope-segment-btn ${appendMode === "interrupt" ? "active" : ""}`}
+                      style={{ padding: "2px 9px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: 4 }}
+                      onClick={() => setAppendMode("interrupt")}
+                    >
+                      <Zap size={11} aria-hidden="true" />
+                      <span>立即插话</span>
+                    </button>
+                  </div>
+                )}
+                <select
+                  aria-label="本任务审批方式"
+                  className="agent-select"
+                  style={{
+                    color:
+                      approvalPolicyTone(displayPolicy) === "rose"
+                        ? "var(--rose)"
+                        : approvalPolicyTone(displayPolicy) === "amber"
+                          ? "var(--amber)"
+                          : undefined,
+                  }}
+                  disabled={isClosed}
+                  value={displayPolicy}
+                  onChange={(e) => void handleChangeApprovalPolicy(e.target.value as ApprovalPolicy)}
+                >
+                  {APPROVAL_POLICY_OPTIONS.map((opt) => {
+                    const isolatedOnly = !!task.directRoot && opt.value === "full_auto";
+                    const disabled = isolatedOnly || (opt.requiresGitIsolation && !project?.isGitRepo);
+                    return (
+                      <option key={opt.value} value={opt.value} disabled={disabled}>
+                        审批：{opt.shortLabel}
+                        {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git）" : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div className="composer-tools">
+                {uploads.button}
+                <ModelPickerPopover
+                  executors={executors}
+                  executorId={activeExecutorId}
+                  modelId={selectedModel || latestRun?.modelId || ""}
+                  reasoningEffort={selectedEffort}
+                  onChange={({ executorId: ex, modelId: m, reasoningEffort: ef }) => {
+                    setSelectedExecutor(ex);
+                    setSelectedModel(m);
+                    setSelectedEffort(ef);
+                  }}
+                  onRefreshModels={onRefreshModels}
+                />
+                <button
+                  type="button"
+                  className="send-circle-btn"
+                  aria-label="发送补充"
+                  disabled={dispatchBlocked || sending || uploads.loading || (!draft.trim() && !uploads.files.length)}
+                  onClick={() => void handleSendSupplement()}
+                >
+                  <ArrowUp size={16} aria-hidden="true" />
+                </button>
+              </div>
             </div>
           </div>
+
+          {(/(只分析|不改代码|只读|不要修改)/.test(draft) ||
+            (isRunning && appendMode === "interrupt" && queuedSupplements.length > 0)) && (
+            <div className="composer-footnotes" role="note">
+              {/(只分析|不改代码|只读|不要修改)/.test(draft) && (
+                <span className="composer-footnote">
+                  <span className="dot" aria-hidden="true" />
+                  <span>执行器仍有写权限，请核对文件改动</span>
+                </span>
+              )}
+              {isRunning && appendMode === "interrupt" && queuedSupplements.length > 0 && (
+                <span className="composer-footnote is-amber">
+                  <span className="dot amber" aria-hidden="true" />
+                  <span>
+                    立即插话将暂停当前步并替换 {queuedSupplements.length} 条已排队补充；改选「排入下一轮」可保留队列
+                  </span>
+                </span>
+              )}
+            </div>
+          )}
         </div>
       </footer>
 

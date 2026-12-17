@@ -1531,16 +1531,44 @@ export class TaskRuntimeEngine {
             return;
           }
           if (ev.channel === "tool_call" || ev.channel === "tool_update") {
+            const item = (ev.data.item && typeof ev.data.item === "object"
+              ? (ev.data.item as Record<string, unknown>)
+              : ev.data) as Record<string, unknown>;
+            const rawCmd = typeof item.command === "string" ? item.command.trim() : "";
+            const rawPath =
+              typeof item.path === "string"
+                ? item.path
+                : typeof item.filePath === "string"
+                  ? item.filePath
+                  : "";
+            const rawKind = String(item.type ?? ev.data.kind ?? ev.data.type ?? "");
+            const friendlyKind =
+              rawKind === "commandExecution" || rawKind === "execute"
+                ? rawCmd
+                  ? `运行命令 · ${rawCmd.slice(0, 80)}`
+                  : "运行命令"
+                : rawKind === "fileChange" || rawKind === "edit"
+                  ? rawPath
+                    ? `修改文件 · ${rawPath.split("/").pop() ?? rawPath}`
+                    : "修改文件"
+                  : rawKind === "read" || rawKind === "search"
+                    ? rawPath
+                      ? `查阅 · ${rawPath.split("/").pop() ?? rawPath}`
+                      : "查阅代码"
+                    : String(ev.data.title ?? ev.data.toolName ?? ev.data.name ?? "工具执行");
+            const rawStatus = String(item.status ?? ev.data.status ?? "").trim();
+            const statusSuffix =
+              rawStatus === "completed"
+                ? "（完成）"
+                : rawStatus === "failed"
+                  ? "（失败）"
+                  : "";
             this.store.publish({
               taskId,
               runId: run.id,
               eventType: "run_progress",
               payload: {
-                text: redact(
-                  String(ev.data.title ?? ev.data.toolName ?? ev.data.name ?? "工具执行") +
-                    " " +
-                    String(ev.data.status ?? ""),
-                ).slice(0, 150),
+                text: redact(`${friendlyKind}${statusSuffix}`).slice(0, 150),
                 channel: ev.channel,
                 lease: run.leaseVersion,
               },

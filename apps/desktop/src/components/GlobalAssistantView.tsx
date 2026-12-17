@@ -30,7 +30,8 @@ import {
 import { useStickToBottom } from "../lib/useStickToBottom.ts";
 import { ConfirmDialog } from "./AppDialog.tsx";
 import { MarkdownContent } from "./MarkdownContent.tsx";
-import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
+import { ModelPickerPopover, type BrainProviderPref } from "./ModelPickerPopover.tsx";
+import { SubtaskReceiptCard } from "./SubtaskReceiptCard.tsx";
 
 export interface GlobalFeedEntry {
   fileNames?:string[];
@@ -74,6 +75,7 @@ interface GlobalAssistantViewProps {
   approvalPolicy: ApprovalPolicy | "";
   onChangeApprovalPolicy: (val: ApprovalPolicy | "") => void;
   onRefreshModels: (executorId: string) => Promise<void>;
+  onChangeBrainProvider: (next: BrainProviderPref) => Promise<void>;
   feed: GlobalFeedEntry[];
   attachedTask: { id: string; title: string } | null;
   client:HarnessApiClient;
@@ -135,6 +137,7 @@ export function GlobalAssistantView({
   approvalPolicy,
   onChangeApprovalPolicy,
   onRefreshModels,
+  onChangeBrainProvider,
   feed,
   attachedTask,
   client,
@@ -353,145 +356,178 @@ export function GlobalAssistantView({
     </div>
   );
 
+  const directExec = executors.find((e) => e.executorId === "direct-llm");
+  const brainProvider: BrainProviderPref =
+    directExec?.config?.assistantBrainProvider === "agy" ||
+    directExec?.config?.assistantBrainProvider === "direct-llm"
+      ? directExec.config.assistantBrainProvider
+      : "auto";
+  const hasDirectKey = Boolean(typeof directExec?.config?.apiKey === "string" && directExec.config.apiKey.trim());
+  const brainModelLabel =
+    brainProvider === "direct-llm" || (brainProvider === "auto" && hasDirectKey)
+      ? directExec?.defaultModel ?? "DeepSeek"
+      : "AGY · Gemini 4 Neon";
+
+  const composerFootnotes: Array<{ tone: "neutral" | "rose"; text: string }> = [];
+  if (/(只分析|不改代码|只读|不要修改)/.test(draft)) {
+    composerFootnotes.push({
+      tone: "neutral",
+      text: "项目任务默认带写权限，仅分析要求由执行器按指令遵守",
+    });
+  }
+  if (direct && effectiveApprovalPolicy === "full_auto") {
+    composerFootnotes.push({
+      tone: "neutral",
+      text: "直接开发使用工作区自动审批，跳过审批仅适用于隔离开发",
+    });
+  } else if (deliveryMode !== "direct" && effectiveApprovalPolicy === "full_auto") {
+    composerFootnotes.push({
+      tone: "rose",
+      text: "已开启完全跳过审批（仅 Git 独立分支沙箱内生效，不逐条弹窗）",
+    });
+  }
+
   const composerBoxNode = (
-    <div className="composer-box" {...uploads.handlers}>
-      {uploads.strip}
-      {attachedTask && (
-        <div className="composer-context-bar">
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minInlineSize: 0 }}>
-            <CornerDownRight size={13} style={{ flexShrink: 0 }} aria-hidden="true" />
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              将补充至子代理「{attachedTask.title}」（运行中将排入下一轮）
+    <div className="composer-stack">
+      <div className={`composer-box ${isEmptyState ? "composer-box--hero" : ""}`} {...uploads.handlers}>
+        {uploads.strip}
+        {attachedTask && (
+          <div className="composer-context-bar">
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minInlineSize: 0 }}>
+              <CornerDownRight size={13} style={{ flexShrink: 0 }} aria-hidden="true" />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                将补充至子代理「{attachedTask.title}」（运行中将排入下一轮）
+              </span>
             </span>
-          </span>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            style={{ minBlockSize: 24, padding: "2px 7px", fontSize: "12px" }}
-            onClick={onDetachTask}
-          >
-            <X size={12} aria-hidden="true" />
-            <span>取消补充</span>
-          </button>
-        </div>
-      )}
-
-      {error && (
-        <div style={{ fontSize: "12.5px", color: "var(--rose)", paddingBlockEnd: 4 }}>{error}</div>
-      )}
-
-      <div className="composer-row">
-        <label htmlFor="global-composer-input" className="visually-hidden">
-          向超级助理发消息
-        </label>
-        <textarea
-          title={effectiveScope === "project" ? activeProject?.rootPath : undefined}
-          id="global-composer-input"
-          className="composer-input"
-          rows={isEmptyState ? 3 : 2}
-          placeholder={
-            attachedTask
-              ? `补充要求或约束给「${attachedTask.title}」（点上方「取消补充」可发起新任务）…`
-              : effectiveScope === "project" && activeProject
-                ? `在「${projectLabel(activeProject, projects)}」内安排新工作、分析需求或控制子代理…`
-                : "跨项目提问、查询进度或通过 @项目名 派发子代理…"
-          }
-          value={draft}
-          onChange={(e) => onChangeDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              void handleSend();
-            }
-          }}
-        />
-      </div>
-
-      {/(只分析|不改代码|只读|不要修改)/.test(draft) && (
-        <div className="composer-context-bar">项目任务仍有写权限，“只分析”由执行器按指令遵守。</div>
-      )}
-      {direct && effectiveApprovalPolicy === "full_auto" && (
-        <div className="composer-context-bar">直接开发使用工作区自动审批，完全跳过审批仅适用于隔离开发。</div>
-      )}
-      {deliveryMode !== "direct" && effectiveApprovalPolicy === "full_auto" && (
-        <div
-          className="composer-context-bar"
-          style={{ background: "var(--rose-bg)", borderColor: "var(--rose-border)", color: "var(--rose)" }}
-        >
-          <span>高危提示：当前已选择「完全跳过审批」，仅限 Git 独立分支沙箱内执行，不会逐条弹窗确认。</span>
-        </div>
-      )}
-
-      <div className="composer-subbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          {projectSupportsIsolation && activeProject && !attachedTask && (
-            <select
-              className="agent-select"
-              aria-label="本次开发模式"
-              title={`${activeProject.rootPath} · ${activeProject.directAuthorized ? activeProject.currentBranch ?? "未绑定分支" : activeProject.defaultBranch}（${deliveryMode === "isolated" ? "新建独立工作树" : "写入原目录"}）`}
-              value={deliveryMode}
-              onChange={(e) => setOverride({ id: activeProject.id, mode: e.target.value as "direct" | "isolated" })}
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ minBlockSize: 24, padding: "2px 7px", fontSize: "12px" }}
+              onClick={onDetachTask}
             >
-              <option value="isolated">隔离开发</option>
-              {activeProject.directAuthorized && <option value="direct">直接开发</option>}
-            </select>
-          )}
-          {!direct && projectSupportsIsolation && activeProject && !attachedTask && (
-            <BasePicker
-              key={activeProject.id}
-              client={client}
-              projectId={activeProject.id}
-              placement={isEmptyState ? "down" : "up"}
-              selected={base?.projectId === activeProject.id ? base : undefined}
-              onSelect={setBase}
-            />
-          )}
-          <select
-            aria-label="权限审批方式"
-            className="agent-select"
-            title="选择工具调用与命令执行的权限审批方式"
-            value={selectedPolicy}
-            onChange={(e) => onChangeApprovalPolicy(e.target.value as ApprovalPolicy | "")}
-          >
-            <option value="">
-              {friendlyApprovalPolicyLabel(approvalForDelivery(effectiveScope === "project" && activeProject ? activeProject.defaultApprovalPolicy : "on_request", direct))}
-            </option>
-            {APPROVAL_POLICY_OPTIONS.map((opt) => {
-              const isolatedOnly = direct && opt.value === "full_auto";
-              const disabled = isolatedOnly || (opt.requiresGitIsolation && !projectSupportsIsolation);
-              return (
-                <option key={opt.value} value={opt.value} disabled={disabled}>
-                  {opt.shortLabel}
-                  {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git 仓库）" : ""}
-                </option>
-              );
-            })}
-          </select>
+              <X size={12} aria-hidden="true" />
+              <span>取消补充</span>
+            </button>
+          </div>
+        )}
+
+        {error && (
+          <div style={{ fontSize: "12.5px", color: "var(--rose)", paddingBlockEnd: 4 }}>{error}</div>
+        )}
+
+        <div className="composer-row">
+          <label htmlFor="global-composer-input" className="visually-hidden">
+            向超级助理发消息
+          </label>
+          <textarea
+            title={effectiveScope === "project" ? activeProject?.rootPath : undefined}
+            id="global-composer-input"
+            className="composer-input"
+            rows={isEmptyState ? 3 : 2}
+            placeholder={
+              attachedTask
+                ? `补充要求或约束给「${attachedTask.title}」（点上方「取消补充」可发起新任务）…`
+                : effectiveScope === "project" && activeProject
+                  ? `在「${projectLabel(activeProject, projects)}」内安排新工作、分析需求或控制子代理…`
+                  : "跨项目提问、查询进度或通过 @项目名 派发子代理…"
+            }
+            value={draft}
+            onChange={(e) => onChangeDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void handleSend();
+              }
+            }}
+          />
         </div>
 
-        <div className="composer-tools">
-          {uploads.button}
-          <ModelPickerPopover
-            executors={executors}
-            allowAuto
-            executorId={executorId}
-            modelId={modelId}
-            reasoningEffort={reasoningEffort}
-            onChange={onChangeModelSelection}
-            onRefreshModels={onRefreshModels}
-          />
-          <button
-            type="button"
-            className="send-circle-btn"
-            aria-label={pendingKey ? "停止生成" : "发送"}
-            disabled={!pendingKey && (sending || uploads.loading || (!draft.trim() && !uploads.files.length))}
-            onClick={() => (pendingKey ? void stop() : void handleSend())}
-          >
-            {pendingKey ? "■" : <ArrowUp size={16} aria-hidden="true" />}
-          </button>
+        <div className="composer-subbar">
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {projectSupportsIsolation && activeProject && !attachedTask && (
+              <select
+                className="agent-select"
+                aria-label="本次开发模式"
+                title={`${activeProject.rootPath} · ${activeProject.directAuthorized ? activeProject.currentBranch ?? "未绑定分支" : activeProject.defaultBranch}（${deliveryMode === "isolated" ? "新建独立工作树" : "写入原目录"}）`}
+                value={deliveryMode}
+                onChange={(e) => setOverride({ id: activeProject.id, mode: e.target.value as "direct" | "isolated" })}
+              >
+                <option value="isolated">隔离开发</option>
+                {activeProject.directAuthorized && <option value="direct">直接开发</option>}
+              </select>
+            )}
+            {!direct && projectSupportsIsolation && activeProject && !attachedTask && (
+              <BasePicker
+                key={activeProject.id}
+                client={client}
+                projectId={activeProject.id}
+                placement={isEmptyState ? "down" : "up"}
+                selected={base?.projectId === activeProject.id ? base : undefined}
+                onSelect={setBase}
+              />
+            )}
+            <select
+              aria-label="权限审批方式"
+              className="agent-select"
+              title="选择工具调用与命令执行的权限审批方式"
+              value={selectedPolicy}
+              onChange={(e) => onChangeApprovalPolicy(e.target.value as ApprovalPolicy | "")}
+            >
+              <option value="">
+                {friendlyApprovalPolicyLabel(approvalForDelivery(effectiveScope === "project" && activeProject ? activeProject.defaultApprovalPolicy : "on_request", direct))}
+              </option>
+              {APPROVAL_POLICY_OPTIONS.map((opt) => {
+                const isolatedOnly = direct && opt.value === "full_auto";
+                const disabled = isolatedOnly || (opt.requiresGitIsolation && !projectSupportsIsolation);
+                return (
+                  <option key={opt.value} value={opt.value} disabled={disabled}>
+                    {opt.shortLabel}
+                    {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git 仓库）" : ""}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+
+          <div className="composer-tools">
+            {uploads.button}
+            <ModelPickerPopover
+              executors={executors}
+              allowAuto
+              executorId={executorId}
+              modelId={modelId}
+              reasoningEffort={reasoningEffort}
+              onChange={onChangeModelSelection}
+              onRefreshModels={onRefreshModels}
+              brainProvider={brainProvider}
+              brainModelLabel={brainModelLabel}
+              onChangeBrainProvider={onChangeBrainProvider}
+              onOpenSettings={onOpenSettings}
+            />
+            <button
+              type="button"
+              className="send-circle-btn"
+              aria-label={pendingKey ? "停止生成" : "发送"}
+              disabled={!pendingKey && (sending || uploads.loading || (!draft.trim() && !uploads.files.length))}
+              onClick={() => (pendingKey ? void stop() : void handleSend())}
+            >
+              {pendingKey ? "■" : <ArrowUp size={16} aria-hidden="true" />}
+            </button>
+          </div>
         </div>
       </div>
+
+      {composerFootnotes.length > 0 && (
+        <div className="composer-footnotes" role="note">
+          {composerFootnotes.map((note) => (
+            <span key={note.text} className={`composer-footnote ${note.tone === "rose" ? "is-rose" : ""}`}>
+              <span className={`dot ${note.tone === "rose" ? "rose" : ""}`} aria-hidden="true" />
+              <span>{note.text}</span>
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   );
 
@@ -517,22 +553,24 @@ export function GlobalAssistantView({
 
             {composerBoxNode}
 
-            <div className="suggestion-grid">
-              {suggestionCards.map((card) => (
-                <button
-                  key={card.text}
-                  type="button"
-                  className="suggestion-card"
-                  onClick={() => onChangeDraft(card.text)}
-                >
-                  <span className="suggestion-card-kicker">
-                    {card.icon}
-                    <span>{card.kicker}</span>
-                  </span>
-                  <span className="suggestion-card-text">{card.text}</span>
-                </button>
-              ))}
-            </div>
+            {draft.trim().length === 0 && (
+              <div className="suggestion-grid">
+                {suggestionCards.map((card) => (
+                  <button
+                    key={card.text}
+                    type="button"
+                    className="suggestion-card"
+                    onClick={() => onChangeDraft(card.text)}
+                  >
+                    <span className="suggestion-card-kicker">
+                      {card.icon}
+                      <span>{card.kicker}</span>
+                    </span>
+                    <span className="suggestion-card-text">{card.text}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </>
@@ -634,91 +672,41 @@ export function GlobalAssistantView({
                       } />
                     )}
                     {r?.action === "task_created" && (
-                      <div className="delivery-bar neutral" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                          <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
-                            <span>已派发子代理「{liveCreatedTask?.title ?? r.task.title}」</span>
-                            {r.executorId && (
-                              <span className="pill">
-                                {friendlyExecutorName(r.executorId)}
-                                {r.modelId ? ` · ${r.modelId}` : ""}
-                              </span>
-                            )}
-                            {liveCreatedTask ? (
-                              <span className={`pill ${statusTone(liveCreatedTask.status)}`}>
-                                {friendlyStatusLabel(liveCreatedTask.status, liveCreatedTask.latestResult?.delivery)}
-                              </span>
-                            ) : (
-                              <span className="pill">任务已删除</span>
-                            )}
-                          </div>
-                          <div className="delivery-bar-actions">
-                            {liveCreatedTask &&
-                              liveCreatedTask.status !== "archived" &&
-                              liveCreatedTask.status !== "cancelled" &&
-                              effectiveScope === "project" && (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost"
-                                  onClick={() => onAttachTask(liveCreatedTask)}
-                                >
-                                  继续补充
-                                </button>
-                              )}
-                            <button
-                              type="button"
-                              className="btn"
-                              disabled={!liveCreatedTask}
-                              onClick={() => onOpenTask(r.task.id)}
-                            >
-                              <span>{liveCreatedTask ? receiptActionLabel(liveCreatedTask.status) : "已删除"}</span>
-                              {liveCreatedTask && <ArrowUpRight size={14} aria-hidden="true" />}
-                            </button>
-                          </div>
-                        </div>
-                        {liveCreatedTask?.progress && <div className="task-progress">{liveCreatedTask.progress.summary}</div>}
-                        {liveCreatedTask?.consumption && <small>已知 {liveCreatedTask.consumption.total.toLocaleString()} Token · 有用量记录 {liveCreatedTask.consumption.known}/{liveCreatedTask.consumption.calls}</small>}
-                        {liveCreatedTask?.latestResult && (
-                          <section aria-label="子代理最新结果">
-                            {liveCreatedTask.latestResult.error && <p role="alert">{liveCreatedTask.latestResult.error}</p>}
-                            {liveCreatedTask.permLevel === "read_only" && !liveCreatedTask.latestResult.delivery &&
-                              <p>历史结果未核验，请打开任务查看。</p>}
-                            {(liveCreatedTask.permLevel !== "read_only" || liveCreatedTask.latestResult.delivery?.reviewed ||
-                              liveCreatedTask.latestResult.delivery?.status === "complete") &&
-                              <MarkdownContent content={liveCreatedTask.latestResult.summary} />}
-                            {liveCreatedTask.latestResult.files.map(file => (
-                              <button key={file} type="button" className="btn btn-ghost"
-                                onClick={() => onOpenTask(liveCreatedTask.id)}>查看改动 · {file}</button>
-                            ))}
-                            {liveCreatedTask.latestResult.summary.length >= 6000 && <p>完整内容请打开任务查看。</p>}
-                            {liveCreatedTask.latestResult.delivery?.reviewed && liveCreatedTask.latestResult.delivery.status === "complete" && liveCreatedTask.latestResult.summary &&
-                              activeProject?.id === liveCreatedTask.projectId && effectiveScope === "project" && (
-                              <button className="btn" type="button" onClick={() => void onSubmitAssistant({
-                                projectId: liveCreatedTask.projectId ?? undefined,
-                                referenceRunId: liveCreatedTask.latestResult?.runId,
-                                text: "基于这份分析结果开发并验证修复", scopeLabel,
-                                executorId: executorId || undefined, modelId: modelId || undefined,
-                                reasoningEffort: reasoningEffort || undefined, approvalPolicy: selectedPolicy || undefined,
-                                expectedBranch: deliveryMode==="direct" ? activeProject?.currentBranch ?? "" : undefined,
-        deliveryMode,
-                              })}>基于此结果开发</button>
-                            )}
-                          </section>
+                      <SubtaskReceiptCard
+                        result={r}
+                        liveTask={liveCreatedTask}
+                        canAttach={Boolean(
+                          liveCreatedTask &&
+                            liveCreatedTask.status !== "archived" &&
+                            liveCreatedTask.status !== "cancelled" &&
+                            effectiveScope === "project"
                         )}
-                        {r.task.dispatchContext && (
-                          <details className="context-receipt">
-                            <summary>查看实际派发内容</summary>
-                            <p>{r.task.goal}</p>
-                            <p>引用来源 {r.task.dispatchContext.sourceId}</p>
-                            <div>{r.task.dispatchContext.excerpt}</div>
-                          </details>
+                        canDevelopFromResult={Boolean(
+                          liveCreatedTask?.latestResult?.delivery?.reviewed &&
+                            liveCreatedTask.latestResult.delivery.status === "complete" &&
+                            liveCreatedTask.latestResult.summary &&
+                            activeProject?.id === liveCreatedTask.projectId &&
+                            effectiveScope === "project"
                         )}
-                        {r.routingReason && (
-                          <div style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
-                            分流说明：{r.routingReason}
-                          </div>
-                        )}
-                      </div>
+                        receiptActionLabel={liveCreatedTask ? receiptActionLabel(liveCreatedTask.status) : "已删除"}
+                        onAttachTask={onAttachTask}
+                        onOpenTask={onOpenTask}
+                        onDevelopFromResult={() => {
+                          if (!liveCreatedTask) return;
+                          void onSubmitAssistant({
+                            projectId: liveCreatedTask.projectId ?? undefined,
+                            referenceRunId: liveCreatedTask.latestResult?.runId,
+                            text: "基于这份分析结果开发并验证修复",
+                            scopeLabel,
+                            executorId: executorId || undefined,
+                            modelId: modelId || undefined,
+                            reasoningEffort: reasoningEffort || undefined,
+                            approvalPolicy: selectedPolicy || undefined,
+                            expectedBranch: deliveryMode === "direct" ? activeProject?.currentBranch ?? "" : undefined,
+                            deliveryMode,
+                          });
+                        }}
+                      />
                     )}
 
                     {r?.action === "task_appended" && (

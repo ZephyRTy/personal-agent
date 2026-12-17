@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { normalizePlanSteps } from "@personal-agent/shared";
-import { formatElapsedDuration, formatProgressSummary } from "../../../apps/desktop/src/lib/format-progress.ts";
+import {
+  deriveFallbackPlanSteps,
+  formatElapsedDuration,
+  formatProgressSummary,
+} from "../../../apps/desktop/src/lib/format-progress.ts";
 import { tokenizeCode } from "../../../apps/desktop/src/lib/code-highlight.ts";
 
 test("normalizePlanSteps maps Codex and AGY plan payloads cleanly", () => {
@@ -69,4 +73,25 @@ test("tokenizeCode highlights tokens while preserving exact source text", () => 
   assert.ok(tokens.some((t) => t.kind === "keyword" && t.text === "export"));
   assert.ok(tokens.some((t) => t.kind === "number" && t.text === "42"));
   assert.ok(tokens.some((t) => t.kind === "string" && t.text === `"ok"`));
+});
+
+test("deriveFallbackPlanSteps extracts concise milestone steps from commentary progress", () => {
+  const events = [
+    { eventType: "run_progress", runId: "r1", payload: { text: "运行命令 · npm test", channel: "tool_update" } },
+    { eventType: "run_progress", runId: "r1", payload: { text: "我会先确认隔离工作区。然后再复现误判。" } },
+    { eventType: "run_progress", runId: "r1", payload: { text: "已复现两个误判，开始修复分类逻辑。" } },
+    { eventType: "run_progress", runId: "r1", payload: { text: "本轮重复查阅相同内容，已记录供复核" } },
+  ];
+
+  const running = deriveFallbackPlanSteps(events, "r1", true);
+  assert.deepEqual(running, [
+    { title: "我会先确认隔离工作区", status: "done" },
+    { title: "已复现两个误判，开始修复分类逻辑", status: "in_progress" },
+  ]);
+
+  const finished = deriveFallbackPlanSteps(events, "r1", false);
+  assert.deepEqual(finished, [
+    { title: "我会先确认隔离工作区", status: "done" },
+    { title: "已复现两个误判，开始修复分类逻辑", status: "done" },
+  ]);
 });

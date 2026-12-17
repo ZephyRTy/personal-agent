@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { SlidersHorizontal } from "lucide-react";
+import { ChevronRight, SlidersHorizontal } from "lucide-react";
 import type { HarnessApiClient, TaskDetailPayload } from "../lib/client.ts";
 import { friendlyEventSummary, friendlyExecutorName } from "../lib/labels.ts";
+
+function formatLocalClock(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso.slice(11, 19);
+  return new Date(ts).toLocaleTimeString([], { hour12: false });
+}
 
 interface TaskOptionsPopoverProps {
   client: HarnessApiClient;
@@ -185,26 +191,33 @@ export function TaskOptionsPopover({
 
           {timelineEvents.length > 0 && (
             <div className="popover-section">
-              <div className="popover-section-title">
-                <span>进度与校验依据</span>
-                <span style={{ fontWeight: 400, color: "var(--ink-muted)" }}>最近 {timelineEvents.length} 条</span>
-              </div>
-              <div className="timeline-mini-list">
-                {timelineEvents.map((e) => (
-                  <div key={e.seq} className="timeline-mini-item">
-                    <span className="mono" style={{ color: "var(--ink-muted)" }}>
-                      #{e.seq} {e.createdAt.slice(11, 19)}
-                    </span>{" "}
-                    {e.payload.kind === "shadow_result"
-                      ? `历史监督 · ${e.payload.triggers} · 依据 #${e.payload.sources} · ${e.payload.durationMs}ms · ${e.payload.summary}`
-                      : e.eventType === "verification"
-                        ? [e.payload.command, e.payload.status, e.payload.reason, e.payload.artifactId]
-                            .filter(Boolean)
-                            .join(" · ")
-                        : friendlyEventSummary(e.eventType, e.payload)}
+              <details className="popover-disclosure">
+                <summary className="popover-disclosure-summary">
+                  <span className="popover-disclosure-title">
+                    <ChevronRight size={13} className="popover-disclosure-chevron" aria-hidden="true" />
+                    <span>进度与校验依据</span>
+                  </span>
+                  <span className="popover-disclosure-meta">最近 {timelineEvents.length} 条</span>
+                </summary>
+                <div className="popover-disclosure-body">
+                  <div className="timeline-mini-list">
+                    {timelineEvents.map((e) => (
+                      <div key={e.seq} className="timeline-mini-item">
+                        <span className="mono" style={{ color: "var(--ink-muted)", fontSize: "11px" }}>
+                          {formatLocalClock(e.createdAt)}
+                        </span>{" "}
+                        {e.payload.kind === "shadow_result"
+                          ? `历史监督 · ${e.payload.triggers} · 依据 #${e.payload.sources} · ${e.payload.durationMs}ms · ${e.payload.summary}`
+                          : e.eventType === "verification"
+                            ? [e.payload.command, e.payload.status, e.payload.reason, e.payload.artifactId]
+                                .filter(Boolean)
+                                .join(" · ")
+                            : friendlyEventSummary(e.eventType, e.payload)}
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
+                </div>
+              </details>
             </div>
           )}
         </div>
