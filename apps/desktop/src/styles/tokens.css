@@ -1,62 +1,67 @@
-/* Clean White + Low-Saturation Mist Blue Theme
-   Light-first default with optional dark/system override via data-theme on :root */
+/* True Linear-style Monochrome Precision Tokens
+   Pure ultra-low-chroma neutrals (95%+ of UI) + charcoal/ivory primary actions + restrained semantic dots */
 :root {
   color-scheme: light;
 
-  /* Crisp white canvas + low-saturation mist-blue surfaces */
-  --bg-canvas: oklch(99.8% 0.002 240);
-  --bg-sidebar: oklch(96.8% 0.011 238);
-  --bg-panel: oklch(98.4% 0.007 238);
-  --bg-hover: oklch(94.4% 0.016 238);
-  --bg-active: oklch(91.6% 0.026 238);
-  --bg-bubble: oklch(95.2% 0.018 238);
+  /* Crisp neutral canvas + subtle architectural gray layers */
+  --bg-canvas: oklch(99.6% 0.001 260);
+  --bg-sidebar: oklch(97.2% 0.003 260);
+  --bg-panel: oklch(98.4% 0.002 260);
+  --bg-hover: oklch(94.8% 0.004 260);
+  --bg-active: oklch(92.6% 0.006 260);
+  --bg-bubble: oklch(95.6% 0.004 260);
   --bg-elevated: oklch(100% 0 0);
 
-  /* Cool slate ink hierarchy (WCAG AA compliant on canvas & sidebar) */
-  --ink-primary: oklch(24% 0.024 245);
-  --ink-secondary: oklch(42% 0.024 242);
-  --ink-muted: oklch(49% 0.018 240);
+  /* Crisp graphite ink hierarchy */
+  --ink-primary: oklch(18% 0.008 260);
+  --ink-secondary: oklch(42% 0.008 260);
+  --ink-muted: oklch(52% 0.007 260);
 
-  /* Delicate ice-blue hairline borders */
-  --border: oklch(90.8% 0.015 238);
-  --border-strong: oklch(83.5% 0.026 238);
-  --accent-border: oklch(84.5% 0.045 238);
+  /* Ultra-clean neutral hairlines */
+  --border: oklch(91.2% 0.004 260);
+  --border-strong: oklch(83.5% 0.007 260);
+  --accent-border: oklch(72% 0.025 260);
 
-  /* Primary action: calm low-saturation slate-sky blue (WCAG AA contrast with white ink) */
-  --btn-primary-bg: oklch(55% 0.088 240);
-  --btn-primary-hover: oklch(49% 0.095 240);
-  --btn-primary-ink: oklch(99.5% 0.002 240);
+  /* Primary action: refined dark charcoal (Linear / Vercel monochrome authority) */
+  --btn-primary-bg: oklch(21% 0.008 260);
+  --btn-primary-hover: oklch(28% 0.008 260);
+  --btn-primary-ink: oklch(99% 0 0);
 
-  /* Destructive solid button tokens (decoupled from semantic text ink) */
-  --btn-danger-bg: oklch(53% 0.145 18);
-  --btn-danger-hover: oklch(47% 0.155 18);
-  --btn-danger-ink: oklch(99.5% 0.002 240);
+  /* Destructive solid button */
+  --btn-danger-bg: oklch(52% 0.145 22);
+  --btn-danger-hover: oklch(46% 0.155 22);
+  --btn-danger-ink: oklch(99% 0 0);
 
-  /* Semantic soft tints (harmonized with white + mist-blue base) */
-  --blue: oklch(50% 0.1 240);
-  --blue-bg: oklch(95.4% 0.018 238);
+  /* Restrained semantic accents (used sparingly for dots, badges & status text) */
+  --blue: oklch(52% 0.13 262);
+  --blue-bg: oklch(95.8% 0.015 262);
 
-  --sage: oklch(44% 0.095 162);
-  --sage-bg: oklch(96.4% 0.016 162);
-  --sage-border: oklch(88% 0.032 162);
+  --sage: oklch(45% 0.095 156);
+  --sage-bg: oklch(96.5% 0.01 156);
+  --sage-border: oklch(88% 0.022 156);
 
-  --amber: oklch(50% 0.12 65);
-  --amber-bg: oklch(97.2% 0.02 78);
-  --amber-border: oklch(89% 0.045 75);
+  --amber: oklch(51% 0.11 66);
+  --amber-bg: oklch(97% 0.012 72);
+  --amber-border: oklch(89% 0.028 70);
 
-  --rose: oklch(52% 0.135 18);
-  --rose-bg: oklch(96.8% 0.018 18);
-  --rose-border: oklch(88.5% 0.038 18);
+  --rose: oklch(52% 0.135 22);
+  --rose-bg: oklch(96.8% 0.012 22);
+  --rose-border: oklch(88.5% 0.03 22);
 
-  --shadow-composer: 0 2px 12px oklch(35% 0.03 240 / 0.06), 0 1px 2px oklch(35% 0.03 240 / 0.04);
-  --shadow-popover: 0 8px 24px oklch(30% 0.03 240 / 0.10), 0 1px 3px oklch(30% 0.03 240 / 0.05);
+  /* Architectural multi-layer shadows */
+  --highlight-top: inset 0 1px 0 oklch(100% 0 0 / 0.8);
+  --shadow-xs: 0 1px 2px oklch(16% 0.008 260 / 0.05);
+  --shadow-btn-primary: inset 0 1px 0 oklch(100% 0 0 / 0.14), 0 1px 2px oklch(14% 0.01 260 / 0.2);
+  --shadow-composer: 0 2px 12px oklch(16% 0.008 260 / 0.05), 0 1px 2px oklch(16% 0.008 260 / 0.04);
+  --shadow-popover: 0 12px 32px oklch(16% 0.01 260 / 0.1), 0 2px 6px oklch(16% 0.01 260 / 0.05);
+  --shadow-card-hover: 0 4px 12px oklch(16% 0.01 260 / 0.06), 0 1px 2px oklch(16% 0.01 260 / 0.04);
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
-  --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, monospace;
-  --radius-sm: 6px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Monaco, monospace;
+  --radius-sm: 7px;
   --radius-md: 10px;
   --radius-lg: 14px;
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 
   accent-color: var(--btn-primary-bg);
 }
@@ -64,47 +69,53 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg-canvas: oklch(17.5% 0.014 242);
-  --bg-sidebar: oklch(14.8% 0.014 242);
-  --bg-panel: oklch(20% 0.016 242);
-  --bg-hover: oklch(23.5% 0.02 242);
-  --bg-active: oklch(27% 0.032 240);
-  --bg-bubble: oklch(23.5% 0.024 240);
-  --bg-elevated: oklch(21% 0.018 242);
+  /* True Linear deep obsidian 3-tier elevation */
+  --bg-sidebar: oklch(12.8% 0.006 260);
+  --bg-canvas: oklch(15.2% 0.006 260);
+  --bg-panel: oklch(17.8% 0.007 260);
+  --bg-hover: oklch(21.2% 0.008 260);
+  --bg-active: oklch(23.5% 0.01 260);
+  --bg-bubble: oklch(20.8% 0.008 260);
+  --bg-elevated: oklch(19.6% 0.008 260);
 
-  --ink-primary: oklch(94% 0.008 240);
-  --ink-secondary: oklch(76% 0.014 240);
-  --ink-muted: oklch(64% 0.014 240);
+  --ink-primary: oklch(93.5% 0.004 260);
+  --ink-secondary: oklch(72% 0.007 260);
+  --ink-muted: oklch(57% 0.007 260);
 
-  --border: oklch(28% 0.018 242);
-  --border-strong: oklch(35% 0.025 240);
-  --accent-border: oklch(40% 0.05 240);
+  --border: oklch(25.5% 0.007 260);
+  --border-strong: oklch(33% 0.01 260);
+  --accent-border: oklch(44% 0.03 262);
 
-  --btn-primary-bg: oklch(72% 0.085 238);
-  --btn-primary-hover: oklch(77% 0.09 238);
-  --btn-primary-ink: oklch(16% 0.02 242);
+  /* Crisp ivory primary action on obsidian */
+  --btn-primary-bg: oklch(94% 0.004 260);
+  --btn-primary-hover: oklch(99% 0 0);
+  --btn-primary-ink: oklch(15% 0.008 260);
 
-  --btn-danger-bg: oklch(54% 0.155 18);
-  --btn-danger-hover: oklch(59% 0.16 18);
-  --btn-danger-ink: oklch(98.5% 0.004 240);
+  --btn-danger-bg: oklch(52% 0.155 22);
+  --btn-danger-hover: oklch(57% 0.16 22);
+  --btn-danger-ink: oklch(98.5% 0.004 260);
 
-  --blue: oklch(74% 0.095 238);
-  --blue-bg: oklch(24% 0.032 240);
+  --blue: oklch(72% 0.125 262);
+  --blue-bg: oklch(23% 0.025 262);
 
-  --sage: oklch(72% 0.095 162);
-  --sage-bg: oklch(23% 0.025 162);
-  --sage-border: oklch(33% 0.045 162);
+  --sage: oklch(72% 0.095 156);
+  --sage-bg: oklch(21% 0.018 156);
+  --sage-border: oklch(31% 0.032 156);
 
-  --amber: oklch(78% 0.115 75);
-  --amber-bg: oklch(24% 0.03 72);
-  --amber-border: oklch(36% 0.055 72);
+  --amber: oklch(78% 0.115 72);
+  --amber-bg: oklch(22% 0.02 70);
+  --amber-border: oklch(33% 0.04 70);
 
-  --rose: oklch(72% 0.125 18);
-  --rose-bg: oklch(24% 0.032 18);
-  --rose-border: oklch(36% 0.055 18);
+  --rose: oklch(72% 0.13 22);
+  --rose-bg: oklch(22% 0.024 22);
+  --rose-border: oklch(34% 0.042 22);
 
-  --shadow-composer: 0 4px 16px oklch(0% 0 0 / 0.28);
-  --shadow-popover: 0 10px 28px oklch(0% 0 0 / 0.38);
+  --highlight-top: inset 0 1px 0 oklch(100% 0 0 / 0.07);
+  --shadow-xs: 0 1px 2px oklch(0% 0 0 / 0.3), inset 0 1px 0 oklch(100% 0 0 / 0.05);
+  --shadow-btn-primary: 0 1px 3px oklch(0% 0 0 / 0.35);
+  --shadow-composer: 0 8px 24px oklch(0% 0 0 / 0.35), inset 0 1px 0 oklch(100% 0 0 / 0.06);
+  --shadow-popover: 0 16px 40px oklch(0% 0 0 / 0.52), inset 0 1px 0 oklch(100% 0 0 / 0.07);
+  --shadow-card-hover: 0 6px 18px oklch(0% 0 0 / 0.34), inset 0 1px 0 oklch(100% 0 0 / 0.06);
 }
 
 *,
@@ -123,12 +134,13 @@ body,
   color: var(--ink-primary);
   font-family: var(--font-sans);
   font-size: 14px;
-  line-height: 1.65;
+  line-height: 1.62;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
 }
 
 :where(button, a, input, textarea, select, [tabindex]):focus-visible {
-  outline: 2px solid var(--blue);
+  outline: 2px solid var(--border-strong);
   outline-offset: 2px;
 }
 

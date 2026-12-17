@@ -233,7 +233,7 @@ export const WsServerMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("stream_delta"),
     taskId: z.string(),
     runId: z.string(),
-    channel: z.enum(["thought", "text", "tool_call", "tool_update", "terminal", "diagnostic"]),
+    channel: z.enum(["thought", "text", "tool_call", "tool_update", "terminal", "diagnostic", "plan"]),
     data: z.record(z.unknown()),
     timestamp: z.string(),
   }),

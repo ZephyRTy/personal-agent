@@ -1,35 +1,39 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   createLatestRequestGuard,
+  normalizePlanSteps,
   type ApprovalPolicy,
   type ContextSelection,
   type ExecutorConfig,
   type PermissionDecision,
   type Project,
   type Task,
+  type TaskPlanStep,
 } from "@personal-agent/shared";
-import { PanelLeftOpen } from "lucide-react";
-import { ChangesPanel } from "./components/ChangesPanel.tsx";
+import { FileDiff, PanelLeftOpen } from "lucide-react";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import {
   ConfirmDestructiveDialog,
   type DestructiveDialogRequest,
 } from "./components/ConfirmDestructiveDialog.tsx";
+import { DiffPanel, type DiffSourceMode } from "./components/DiffPanel.tsx";
 import { GlobalAssistantView, type GlobalFeedEntry } from "./components/GlobalAssistantView.tsx";
 import { KanbanBoardView } from "./components/KanbanBoardView.tsx";
 import { SettingsSheet, type ThemePreference } from "./components/SettingsSheet.tsx";
 import { Sidebar, type AppView } from "./components/Sidebar.tsx";
 import { TaskWorkspace } from "./components/TaskWorkspace.tsx";
+import { ToastHost } from "./components/ToastHost.tsx";
 import { HarnessApiClient, type DaemonConnection, type TaskDetailPayload } from "./lib/client.ts";
+import { pushToast } from "./lib/toast.ts";
 import { createWorkspaceRefresh } from "./lib/workspace-refresh.ts";
 
 const STORAGE_ACTIVE_PROJECT = "harness.activeProjectId";
 const STORAGE_LAST_TASK_MAP = "harness.lastTaskByProject";
 const STORAGE_SIDEBAR_COLLAPSED = "harness.sidebarCollapsed";
 const STORAGE_RIGHT_PANEL_WIDTH = "harness.rightPanelWidth";
-const DEFAULT_RIGHT_PANEL_WIDTH = 400;
-const MIN_RIGHT_PANEL_WIDTH = 340;
-const MAX_RIGHT_PANEL_WIDTH = 620;
+const DEFAULT_RIGHT_PANEL_WIDTH = 440;
+const MIN_RIGHT_PANEL_WIDTH = 360;
+const MAX_RIGHT_PANEL_WIDTH = 1080;
 
 function loadLastTaskMap(): Record<string, string> {
   try {
@@ -82,6 +86,8 @@ export function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [taskDetail, setTaskDetail] = useState<TaskDetailPayload | null>(null);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const [diffSourceMode, setDiffSourceMode] = useState<DiffSourceMode>("task");
+  const [diffPanelWide, setDiffPanelWide] = useState(false);
 
   const [assistantFeed, setAssistantFeed] = useState<GlobalFeedEntry[]>([]);
   const [assistantDraftByScope, setAssistantDraftByScope] = useState<Record<string, string>>({});
@@ -93,6 +99,7 @@ export function App() {
   >({});
   const [streamLogs, setStreamLogs] = useState<Record<string, string[]>>({});
   const [liveTextByRun, setLiveTextByRun] = useState<Record<string, string>>({});
+  const [livePlanByTask, setLivePlanByTask] = useState<Record<string, TaskPlanStep[]>>({});
   const [draftByTask, setDraftByTask] = useState<Record<string, string>>({});
 
   const [theme, setTheme] = useState<ThemePreference>(() => {
@@ -189,17 +196,17 @@ export function App() {
       const mod = e.metaKey || e.ctrlKey;
       if (!mod || e.altKey) return;
       const key = e.key.toLowerCase();
-      if (key === "k") {
+      if (key === "k" || e.code === "KeyK") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
         return;
       }
-      if (e.key === "\\") {
+      if (e.key === "\\" || e.code === "Backslash") {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
         return;
       }
-      if (e.key === "." && activeView === "task" && taskDetail !== null) {
+      if ((e.key === "." || e.code === "Period") && (activeProjectIdRef.current || taskDetail !== null)) {
         e.preventDefault();
         setRightPanelOpen((v) => !v);
         return;
@@ -207,19 +214,16 @@ export function App() {
       if (e.key === "1") {
         e.preventDefault();
         setActiveView("assistant");
-        setRightPanelOpen(false);
         return;
       }
       if (e.key === "2" && activeProjectIdRef.current) {
         e.preventDefault();
         setActiveView("board");
-        setRightPanelOpen(false);
         return;
       }
       if (e.key === "3") {
         e.preventDefault();
         setActiveView("settings");
-        setRightPanelOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -244,6 +248,7 @@ export function App() {
       return;
     }
     setTaskDetail(det);
+    setDiffSourceMode("task");
     if (autoRightPanel) {
       setRightPanelOpen(
         Boolean(det && det.task.status === "ready_for_review" && (det.snapshots[0]?.changedFiles.length ?? 0) > 0)
@@ -330,7 +335,7 @@ export function App() {
       onMessage: (msg) => {
         if (msg.type === "replay_complete") refresh.replayed();
         if (msg.type === "event") {
-          const { eventType, runId } = msg.event;
+          const { eventType, runId, taskId } = msg.event;
           if (eventType === "run_finished" && runId) {
             setLiveTextByRun((prev) => {
               if (!(runId in prev)) return prev;
@@ -338,9 +343,24 @@ export function App() {
               delete next[runId];
               return next;
             });
+            if (taskId) {
+              setLivePlanByTask((prev) => {
+                if (!(taskId in prev)) return prev;
+                const next = { ...prev };
+                delete next[taskId];
+                return next;
+              });
+            }
           }
           refresh.event();
         } else if (msg.type === "stream_delta") {
+          if (msg.channel === "plan") {
+            const steps = normalizePlanSteps(msg.data.steps);
+            if (steps.length > 0) {
+              setLivePlanByTask((prev) => ({ ...prev, [msg.taskId]: steps }));
+            }
+            return;
+          }
           const rawText =
             msg.channel === "text" || msg.channel === "thought" || msg.channel === "terminal"
               ? String(msg.data.text ?? "")
@@ -440,16 +460,12 @@ export function App() {
     setTaskDetail(null);
     setRightPanelOpen(false);
     setActiveView("assistant");
-    setProjectBanner(
+    pushToast(
+      created.project.isGitRepo ? "sage" : "amber",
       created.project.isGitRepo
-        ? {
-            tone: "sage",
-            text: `已添加 Git 项目「${created.project.name}」（分支 ${created.project.defaultBranch ?? "HEAD"}）：代码改动将在独立分支推进，验收后再应用或合并。`,
-          }
-        : {
-            tone: "amber",
-            text: `已添加普通目录「${created.project.name}」（非 Git 仓库）：任务将直接在该目录内工作，同一时间仅允许一个任务写入。`,
-          }
+        ? `已添加 Git 项目「${created.project.name}」（分支 ${created.project.defaultBranch ?? "HEAD"}），改动将在独立分支推进。`
+        : `已添加普通目录「${created.project.name}」（非 Git），任务将直接在该目录内串行工作。`,
+      5200
     );
     await refreshAll(client, null);
   }, [client, handleSelectProject, refreshAll]);
@@ -734,18 +750,21 @@ export function App() {
     );
   }
 
-  const showRightPanel = activeView === "task" && rightPanelOpen && taskDetail !== null;
+  const activeTaskDetail =
+    activeView === "task" && taskDetail && taskDetail.task.id === selectedTaskId ? taskDetail : null;
+  const canOpenDiffPanel = Boolean(activeProject || activeTaskDetail);
+  const showRightPanel = rightPanelOpen && canOpenDiffPanel;
   const taskProject = taskDetail?.task.projectId
     ? projects.find((p) => p.id === taskDetail.task.projectId) ?? activeProject
     : activeProject;
 
   const shellStyle = {
-    "--right-panel-width": `${rightPanelWidth}px`,
+    "--right-panel-width": diffPanelWide ? "min(72vw, 1020px)" : `${rightPanelWidth}px`,
   } as CSSProperties;
 
   return (
     <div
-      className={`app-shell ${showRightPanel ? "with-right-panel" : ""} ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}
+      className={`app-shell ${showRightPanel ? "with-right-panel" : ""} ${diffPanelWide && showRightPanel ? "right-panel-wide" : ""} ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}
       style={shellStyle}
     >
       {!sidebarCollapsed && (
@@ -762,7 +781,7 @@ export function App() {
           onAddProjectFolder={handleAddProjectFolder}
           onSelectView={(v) => {
             setActiveView(v);
-            if (v !== "task") setRightPanelOpen(false);
+            if (v !== "task") setDiffSourceMode("workspace");
           }}
           onSelectTask={(id) => void handleSelectTask(id)}
           onCollapseSidebar={() => setSidebarCollapsed(true)}
@@ -771,17 +790,6 @@ export function App() {
       )}
 
       <main className="main-canvas">
-        {sidebarCollapsed && (
-          <button
-            type="button"
-            className="icon-btn sidebar-expand-fab"
-            title="展开左侧栏 (⌘\)"
-            aria-label="展开左侧栏"
-            onClick={() => setSidebarCollapsed(false)}
-          >
-            <PanelLeftOpen size={15} aria-hidden="true" />
-          </button>
-        )}
         {loadError && <div className="delivery-bar rose" role="alert">
           {loadError}
           <button type="button" className="btn" onClick={() => void refreshAll(client)}>重新加载</button>
@@ -869,9 +877,13 @@ export function App() {
             }
             liveStreamLines={streamLogs[taskDetail.task.id] ?? []}
             liveAssistantText={liveTextByRun[taskDetail.task.activeRunId ?? ""] ?? ""}
+            livePlanSteps={livePlanByTask[taskDetail.task.id]}
             rightPanelOpen={rightPanelOpen}
             defaultIde={defaultIde}
-            onToggleRightPanel={(open) => setRightPanelOpen((prev) => (open !== undefined ? open : !prev))}
+            onToggleRightPanel={(open) => {
+              setDiffSourceMode("task");
+              setRightPanelOpen((prev) => (open !== undefined ? open : !prev));
+            }}
             onRefresh={() => refreshAll(client, taskDetail.task.id)}
             onRequestDiscard={() => void openDestructiveConfirm("discard", taskDetail.task.id)}
             onRequestDelete={() => void openDestructiveConfirm("delete", taskDetail.task.id)}
@@ -909,20 +921,59 @@ export function App() {
             onChanged={() => refreshAll(client)}
           />
         )}
+
+        {sidebarCollapsed && (
+          <button
+            type="button"
+            className="icon-btn sidebar-expand-fab"
+            title="展开左侧栏 (⌘\)"
+            aria-label="展开左侧栏"
+            onClick={() => setSidebarCollapsed(false)}
+          >
+            <PanelLeftOpen size={15} aria-hidden="true" />
+          </button>
+        )}
+        {activeView !== "task" && canOpenDiffPanel && (
+          <button
+            type="button"
+            className={`btn btn-ghost global-diff-toggle-fab ${showRightPanel ? "active" : ""}`}
+            title="独立 Diff 面板 (⌘.)"
+            aria-label={showRightPanel ? "收起 Diff 面板" : "打开 Diff 面板"}
+            onClick={() => {
+              setDiffSourceMode("workspace");
+              setRightPanelOpen((v) => !v);
+            }}
+          >
+            <FileDiff size={14} aria-hidden="true" />
+            <span>{showRightPanel ? "收起 Diff" : "Diff"}</span>
+          </button>
+        )}
       </main>
 
-      {showRightPanel && taskDetail && taskDetail.task.id === selectedTaskId && (
-        <ChangesPanel
-          key={taskDetail.task.id}
+      {showRightPanel && (
+        <DiffPanel
           client={client}
-          detail={taskDetail}
+          activeProject={taskProject ?? activeProject}
+          taskDetail={activeTaskDetail}
+          sourceMode={activeTaskDetail ? diffSourceMode : "workspace"}
+          onChangeSourceMode={setDiffSourceMode}
           defaultIde={defaultIde}
-          onClose={() => setRightPanelOpen(false)}
-          onRefresh={() => refreshAll(client, taskDetail.task.id)}
-          onResize={(nextWidth) =>
-            setRightPanelWidth(Math.min(MAX_RIGHT_PANEL_WIDTH, Math.max(MIN_RIGHT_PANEL_WIDTH, nextWidth)))
-          }
-          onResetWidth={() => setRightPanelWidth(DEFAULT_RIGHT_PANEL_WIDTH)}
+          isWide={diffPanelWide}
+          onToggleWide={() => setDiffPanelWide((v) => !v)}
+          onClose={() => {
+            setRightPanelOpen(false);
+            setDiffPanelWide(false);
+          }}
+          onRefreshTask={activeTaskDetail ? () => refreshAll(client, activeTaskDetail.task.id) : undefined}
+          onResize={(nextWidth) => {
+            setDiffPanelWide(false);
+            const maxW = Math.min(MAX_RIGHT_PANEL_WIDTH, Math.round(window.innerWidth * 0.78));
+            setRightPanelWidth(Math.min(maxW, Math.max(MIN_RIGHT_PANEL_WIDTH, nextWidth)));
+          }}
+          onResetWidth={() => {
+            setDiffPanelWide(false);
+            setRightPanelWidth(DEFAULT_RIGHT_PANEL_WIDTH);
+          }}
         />
       )}
 
@@ -933,14 +984,14 @@ export function App() {
         activeProject={activeProject}
         tasks={tasks}
         activeView={activeView}
-        canToggleRightPanel={activeView === "task" && taskDetail !== null}
+        canToggleRightPanel={canOpenDiffPanel}
         sidebarCollapsed={sidebarCollapsed}
         theme={theme}
         onSelectProject={(pid) => void handleSelectProject(pid)}
         onSelectTask={(id) => void handleSelectTask(id)}
         onSelectView={(v) => {
           setActiveView(v);
-          if (v !== "task") setRightPanelOpen(false);
+          if (v !== "task") setDiffSourceMode("workspace");
         }}
         onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
         onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
@@ -956,6 +1007,8 @@ export function App() {
           void handleSelectTask(taskId).then(() => setRightPanelOpen(true));
         }}
       />
+
+      <ToastHost />
     </div>
   );
 }

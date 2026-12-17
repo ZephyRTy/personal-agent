@@ -84,6 +84,14 @@ export interface TaskDetailPayload {
   snapshotStale?: boolean;
 }
 
+export interface ProjectDiffPayload {
+  isGitRepo: boolean;
+  branch: string | null;
+  fullDiff: string;
+  truncated: boolean;
+  capturedAt: string;
+}
+
 export class HarnessApiClient {
   private conn: DaemonConnection;
   private ws: WebSocket | null = null;
@@ -229,6 +237,14 @@ export class HarnessApiClient {
   }
   deleteProject(id: string) {
     return this.request<{ deleted: boolean }>("DELETE", `/api/projects/${id}`);
+  }
+  getProjectDiff(id: string) {
+    return this.request<ProjectDiffPayload>("GET", `/api/projects/${id}/diff`);
+  }
+  openProjectInIde(id: string, ide: "cursor" | "vscode" | "antigravity" | "zed" | "finder") {
+    return this.request<{ opened: boolean; ide: string; path: string }>("POST", `/api/projects/${id}/open-ide`, {
+      ide,
+    });
   }
 
   listExecutors() {

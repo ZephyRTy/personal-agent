@@ -16,7 +16,7 @@ export interface UpstreamDiagnostic {
 }
 
 export interface StreamEvent {
-  channel: "progress" | "thought" | "text" | "tool_call" | "tool_update" | "terminal" | "diagnostic";
+  channel: "progress" | "thought" | "text" | "tool_call" | "tool_update" | "terminal" | "diagnostic" | "plan";
   data: Record<string, unknown>;
 }
 

@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { DEFAULT_DEEPSEEK_MODEL, resolveModelEffort } from "@personal-agent/shared";
 import type { ApprovalPolicy, ExecutorConfig, ExecutorModelCatalog, Project } from "@personal-agent/shared";
-import { FolderOpen, FolderPlus, RefreshCw, Trash2 } from "lucide-react";
+import { Activity, ChevronRight, FolderOpen, FolderPlus, Monitor, Moon, RefreshCw, Sun, Trash2 } from "lucide-react";
 import type { HarnessApiClient } from "../lib/client.ts";
 import { APPROVAL_POLICY_OPTIONS, friendlyExecutorName } from "../lib/labels.ts";
+import { pushToast } from "../lib/toast.ts";
 import { ConfirmDialog } from "./AppDialog.tsx";
 
 export type ThemePreference = "light" | "dark" | "system";
@@ -21,6 +22,23 @@ interface SettingsSheetProps {
   onSelectProject: (projectId: string) => void;
   onDeleteProject: (projectId: string) => Promise<void>;
   onChanged: () => Promise<void>;
+}
+
+function cleanExecutorSubtitle(displayName: string, shortName: string): string {
+  const escaped = shortName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const stripped = displayName
+    .replace(new RegExp(`^${escaped}\\s*(?:ACP\\s*)?`, "i"), "")
+    .replace(/^[/·-]\s*/, "")
+    .replace(/^\((.*)\)$/, "$1")
+    .trim();
+  return stripped || displayName;
+}
+
+function shortTime(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 export function SettingsSheet({
@@ -71,11 +89,16 @@ export function SettingsSheet({
       });
       const refreshed = await client.refreshExecutorModels("direct-llm").catch(() => null);
       await onChanged();
-      setBrainSavedMsg(refreshed?.catalog.source === "official_live" && !refreshed.catalog.failure
-        ? "已保存并刷新模型列表"
-        : "已保存，未能获取实时模型列表，请检查 API Key 和接口地址");
+      const msg =
+        refreshed?.catalog.source === "official_live" && !refreshed.catalog.failure
+          ? "已保存并同步模型列表"
+          : "已保存，但未能拉取实时模型列表，请检查 API Key 与地址";
+      setBrainSavedMsg(msg);
+      pushToast(refreshed?.catalog.source === "official_live" && !refreshed.catalog.failure ? "sage" : "amber", msg);
     } catch (err: any) {
-      setBrainSavedMsg(`保存失败：${err?.message ?? String(err)}`);
+      const msg = `保存失败：${err?.message ?? String(err)}`;
+      setBrainSavedMsg(msg);
+      pushToast("rose", msg);
     } finally {
       setSavingBrain(false);
     }
@@ -113,26 +136,41 @@ export function SettingsSheet({
     }
   };
 
+  const scrollToSection = (id: string) => {
+    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
   return (
     <>
       <div className="canvas-top-strip" />
       <div className="canvas-scroll">
-        <div className="reading-column">
-          <header className="doc-header">
+        <div className="reading-column settings-column">
+          <header className="settings-header">
             <h1 className="doc-title">设置</h1>
-            <div className="doc-meta-line">
-              <span>管理本地项目目录、外观偏好与 AI 助理连接</span>
-            </div>
+            <nav className="settings-anchor-nav" aria-label="设置分区导航">
+              <button type="button" className="settings-anchor-btn" onClick={() => scrollToSection("settings-projects")}>
+                本地项目
+              </button>
+              <button type="button" className="settings-anchor-btn" onClick={() => scrollToSection("settings-general")}>
+                外观与通用
+              </button>
+              <button type="button" className="settings-anchor-btn" onClick={() => scrollToSection("settings-brain")}>
+                对话主脑
+              </button>
+              <button type="button" className="settings-anchor-btn" onClick={() => scrollToSection("settings-executors")}>
+                AI 助理与模型
+              </button>
+            </nav>
           </header>
 
-          {/* Local Projects Management (folded cleanly into Settings) */}
-          <section className="clean-section">
-            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "12px 16px", flexWrap: "wrap" }}>
-              <div style={{ flex: "1 1 260px", minInlineSize: 0 }}>
-                <div style={{ fontWeight: 600, fontSize: "14px" }}>已添加的本地项目</div>
-                <div style={{ fontSize: "12.5px", color: "var(--ink-muted)", marginBlockStart: 2 }}>
-                  Git 项目默认隔离开发，可授权直接写入当前目录；非 Git 目录直接写入且串行互斥。审批方式采用「项目默认 + 单任务覆盖」两级控制。
-                </div>
+          {/* Section 1: Local Projects */}
+          <section id="settings-projects" className="clean-section settings-group">
+            <div className="settings-group-head">
+              <div className="settings-group-copy">
+                <h2 className="settings-group-title">已添加的本地项目</h2>
+                <p className="settings-group-desc">
+                  管理开发模式、默认审批级别与自动分流策略
+                </p>
               </div>
               <button
                 type="button"
@@ -159,319 +197,350 @@ export function SettingsSheet({
             )}
 
             {projects.length === 0 ? (
-              <div style={{ fontSize: "13px", color: "var(--ink-muted)", paddingBlock: 6 }}>
+              <div className="settings-surface settings-empty-card">
                 还没有添加本地目录，点击右上角「添加目录」选择一个代码仓库即可开始。
               </div>
             ) : (
-              projects.map(p=><ProjectRow key={p.id} p={p} isCurrent={p.id===activeProjectId} client={client}
-                {...{onChanged,onSelectProject,onDeleteProject,setProjectError}} />)
+              <div className="settings-project-list">
+                {projects.map((p) => (
+                  <ProjectRow
+                    key={p.id}
+                    p={p}
+                    isCurrent={p.id === activeProjectId}
+                    client={client}
+                    {...{ onChanged, onSelectProject, onDeleteProject, setProjectError }}
+                  />
+                ))}
+              </div>
             )}
           </section>
 
-          <section className="clean-section">
-            <div style={{ fontWeight: 600, fontSize: "14px" }}>外观与编辑器</div>
-            <div className="clean-row">
-              <div>
-                <div style={{ fontWeight: 500 }}>界面主题</div>
-                <div style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>默认清新纯白 + 低饱和度浅蓝主题，长时间阅读更舒缓</div>
+          {/* Section 2: General & Appearance */}
+          <section id="settings-general" className="settings-group">
+            <div className="settings-group-head">
+              <div className="settings-group-copy">
+                <h2 className="settings-group-title">外观与通用</h2>
+                <p className="settings-group-desc">主题外观、外部编辑器与本机数据位置</p>
               </div>
-              <select
-                aria-label="界面主题"
-                className="agent-select"
-                value={theme}
-                onChange={(e) => onChangeTheme(e.target.value as ThemePreference)}
-              >
-                <option value="light">浅色（推荐）</option>
-                <option value="dark">深色</option>
-                <option value="system">跟随系统</option>
-              </select>
             </div>
 
-            <div className="clean-row">
-              <div>
-                <div style={{ fontWeight: 500 }}>默认代码编辑器</div>
-                <div style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>点击「在 IDE 打开」时呼出的应用</div>
-              </div>
-              <select
-                aria-label="默认代码编辑器"
-                className="agent-select"
-                value={defaultIde}
-                onChange={(e) =>
-                  onChangeDefaultIde(e.target.value as "cursor" | "vscode" | "antigravity" | "zed" | "finder")
-                }
-              >
-                <option value="cursor">Cursor</option>
-                <option value="antigravity">Antigravity</option>
-                <option value="vscode">VS Code</option>
-                <option value="zed">Zed</option>
-                <option value="finder">Finder</option>
-              </select>
-            </div>
-
-            <div className="clean-row">
-              <div>
-                <div style={{ fontWeight: 500 }}>本地数据与备份</div>
-                <div style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>你的任务记录与改动全部保存在本机</div>
-              </div>
-              <button type="button" className="btn" onClick={() => void window.harnessDesktop?.openDataDir()}>
-                <FolderOpen size={14} aria-hidden="true" />
-                <span>打开文件夹</span>
-              </button>
-            </div>
-
-            {/* S0: Read-only runtime identity block (never exposes authToken) */}
-            <div className="clean-row" style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
-              <div style={{ fontWeight: 500, fontSize: "13px" }}>
-                当前实例身份（{client.connection.instanceLabel ?? "常规版"}）
-              </div>
-              <div className="mono" style={{ fontSize: "11.5px", color: "var(--ink-muted)", lineHeight: 1.65 }}>
+            <div className="settings-surface">
+              <div className="clean-row">
                 <div>
-                  端口：{client.connection.port ?? "—"} · 后台 PID：{client.connection.pid ?? "—"} · Commit：
-                  {client.connection.commitSha ?? "—"} · 指纹：{client.connection.fingerprint ?? "—"}
+                  <div className="settings-row-label">界面主题</div>
+                  <div className="settings-row-desc">浅色、深石墨或跟随系统外观</div>
                 </div>
-                <div>数据目录：{client.connection.dataDir}</div>
-                {client.connection.userDataDir && <div>Electron userData：{client.connection.userDataDir}</div>}
+                <div className="theme-segment" role="radiogroup" aria-label="界面主题">
+                  {(
+                    [
+                      { id: "light", label: "浅色", icon: <Sun size={13} aria-hidden="true" /> },
+                      { id: "dark", label: "深色", icon: <Moon size={13} aria-hidden="true" /> },
+                      { id: "system", label: "系统", icon: <Monitor size={13} aria-hidden="true" /> },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={theme === opt.id}
+                      className={`theme-segment-btn ${theme === opt.id ? "active" : ""}`}
+                      onClick={() => onChangeTheme(opt.id)}
+                    >
+                      {opt.icon}
+                      <span>{opt.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="clean-row">
+                <div>
+                  <div className="settings-row-label">默认代码编辑器</div>
+                  <div className="settings-row-desc">点击「IDE 打开」时呼出的应用</div>
+                </div>
+                <select
+                  aria-label="默认代码编辑器"
+                  className="agent-select"
+                  value={defaultIde}
+                  onChange={(e) =>
+                    onChangeDefaultIde(e.target.value as "cursor" | "vscode" | "antigravity" | "zed" | "finder")
+                  }
+                >
+                  <option value="cursor">Cursor</option>
+                  <option value="antigravity">Antigravity</option>
+                  <option value="vscode">VS Code</option>
+                  <option value="zed">Zed</option>
+                  <option value="finder">Finder</option>
+                </select>
+              </div>
+
+              <div className="clean-row">
+                <div>
+                  <div className="settings-row-label">本地数据目录</div>
+                  <div className="settings-row-desc">任务记录与工作区快照全部保存在本机</div>
+                </div>
+                <button type="button" className="btn" onClick={() => void window.harnessDesktop?.openDataDir()}>
+                  <FolderOpen size={14} aria-hidden="true" />
+                  <span>打开文件夹</span>
+                </button>
+              </div>
+
+              {/* S0: Collapsible Read-only runtime identity block (never exposes authToken) */}
+              <div className="clean-row" style={{ display: "block" }}>
+                <details className="settings-diag-details">
+                  <summary>
+                    <span className="settings-diag-summary-left">
+                      <ChevronRight size={13} className="settings-diag-chevron" aria-hidden="true" />
+                      <span>运行环境与实例诊断</span>
+                    </span>
+                    <span className="mono settings-diag-pill">
+                      {client.connection.instanceLabel ?? "常规版"}
+                      {client.connection.port ? ` :${client.connection.port}` : ""}
+                    </span>
+                  </summary>
+                  <div className="mono settings-diag-body">
+                    <div>
+                      端口：{client.connection.port ?? "—"} · 后台 PID：{client.connection.pid ?? "—"} · Commit：
+                      {client.connection.commitSha ?? "—"} · 指纹：{client.connection.fingerprint ?? "—"}
+                    </div>
+                    <div>数据目录：{client.connection.dataDir}</div>
+                    {client.connection.userDataDir && <div>Electron userData：{client.connection.userDataDir}</div>}
+                  </div>
+                </details>
               </div>
             </div>
           </section>
 
-          <section className="clean-section">
-            <div>
-              <div style={{ fontWeight: 600, fontSize: "14px" }}>超级助理对话主脑</div>
-              <div style={{ fontSize: "12.5px", color: "var(--ink-muted)", marginBlockStart: 2 }}>
-                用于理解自然语言意图、直接回答轻量问题，并动态判断是追加给已有子代理还是派发新子代理
+          {/* Section 3: Assistant Brain */}
+          <section id="settings-brain" className="settings-group">
+            <div className="settings-group-head">
+              <div className="settings-group-copy">
+                <h2 className="settings-group-title">超级助理对话主脑</h2>
+                <p className="settings-group-desc">负责意图理解、直接问答以及子代理路由决策</p>
               </div>
             </div>
 
-            <div className="clean-row">
-              <div>
-                <div style={{ fontWeight: 500 }}>主脑模型来源</div>
-                <div style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>
-                  默认开箱即用你的 AGY 官方订阅；配置 DeepSeek API 后自动/可切换以获得更快响应
+            <div className="settings-surface settings-brain-surface">
+              <div className="clean-row">
+                <div>
+                  <div className="settings-row-label">主脑模型来源</div>
+                  <div className="settings-row-desc">默认使用 AGY 订阅，配置 DeepSeek API 后可自动切换</div>
                 </div>
+                <select
+                  aria-label="超级助理主脑来源"
+                  className="agent-select"
+                  value={brainPref}
+                  onChange={(e) => setBrainPref(e.target.value as "auto" | "agy" | "direct-llm")}
+                >
+                  <option value="auto">自动（优先 DeepSeek）</option>
+                  <option value="agy">AGY 官方订阅</option>
+                  <option value="direct-llm">DeepSeek / OpenAI 兼容 API</option>
+                </select>
               </div>
-              <select
-                aria-label="超级助理主脑来源"
-                className="agent-select"
-                value={brainPref}
-                onChange={(e) => setBrainPref(e.target.value as "auto" | "agy" | "direct-llm")}
-              >
-                <option value="auto">自动（优先 DeepSeek，否则 AGY）</option>
-                <option value="agy">AGY 官方订阅（常驻只读会话）</option>
-                <option value="direct-llm">DeepSeek / OpenAI 兼容 API</option>
-              </select>
-            </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "12.5px", color: "var(--ink-secondary)" }}>
-                <span>DeepSeek / OpenAI 兼容 API Key（可选）</span>
-                <input
-                  type="password"
-                  className="field-input mono"
-                  placeholder="sk-..."
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                />
-              </label>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "12.5px", color: "var(--ink-secondary)" }}>
-                <span>模型名称</span>
+              <div className="settings-form-grid">
+                <label className="executor-field">
+                  <span className="executor-field-label">API Key（可选）</span>
+                  <input
+                    type="password"
+                    className="field-input mono"
+                    placeholder="sk-..."
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                  />
+                </label>
+                <label className="executor-field">
+                  <span className="executor-field-label">模型名称</span>
+                  <input
+                    type="text"
+                    className="field-input mono"
+                    placeholder={DEFAULT_DEEPSEEK_MODEL}
+                    value={directModel}
+                    onChange={(e) => setDirectModel(e.target.value)}
+                  />
+                </label>
+              </div>
+
+              <label className="executor-field">
+                <span className="executor-field-label">API Base URL</span>
                 <input
                   type="text"
                   className="field-input mono"
-                  placeholder={DEFAULT_DEEPSEEK_MODEL}
-                  value={directModel}
-                  onChange={(e) => setDirectModel(e.target.value)}
+                  placeholder="https://api.deepseek.com/v1"
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
                 />
               </label>
-            </div>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: "12.5px", color: "var(--ink-secondary)" }}>
-              <span>API Base URL</span>
-              <input
-                type="text"
-                className="field-input mono"
-                placeholder="https://api.deepseek.com/v1"
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
-              />
-            </label>
-
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <span style={{ fontSize: "12.5px", color: brainSavedMsg?.startsWith("保存失败") ? "var(--rose)" : "var(--sage)" }}>
-                {brainSavedMsg ?? ""}
-              </span>
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={savingBrain}
-                onClick={() => void handleSaveBrainConfig()}
-              >
-                {savingBrain ? "保存中…" : "保存主脑配置"}
-              </button>
+              <div className="settings-brain-foot">
+                <span
+                  className={`executor-note ${brainSavedMsg?.startsWith("保存失败") ? "is-error" : "is-ok"}`}
+                >
+                  {brainSavedMsg ?? ""}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={savingBrain}
+                  onClick={() => void handleSaveBrainConfig()}
+                >
+                  {savingBrain ? "保存中…" : "保存主脑配置"}
+                </button>
+              </div>
             </div>
           </section>
 
-          <section className="clean-section">
-            <div>
-              <div style={{ fontWeight: 600, fontSize: "14px" }}>AI 助理、官方模型目录与思考强度</div>
-              <div style={{ fontSize: "12.5px", color: "var(--ink-muted)", marginBlockStart: 2 }}>
-                启动时自动同步已启用助理的模型和思考强度。也可以点击「刷新模型」手动同步。
+          {/* Section 4: AI Executors & Models */}
+          <section id="settings-executors" className="settings-group">
+            <div className="settings-group-head">
+              <div className="settings-group-copy">
+                <h2 className="settings-group-title">AI 助理与模型</h2>
+                <p className="settings-group-desc">配置默认模型、思考强度与并发上限，启动时自动同步目录</p>
               </div>
             </div>
-            {executors.map((ex) => {
-              const h = healthMap[ex.executorId];
-              const catalogMeta = ex.config?.modelCatalog as ExecutorModelCatalog | undefined;
-              const catalog = catalogMeta?.models ?? [];
-              const savedEffort = typeof ex.config?.defaultEffort === "string" ? ex.config.defaultEffort : "";
-              const currentModelObj =
-                catalog.find((m) => m.id === ex.defaultModel) ??
-                catalog.find((m) => m.efforts.some((e) => e.wireModelId === ex.defaultModel)) ??
-                (ex.executorId === "direct-llm" && ex.defaultModel ? null : (catalog.find((m) => m.isDefault) ?? catalog[0] ?? null));
-              const effectiveEffort = resolveModelEffort(currentModelObj, ex.defaultModel, savedEffort)?.id ?? "";
+            <div className="executor-card-list">
+              {executors.map((ex) => {
+                const h = healthMap[ex.executorId];
+                const catalogMeta = ex.config?.modelCatalog as ExecutorModelCatalog | undefined;
+                const catalog = catalogMeta?.models ?? [];
+                const savedEffort = typeof ex.config?.defaultEffort === "string" ? ex.config.defaultEffort : "";
+                const currentModelObj =
+                  catalog.find((m) => m.id === ex.defaultModel) ??
+                  catalog.find((m) => m.efforts.some((e) => e.wireModelId === ex.defaultModel)) ??
+                  (ex.executorId === "direct-llm" && ex.defaultModel
+                    ? null
+                    : (catalog.find((m) => m.isDefault) ?? catalog[0] ?? null));
+                const effectiveEffort = resolveModelEffort(currentModelObj, ex.defaultModel, savedEffort)?.id ?? "";
 
-              const modelNotice = modelNoticeMap[ex.executorId];
-              const cooldownLeftSec =
-                ex.cooldownUntil && Date.parse(ex.cooldownUntil) > Date.now()
-                  ? Math.ceil((Date.parse(ex.cooldownUntil) - Date.now()) / 1000)
-                  : 0;
-              const healthKind = !h
-                ? null
-                : h.available
-                  ? "ready"
-                  : /not found|not installed/i.test(String(h.error ?? ""))
-                    ? "not_installed"
-                    : /login|signed in|auth|key/i.test(String(h.error ?? ""))
-                      ? "not_logged_in"
-                      : "error";
-              const capBadges = [
-                ex.capabilities.approvalGate ? "双向审批" : null,
-                ex.capabilities.cooperativeCancel ? "协作取消" : null,
-                ex.capabilities.sessionResume ? "会话续跑" : null,
-                ex.capabilities.worktreeWrite ? "独立改代码" : "只读分析",
-              ].filter(Boolean);
+                const modelNotice = modelNoticeMap[ex.executorId];
+                const cooldownLeftSec =
+                  ex.cooldownUntil && Date.parse(ex.cooldownUntil) > Date.now()
+                    ? Math.ceil((Date.parse(ex.cooldownUntil) - Date.now()) / 1000)
+                    : 0;
+                const healthKind = !h
+                  ? null
+                  : h.available
+                    ? "ready"
+                    : /not found|not installed/i.test(String(h.error ?? ""))
+                      ? "not_installed"
+                      : /login|signed in|auth|key/i.test(String(h.error ?? ""))
+                        ? "not_logged_in"
+                        : "error";
+                const capBadges = [
+                  ex.capabilities.approvalGate ? "双向审批" : null,
+                  ex.capabilities.cooperativeCancel ? "协作取消" : null,
+                  ex.capabilities.sessionResume ? "会话续跑" : null,
+                  ex.capabilities.worktreeWrite ? "独立改代码" : "只读分析",
+                ].filter(Boolean);
 
-              return (
-                <div key={ex.executorId} className="clean-row" style={{ alignItems: "flex-start", flexDirection: "column", gap: 10 }}>
-                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, inlineSize: "100%" }}>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span style={{ fontWeight: 500 }}>{friendlyExecutorName(ex.executorId)}</span>
-                        <span style={{ fontSize: "12.5px", color: "var(--ink-muted)" }}>{ex.displayName}</span>
-                        <span className={`pill ${ex.capabilities.verifiedLevel === "verified" ? "sage" : "amber"}`}>
-                          {ex.capabilities.verifiedLevel === "verified" ? "能力已验证" : "能力未验证"}
-                        </span>
-                        {cooldownLeftSec > 0 && <span className="pill rose">限流冷却剩 {cooldownLeftSec}s</span>}
-                      </div>
-                      <div style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
-                        {capBadges.join(" · ")}
-                        {catalogMeta?.fetchedAt
-                          ? ` · 模型目录：${catalogMeta.source === "official_live" ? (catalogMeta.failure ? "缓存 · 上次同步成功" : "在线同步") : "本地兜底"}（${new Date(catalogMeta.fetchedAt).toLocaleString()}）`
-                          : " · 模型目录尚未拉取"}
-                      </div>
-                      {catalogMeta?.failure && <small role="status">最近尝试 {new Date(catalogMeta.attemptedAt ?? catalogMeta.fetchedAt).toLocaleString()} · {catalogMeta.failure}</small>}
-                      {ex.executorId === "direct-llm" && ex.defaultModel && catalog.length > 0 && !currentModelObj &&
-                        <small role="alert">默认模型 {ex.defaultModel} 不在当前目录中。请核对设置或重新选择，原偏好已保留。</small>}
-                      {h && (
-                        <div style={{ fontSize: "12.5px", color: h.available ? "var(--sage)" : "var(--rose)" }}>
-                          {healthKind === "ready"
-                            ? `连接正常 · ${h.authSummary ?? ""}`
-                            : healthKind === "not_installed"
-                              ? `未安装 CLI · ${h.error}`
-                              : healthKind === "not_logged_in"
-                                ? `未登录 / 缺少凭证 · ${h.error}`
-                                : `检测异常 · ${h.error}`}
+                const shortName = friendlyExecutorName(ex.executorId);
+                const subtitle = cleanExecutorSubtitle(ex.displayName, shortName);
+                const syncLabel = catalogMeta?.fetchedAt
+                  ? `${catalogMeta.source === "official_live" ? (catalogMeta.failure ? "缓存目录" : "在线同步") : "本地兜底"} · ${shortTime(catalogMeta.fetchedAt)}`
+                  : "未拉取目录";
+
+                return (
+                  <div key={ex.executorId} className="executor-card">
+                    <div className="executor-card-head">
+                      <div className="executor-card-id">
+                        <div className="executor-card-title-row">
+                          <span
+                            className={`dot ${ex.capabilities.verifiedLevel === "verified" ? "sage" : "amber"}`}
+                            title={ex.capabilities.verifiedLevel === "verified" ? "能力已验证" : "能力未验证"}
+                            aria-hidden="true"
+                          />
+                          <span className="executor-card-name">{shortName}</span>
+                          <span className="executor-card-sub" title={ex.displayName}>
+                            {subtitle}
+                          </span>
+                          {ex.capabilities.verifiedLevel !== "verified" && (
+                            <span className="executor-tag">未验证</span>
+                          )}
+                          {cooldownLeftSec > 0 && (
+                            <span className="pill rose">冷却 {cooldownLeftSec}s</span>
+                          )}
                         </div>
-                      )}
-                      {modelNotice && (
-                        <div style={{ fontSize: "12px", color: modelNotice.startsWith("刷新失败") ? "var(--rose)" : "var(--sage)" }}>
-                          {modelNotice}
+                        <div
+                          className="executor-card-meta"
+                          title={`能力：${capBadges.join(" · ")}${catalogMeta?.fetchedAt ? `\n同步时间：${new Date(catalogMeta.fetchedAt).toLocaleString()}` : ""}`}
+                        >
+                          <span>{ex.capabilities.worktreeWrite ? "读写执行" : "只读分析"}</span>
+                          <span className="meta-sep">·</span>
+                          <span>{syncLabel}</span>
                         </div>
-                      )}
-                      {h?.quotaSummary && (
-                        <pre className="terminal-mini" style={{ marginBlockStart: 4 }}>
-                          {h.quotaSummary}
-                        </pre>
-                      )}
+                      </div>
+
+                      <div className="executor-card-actions">
+                        <button
+                          type="button"
+                          className="btn btn-ghost executor-mini-btn"
+                          aria-label={`${shortName} 刷新模型`}
+                          title="刷新官方模型目录"
+                          disabled={refreshingModelsId === ex.executorId}
+                          onClick={() => void refreshModels(ex.executorId)}
+                        >
+                          <RefreshCw size={12} aria-hidden="true" />
+                          <span>{refreshingModelsId === ex.executorId ? "拉取中" : "刷新"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost executor-mini-btn"
+                          aria-label={`${shortName} 检测连接`}
+                          title="检测 CLI / API 连通状态"
+                          disabled={checkingId === ex.executorId}
+                          onClick={() => void checkHealth(ex.executorId)}
+                        >
+                          <Activity size={12} aria-hidden="true" />
+                          <span>{checkingId === ex.executorId ? "检测中" : "检测"}</span>
+                        </button>
+                      </div>
                     </div>
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                      <label style={{ fontSize: "12px", color: "var(--ink-muted)" }}>
-                        并发
-                        <select
-                          aria-label={`${friendlyExecutorName(ex.executorId)} 并发上限`}
-                          className="agent-select"
-                          style={{ marginInlineStart: 6 }}
-                          value={ex.maxConcurrency}
-                          onChange={async (e) => {
-                            await client.updateExecutor(ex.executorId, { maxConcurrency: Number(e.target.value) });
-                            await onChanged();
-                          }}
-                        >
-                          {[1, 2, 3, 4].map((n) => (
-                            <option key={n} value={n}>
-                              {n}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={refreshingModelsId === ex.executorId}
-                        onClick={() => void refreshModels(ex.executorId)}
-                      >
-                        <RefreshCw size={13} aria-hidden="true" />
-                        <span>{refreshingModelsId === ex.executorId ? "拉取中" : "刷新模型"}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={checkingId === ex.executorId}
-                        onClick={() => void checkHealth(ex.executorId)}
-                      >
-                        <span>{checkingId === ex.executorId ? "检测中" : "检测"}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {!catalog.length && <span>默认模型为 {ex.defaultModel || "执行器默认"}，暂无模型目录，可手动刷新。</span>}
-                  {currentModelObj && !currentModelObj.efforts.length && <span>当前模型未提供可选思考强度。</span>}
-                  {catalog.length > 0 && (
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", inlineSize: "100%" }}>
-                      <label style={{ fontSize: "12px", color: "var(--ink-secondary)", display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <span>默认模型</span>
-                        <select
-                          aria-label={`${friendlyExecutorName(ex.executorId)} 默认模型`}
-                          className="agent-select"
-                          value={currentModelObj?.id ?? ""}
-                          onChange={async (e) => {
-                            const nextId = e.target.value;
-                            const nextM = catalog.find((m) => m.id === nextId);
-                            const nextEffort = resolveModelEffort(nextM, nextId)?.id ?? "";
-                            await client.updateExecutor(ex.executorId, {
-                              defaultModel: nextId,
-                              config: { defaultEffort: nextEffort || null },
-                            });
-                            if (ex.executorId === "direct-llm") setDirectModel(nextId);
-                            await onChanged();
-                          }}
-                        >
-                          {!currentModelObj && <option value="" disabled>{ex.defaultModel}（未列出）</option>}
-                          {catalog.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.displayName}
-                              {ex.executorId !== "direct-llm" && m.isDefault ? "（官方默认）" : ""}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-
-                      {currentModelObj && currentModelObj.efforts.length > 0 && (
-                        <label style={{ fontSize: "12px", color: "var(--ink-secondary)", display: "inline-flex", alignItems: "center", gap: 6 }}>
-                          <span>默认思考强度</span>
+                    <div className="executor-config-grid">
+                      <label className="executor-field">
+                        <span className="executor-field-label">默认模型</span>
+                        {catalog.length > 0 ? (
                           <select
-                            aria-label={`${friendlyExecutorName(ex.executorId)} 默认思考强度`}
-                            className="agent-select"
+                            aria-label={`${shortName} 默认模型`}
+                            className="agent-select executor-select"
+                            value={currentModelObj?.id ?? ""}
+                            onChange={async (e) => {
+                              const nextId = e.target.value;
+                              const nextM = catalog.find((m) => m.id === nextId);
+                              const nextEffort = resolveModelEffort(nextM, nextId)?.id ?? "";
+                              await client.updateExecutor(ex.executorId, {
+                                defaultModel: nextId,
+                                config: { defaultEffort: nextEffort || null },
+                              });
+                              if (ex.executorId === "direct-llm") setDirectModel(nextId);
+                              await onChanged();
+                            }}
+                          >
+                            {!currentModelObj && (
+                              <option value="" disabled>
+                                {ex.defaultModel}（未列出）
+                              </option>
+                            )}
+                            {catalog.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.displayName}
+                                {ex.executorId !== "direct-llm" && m.isDefault ? " · 默认" : ""}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <div className="executor-static-val" title="点击右上角「刷新」拉取可选模型">
+                            {ex.defaultModel || "执行器默认"}
+                          </div>
+                        )}
+                      </label>
+
+                      <label className="executor-field">
+                        <span className="executor-field-label">思考强度</span>
+                        {currentModelObj && currentModelObj.efforts.length > 0 ? (
+                          <select
+                            aria-label={`${shortName} 默认思考强度`}
+                            className="agent-select executor-select"
                             value={effectiveEffort}
                             onChange={async (e) => {
                               await client.updateExecutor(ex.executorId, {
@@ -487,13 +556,73 @@ export function SettingsSheet({
                               </option>
                             ))}
                           </select>
-                        </label>
-                      )}
+                        ) : (
+                          <div className="executor-static-val is-muted">无可选档位</div>
+                        )}
+                      </label>
+
+                      <label className="executor-field">
+                        <span className="executor-field-label">并发</span>
+                        <select
+                          aria-label={`${shortName} 并发上限`}
+                          className="agent-select executor-select"
+                          value={ex.maxConcurrency}
+                          onChange={async (e) => {
+                            await client.updateExecutor(ex.executorId, { maxConcurrency: Number(e.target.value) });
+                            await onChanged();
+                          }}
+                        >
+                          {[1, 2, 3, 4].map((n) => (
+                            <option key={n} value={n}>
+                              {n}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
                     </div>
-                  )}
-                </div>
-              );
-            })}
+
+                    {(catalogMeta?.failure ||
+                      (ex.executorId === "direct-llm" && ex.defaultModel && catalog.length > 0 && !currentModelObj) ||
+                      h ||
+                      modelNotice) && (
+                      <div className="executor-card-foot">
+                        {catalogMeta?.failure && (
+                          <div className="executor-note" role="status">
+                            目录同步失败（{shortTime(catalogMeta.attemptedAt ?? catalogMeta.fetchedAt)}）：{catalogMeta.failure}
+                          </div>
+                        )}
+                        {ex.executorId === "direct-llm" && ex.defaultModel && catalog.length > 0 && !currentModelObj && (
+                          <div className="executor-note is-warn" role="alert">
+                            默认模型 {ex.defaultModel} 不在当前目录中，请核对或重新选择。
+                          </div>
+                        )}
+                        {h && (
+                          <div className={`executor-note ${h.available ? "is-ok" : "is-error"}`}>
+                            {healthKind === "ready"
+                              ? `连接正常${h.authSummary ? ` · ${h.authSummary}` : ""}`
+                              : healthKind === "not_installed"
+                                ? `未安装 CLI · ${h.error}`
+                                : healthKind === "not_logged_in"
+                                  ? `未登录 / 缺少凭证 · ${h.error}`
+                                  : `检测异常 · ${h.error}`}
+                          </div>
+                        )}
+                        {modelNotice && (
+                          <div className={`executor-note ${modelNotice.startsWith("刷新失败") ? "is-error" : "is-ok"}`}>
+                            {modelNotice}
+                          </div>
+                        )}
+                        {h?.quotaSummary && (
+                          <pre className="terminal-mini" style={{ marginBlockStart: 4 }}>
+                            {h.quotaSummary}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           </section>
         </div>
       </div>
@@ -517,68 +646,38 @@ function ProjectRow({
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [removing, setRemoving] = useState(false);
   return (
-    <div key={p.id} className="clean-row project-row">
-      <div
-        style={{
-          display: "flex",
-          alignItems: "flex-start",
-          justifyContent: "space-between",
-          gap: "10px 14px",
-          flexWrap: "wrap",
-          inlineSize: "100%",
-        }}
-      >
-        <div style={{ flex: "1 1 280px", minInlineSize: 0, display: "flex", flexDirection: "column", gap: 4 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <span style={{ fontWeight: 600, fontSize: "14px", overflowWrap: "anywhere" }}>{p.name}</span>
+    <div key={p.id} className="clean-row project-row settings-project-card">
+      <div className="project-card-head">
+        <div className="project-card-id">
+          <div className="project-card-title-row">
+            <span className="project-card-name">{p.name}</span>
             {isCurrent && (
               <span className="pill sage" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
                 当前项目
               </span>
             )}
             {p.isGitRepo ? (
-              <span
-                className="pill"
-                title={p.defaultBranch ?? "Git"}
-                style={{
-                  display: "inline-block",
-                  whiteSpace: "nowrap",
-                  flexShrink: 0,
-                  maxInlineSize: "100%",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
-              >
+              <span className="project-branch-tag mono" title={p.defaultBranch ?? "Git"}>
                 {p.defaultBranch ?? "Git"}
               </span>
             ) : (
-              <span className="pill amber" style={{ whiteSpace: "nowrap", flexShrink: 0 }}>
-                普通目录（非 Git）
-              </span>
+              <span className="executor-tag">普通目录</span>
             )}
-            <span style={{ fontSize: "12px", color: "var(--ink-muted)", whiteSpace: "nowrap" }}>
+            <span className="project-card-default-exec">
               默认 {friendlyExecutorName(p.defaultExecutorId)}
             </span>
           </div>
-          <div
-            className="mono project-path"
-            title={p.rootPath}
-            style={{
-              color: "var(--ink-muted)",
-              lineHeight: 1.45,
-              overflowWrap: "anywhere",
-              wordBreak: "break-word",
-            }}
-          >
+          <div className="mono project-path" title={p.rootPath}>
             {p.rootPath}
           </div>
           {!p.isGitRepo && p.defaultPermLevel === "worktree_write" && (
-            <div style={{ fontSize: "12px", color: "var(--amber)", marginBlockStart: 2 }}>
-              已开启直接写入原目录（无 Git 分支隔离，同一目录同时仅允许一个可写任务）
+            <div className="executor-note is-warn">
+              已开启直接写入原目录（无 Git 隔离，同时仅允许一个可写任务）
             </div>
           )}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, marginInlineStart: "auto" }}>
+
+        <div className="project-card-actions">
           {!isCurrent && (
             <button
               type="button"
@@ -629,11 +728,11 @@ function ProjectRow({
           />
         </div>
       </div>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", inlineSize: "100%" }}>
+
+      <div className="project-card-controls">
         {p.isGitRepo && (
           <select
-            className="agent-select"
-            style={{ maxInlineSize: "100%" }}
+            className="agent-select project-select"
             aria-label={`${p.name} 开发模式`}
             value={p.directAuthorized ? p.defaultDeliveryMode : "disabled"}
             onChange={async (e) => {
@@ -657,8 +756,7 @@ function ProjectRow({
         )}
         <select
           aria-label={`${p.name} 默认审批方式`}
-          className="agent-select"
-          style={{ maxInlineSize: "100%" }}
+          className="agent-select project-select"
           value={p.defaultApprovalPolicy}
           onChange={async (e) => {
             setProjectError(null);
@@ -701,27 +799,28 @@ function ProjectRow({
         >
           {p.autoRouteEnabled ? "自动分流：开" : "自动分流：关"}
         </button>
-        {p.isGitRepo && (
-          <label
-            className="post-check"
-            title="授权执行项目中的类型检查、构建、测试和 test:ui 脚本。脚本拥有本机用户权限，仅对可信项目开启。"
-          >
-            <input
-              type="checkbox"
-              checked={!!p.postVerify}
-              onChange={async (e) => {
-                try {
-                  await client.updateProject(p.id, { postVerify: e.target.checked });
-                  await onChanged();
-                } catch (err) {
-                  setProjectError(String(err));
-                }
-              }}
-            />
-            授权落盘后运行项目检查脚本
-          </label>
-        )}
       </div>
+
+      {p.isGitRepo && (
+        <label
+          className="post-check project-post-check"
+          title="授权执行项目中的类型检查、构建、测试和 test:ui 脚本。脚本拥有本机用户权限，仅对可信项目开启。"
+        >
+          <input
+            type="checkbox"
+            checked={!!p.postVerify}
+            onChange={async (e) => {
+              try {
+                await client.updateProject(p.id, { postVerify: e.target.checked });
+                await onChanged();
+              } catch (err) {
+                setProjectError(String(err));
+              }
+            }}
+          />
+          <span>授权落盘后运行项目检查脚本</span>
+        </label>
+      )}
     </div>
   );
 }

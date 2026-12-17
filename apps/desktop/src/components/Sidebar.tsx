@@ -113,27 +113,17 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* S0: Explicit Instance Identity Banner for Candidate / Isolated Builds */}
+      {/* S0: Subtle monochrome instance identity pill for Candidate / Isolated Builds */}
       {connection.instanceLabel && (
         <div
-          style={{
-            margin: "0 10px 8px",
-            padding: "5px 9px",
-            borderRadius: "var(--radius-sm)",
-            background: "var(--amber-bg)",
-            border: "1px solid var(--amber-border)",
-            color: "var(--amber)",
-            fontSize: "11.5px",
-            fontWeight: 600,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 6,
-          }}
+          className="sidebar-instance-pill"
           title={`隔离实例：端口 ${connection.port ?? "—"} · PID ${connection.pid ?? "—"} · 数据目录 ${connection.dataDir}`}
         >
-          <span>{connection.instanceLabel}</span>
-          <span className="mono" style={{ fontSize: "11px" }}>
+          <span className="sidebar-instance-left">
+            <span className="dot amber" aria-hidden="true" />
+            <span>{connection.instanceLabel}</span>
+          </span>
+          <span className="mono sidebar-instance-meta">
             {connection.port ? `:${connection.port}` : ""}
             {connection.commitSha ? ` · ${connection.commitSha}` : ""}
           </span>

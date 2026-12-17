@@ -10,9 +10,12 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpRight,
+  Compass,
   CornerDownRight,
   FolderGit2,
   FolderPlus,
+  GitBranch,
+  Layers,
   Settings,
   Trash2,
   X,
@@ -229,21 +232,45 @@ export function GlobalAssistantView({
   };
 
   // U06: Only suggest pausing when there is an active task in current scope
-  const suggestionHints =
+  const suggestionCards =
     effectiveScope === "project" && activeProject
       ? [
-          `梳理 ${activeProject.name} 的目录结构并列出风险点`,
-          hasRunningTaskInScope
-            ? "先暂停当前进行中的子代理"
-            : `分析 ${activeProject.name} 的核心模块依赖关系`,
-          "@deepseek 帮我对比两个实现方案的取舍",
+          {
+            kicker: "结构体检",
+            icon: <Compass size={13} aria-hidden="true" />,
+            text: `梳理 ${activeProject.name} 目录结构与风险点`,
+          },
+          {
+            kicker: hasRunningTaskInScope ? "子代理控制" : "依赖洞察",
+            icon: <Layers size={13} aria-hidden="true" />,
+            text: hasRunningTaskInScope
+              ? "暂停当前进行中的子代理"
+              : `分析 ${activeProject.name} 核心模块依赖`,
+          },
+          {
+            kicker: "方案取舍",
+            icon: <GitBranch size={13} aria-hidden="true" />,
+            text: "@deepseek 对比两个实现方案",
+          },
         ]
       : [
-          hasRunningTaskInScope
-            ? "先暂停刚才那个任务"
-            : "总结当前所有项目的任务进度",
-          "@deepseek 帮我对比两个架构方案的取舍",
-          projects[0] ? `@${projects[0].name} 梳理项目结构并列出风险点` : "帮我梳理系统模块拆分思路",
+          {
+            kicker: hasRunningTaskInScope ? "快速控制" : "全局进度",
+            icon: <Compass size={13} aria-hidden="true" />,
+            text: hasRunningTaskInScope
+              ? "暂停刚才那个任务"
+              : "总结所有项目的最新进展",
+          },
+          {
+            kicker: "架构对比",
+            icon: <Layers size={13} aria-hidden="true" />,
+            text: "@deepseek 对比两个架构方案的取舍",
+          },
+          {
+            kicker: "项目分析",
+            icon: <GitBranch size={13} aria-hidden="true" />,
+            text: projects[0] ? `@${projects[0].name} 梳理目录结构与风险点` : "梳理系统模块拆分思路",
+          },
         ];
 
   if (!activeProject && projects.length === 0) {
@@ -275,6 +302,236 @@ export function GlobalAssistantView({
                   <span>检查 AI 助理设置</span>
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  const isEmptyState = feed.length === 0;
+
+  const scopeSegmentNode = activeProject && (
+    <div className="scope-segment" role="tablist" aria-label="超级助理作用范围">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={effectiveScope === "project"}
+        className={`scope-segment-btn ${effectiveScope === "project" ? "active" : ""}`}
+        onClick={() => onChangeScope("project")}
+      >
+        当前项目 · <span title={activeProject.rootPath}>{projectLabel(activeProject, projects)}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={effectiveScope === "all"}
+        className={`scope-segment-btn ${effectiveScope === "all" ? "active" : ""}`}
+        onClick={() => onChangeScope("all")}
+      >
+        全部项目
+      </button>
+    </div>
+  );
+
+  const projectBannerNode = projectBanner && (
+    <div
+      className={`delivery-bar ${projectBanner.tone === "sage" ? "" : "amber"}`}
+      style={{ flexWrap: "nowrap", alignItems: "flex-start" }}
+      role="status"
+    >
+      <span style={{ flex: 1, minInlineSize: 0, fontSize: "13px" }}>{projectBanner.text}</span>
+      <button
+        type="button"
+        className="icon-btn"
+        style={{ flexShrink: 0, marginBlockStart: -2 }}
+        aria-label="关闭提示"
+        onClick={onDismissBanner}
+      >
+        <X size={14} aria-hidden="true" />
+      </button>
+    </div>
+  );
+
+  const composerBoxNode = (
+    <div className="composer-box" {...uploads.handlers}>
+      {uploads.strip}
+      {attachedTask && (
+        <div className="composer-context-bar">
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minInlineSize: 0 }}>
+            <CornerDownRight size={13} style={{ flexShrink: 0 }} aria-hidden="true" />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              将补充至子代理「{attachedTask.title}」（运行中将排入下一轮）
+            </span>
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            style={{ minBlockSize: 24, padding: "2px 7px", fontSize: "12px" }}
+            onClick={onDetachTask}
+          >
+            <X size={12} aria-hidden="true" />
+            <span>取消补充</span>
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <div style={{ fontSize: "12.5px", color: "var(--rose)", paddingBlockEnd: 4 }}>{error}</div>
+      )}
+
+      <div className="composer-row">
+        <label htmlFor="global-composer-input" className="visually-hidden">
+          向超级助理发消息
+        </label>
+        <textarea
+          title={effectiveScope === "project" ? activeProject?.rootPath : undefined}
+          id="global-composer-input"
+          className="composer-input"
+          rows={isEmptyState ? 3 : 2}
+          placeholder={
+            attachedTask
+              ? `补充要求或约束给「${attachedTask.title}」（点上方「取消补充」可发起新任务）…`
+              : effectiveScope === "project" && activeProject
+                ? `在「${projectLabel(activeProject, projects)}」内安排新工作、分析需求或控制子代理…`
+                : "跨项目提问、查询进度或通过 @项目名 派发子代理…"
+          }
+          value={draft}
+          onChange={(e) => onChangeDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              void handleSend();
+            }
+          }}
+        />
+      </div>
+
+      {/(只分析|不改代码|只读|不要修改)/.test(draft) && (
+        <div className="composer-context-bar">项目任务仍有写权限，“只分析”由执行器按指令遵守。</div>
+      )}
+      {direct && effectiveApprovalPolicy === "full_auto" && (
+        <div className="composer-context-bar">直接开发使用工作区自动审批，完全跳过审批仅适用于隔离开发。</div>
+      )}
+      {deliveryMode !== "direct" && effectiveApprovalPolicy === "full_auto" && (
+        <div
+          className="composer-context-bar"
+          style={{ background: "var(--rose-bg)", borderColor: "var(--rose-border)", color: "var(--rose)" }}
+        >
+          <span>高危提示：当前已选择「完全跳过审批」，仅限 Git 独立分支沙箱内执行，不会逐条弹窗确认。</span>
+        </div>
+      )}
+
+      <div className="composer-subbar">
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          {projectSupportsIsolation && activeProject && !attachedTask && (
+            <select
+              className="agent-select"
+              aria-label="本次开发模式"
+              title={`${activeProject.rootPath} · ${activeProject.directAuthorized ? activeProject.currentBranch ?? "未绑定分支" : activeProject.defaultBranch}（${deliveryMode === "isolated" ? "新建独立工作树" : "写入原目录"}）`}
+              value={deliveryMode}
+              onChange={(e) => setOverride({ id: activeProject.id, mode: e.target.value as "direct" | "isolated" })}
+            >
+              <option value="isolated">隔离开发</option>
+              {activeProject.directAuthorized && <option value="direct">直接开发</option>}
+            </select>
+          )}
+          {!direct && projectSupportsIsolation && activeProject && !attachedTask && (
+            <BasePicker
+              key={activeProject.id}
+              client={client}
+              projectId={activeProject.id}
+              placement={isEmptyState ? "down" : "up"}
+              selected={base?.projectId === activeProject.id ? base : undefined}
+              onSelect={setBase}
+            />
+          )}
+          <select
+            aria-label="权限审批方式"
+            className="agent-select"
+            title="选择工具调用与命令执行的权限审批方式"
+            value={selectedPolicy}
+            onChange={(e) => onChangeApprovalPolicy(e.target.value as ApprovalPolicy | "")}
+          >
+            <option value="">
+              {friendlyApprovalPolicyLabel(approvalForDelivery(effectiveScope === "project" && activeProject ? activeProject.defaultApprovalPolicy : "on_request", direct))}
+            </option>
+            {APPROVAL_POLICY_OPTIONS.map((opt) => {
+              const isolatedOnly = direct && opt.value === "full_auto";
+              const disabled = isolatedOnly || (opt.requiresGitIsolation && !projectSupportsIsolation);
+              return (
+                <option key={opt.value} value={opt.value} disabled={disabled}>
+                  {opt.shortLabel}
+                  {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git 仓库）" : ""}
+                </option>
+              );
+            })}
+          </select>
+        </div>
+
+        <div className="composer-tools">
+          {uploads.button}
+          <ModelPickerPopover
+            executors={executors}
+            allowAuto
+            executorId={executorId}
+            modelId={modelId}
+            reasoningEffort={reasoningEffort}
+            onChange={onChangeModelSelection}
+            onRefreshModels={onRefreshModels}
+          />
+          <button
+            type="button"
+            className="send-circle-btn"
+            aria-label={pendingKey ? "停止生成" : "发送"}
+            disabled={!pendingKey && (sending || uploads.loading || (!draft.trim() && !uploads.files.length))}
+            onClick={() => (pendingKey ? void stop() : void handleSend())}
+          >
+            {pendingKey ? "■" : <ArrowUp size={16} aria-hidden="true" />}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  if (isEmptyState) {
+    return (
+      <>
+        <div className="canvas-top-strip" />
+        <div className="assistant-hero-stage">
+          <div className="assistant-hero-inner">
+            <div className="assistant-hero-head">
+              {scopeSegmentNode}
+              <h1 className="assistant-hero-title">
+                {effectiveScope === "project" && activeProject
+                  ? activeProject.name
+                  : "超级助理"}
+              </h1>
+              {effectiveScope === "project" && activeProject && !activeProject.isGitRepo && (
+                <p className="assistant-hero-sub">普通目录（非 Git），任务将直接修改原目录</p>
+              )}
+            </div>
+
+            {projectBannerNode}
+
+            {composerBoxNode}
+
+            <div className="suggestion-grid">
+              {suggestionCards.map((card) => (
+                <button
+                  key={card.text}
+                  type="button"
+                  className="suggestion-card"
+                  onClick={() => onChangeDraft(card.text)}
+                >
+                  <span className="suggestion-card-kicker">
+                    {card.icon}
+                    <span>{card.kicker}</span>
+                  </span>
+                  <span className="suggestion-card-text">{card.text}</span>
+                </button>
+              ))}
             </div>
           </div>
         </div>
@@ -316,64 +573,10 @@ export function GlobalAssistantView({
                   : "跨项目统一问答、查询进度或通过 @项目名 / 控制指令调度子代理"}
               </span>
             </div>
-            {activeProject && (
-              <div className="scope-segment" role="tablist" aria-label="超级助理作用范围" style={{ marginBlockStart: 6 }}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={effectiveScope === "project"}
-                  className={`scope-segment-btn ${effectiveScope === "project" ? "active" : ""}`}
-                  onClick={() => onChangeScope("project")}
-                >
-                  当前项目 · <span title={activeProject.rootPath}>{projectLabel(activeProject,projects)}</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={effectiveScope === "all"}
-                  className={`scope-segment-btn ${effectiveScope === "all" ? "active" : ""}`}
-                  onClick={() => onChangeScope("all")}
-                >
-                  全部项目
-                </button>
-              </div>
-            )}
+            {scopeSegmentNode && <div style={{ marginBlockStart: 4 }}>{scopeSegmentNode}</div>}
           </header>
 
-          {projectBanner && (
-            <div
-              className={`delivery-bar ${projectBanner.tone === "sage" ? "" : "amber"}`}
-              style={{ flexWrap: "nowrap", alignItems: "flex-start" }}
-              role="status"
-            >
-              <span style={{ flex: 1, minInlineSize: 0, fontSize: "13px" }}>{projectBanner.text}</span>
-              <button
-                type="button"
-                className="icon-btn"
-                style={{ flexShrink: 0, marginBlockStart: -2 }}
-                aria-label="关闭提示"
-                onClick={onDismissBanner}
-              >
-                <X size={14} aria-hidden="true" />
-              </button>
-            </div>
-          )}
-
-          {feed.length === 0 && (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, paddingBlock: 8 }}>
-              {suggestionHints.map((hint) => (
-                <button
-                  key={hint}
-                  type="button"
-                  className="btn"
-                  style={{ fontSize: "13px", color: "var(--ink-secondary)" }}
-                  onClick={() => onChangeDraft(hint)}
-                >
-                  {hint}
-                </button>
-              ))}
-            </div>
-          )}
+          {projectBannerNode}
 
           <section className="dialogue-stream" aria-label="超级助理对话">
             {feed.map((entry) => {
@@ -685,148 +888,7 @@ export function GlobalAssistantView({
         }
       />
 
-      <footer className="composer-dock">
-        <div className="composer-box" {...uploads.handlers}>
-          {uploads.strip}
-          {attachedTask && (
-            <div className="composer-context-bar">
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minInlineSize: 0 }}>
-                <CornerDownRight size={13} style={{ flexShrink: 0 }} aria-hidden="true" />
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  将补充至子代理「{attachedTask.title}」（运行中将排入下一轮）
-                </span>
-              </span>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                style={{ minBlockSize: 24, padding: "2px 7px", fontSize: "12px" }}
-                onClick={onDetachTask}
-              >
-                <X size={12} aria-hidden="true" />
-                <span>取消补充</span>
-              </button>
-            </div>
-          )}
-
-          {error && (
-            <div style={{ fontSize: "12.5px", color: "var(--rose)", paddingBlockEnd: 4 }}>{error}</div>
-          )}
-
-          <div className="composer-row">
-            <label htmlFor="global-composer-input" className="visually-hidden">
-              向超级助理发消息
-            </label>
-            <textarea
-              title={effectiveScope==="project"?activeProject?.rootPath:undefined}
-              id="global-composer-input"
-              className="composer-input"
-              rows={2}
-              placeholder={
-                attachedTask
-                  ? `补充要求或约束给「${attachedTask.title}」（点上方「取消补充」可发起新任务）…`
-                  : effectiveScope === "project" && activeProject
-                    ? `在「${projectLabel(activeProject,projects)}」内安排新工作、分析需求或控制子代理…`
-                    : "跨项目提问、查询进度或通过 @项目名 派发子代理…"
-              }
-              value={draft}
-              onChange={(e) => onChangeDraft(e.target.value)}
-              onKeyDown={(e) => {
-                // U07: Never submit while IME composition (e.g. macOS Pinyin candidate confirm) is active
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-            />
-          </div>
-
-          {/(只分析|不改代码|只读|不要修改)/.test(draft) && (
-            <div className="composer-context-bar">项目任务仍有写权限，“只分析”由执行器按指令遵守。</div>
-          )}
-          {direct && effectiveApprovalPolicy === "full_auto" && (
-            <div className="composer-context-bar">直接开发使用工作区自动审批，完全跳过审批仅适用于隔离开发。</div>
-          )}
-          {deliveryMode !== "direct" && effectiveApprovalPolicy === "full_auto" && (
-            <div
-              className="composer-context-bar"
-              style={{ background: "var(--rose-bg)", borderColor: "var(--rose-border)", color: "var(--rose)" }}
-            >
-              <span>高危提示：当前已选择「完全跳过审批」，仅限 Git 独立分支沙箱内执行，不会逐条弹窗确认。</span>
-            </div>
-          )}
-
-          <div className="composer-subbar">
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              {projectSupportsIsolation && activeProject && !attachedTask && (
-                <select
-                  className="agent-select"
-                  aria-label="本次开发模式"
-                  title={`${activeProject.rootPath} · ${activeProject.directAuthorized ? activeProject.currentBranch ?? "未绑定分支" : activeProject.defaultBranch}（${deliveryMode === "isolated" ? "新建独立工作树" : "写入原目录"}）`}
-                  value={deliveryMode}
-                  onChange={(e) => setOverride({ id: activeProject.id, mode: e.target.value as "direct" | "isolated" })}
-                >
-                  <option value="isolated">隔离开发</option>
-                  {activeProject.directAuthorized && <option value="direct">直接开发</option>}
-                </select>
-              )}
-              {!direct && projectSupportsIsolation && activeProject && !attachedTask && (
-                <BasePicker
-                  key={activeProject.id}
-                  client={client}
-                  projectId={activeProject.id}
-                  placement="up"
-                  selected={base?.projectId === activeProject.id ? base : undefined}
-                  onSelect={setBase}
-                />
-              )}
-              <select
-                aria-label="权限审批方式"
-                className="agent-select"
-                title="选择工具调用与命令执行的权限审批方式"
-                value={selectedPolicy}
-                onChange={(e) => onChangeApprovalPolicy(e.target.value as ApprovalPolicy | "")}
-              >
-                <option value="">
-                  审批：{friendlyApprovalPolicyLabel(approvalForDelivery(effectiveScope === "project" && activeProject ? activeProject.defaultApprovalPolicy : "on_request", direct))}（默认）
-                </option>
-                {APPROVAL_POLICY_OPTIONS.map((opt) => {
-                  const isolatedOnly = direct && opt.value === "full_auto";
-                  const disabled = isolatedOnly || (opt.requiresGitIsolation && !projectSupportsIsolation);
-                  return (
-                    <option key={opt.value} value={opt.value} disabled={disabled}>
-                      {opt.shortLabel}
-                      {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git 仓库）" : ""}
-                    </option>
-                  );
-                })}
-              </select>
-            </div>
-
-            <div className="composer-tools">
-              {uploads.button}
-              <ModelPickerPopover
-                executors={executors}
-                allowAuto
-                executorId={executorId}
-                modelId={modelId}
-                reasoningEffort={reasoningEffort}
-                onChange={onChangeModelSelection}
-                onRefreshModels={onRefreshModels}
-              />
-              <button
-                type="button"
-                className="send-circle-btn"
-                aria-label={pendingKey ? "停止生成" : "发送"}
-                disabled={!pendingKey && (sending || uploads.loading || (!draft.trim() && !uploads.files.length))}
-                onClick={() => pendingKey ? void stop() : void handleSend()}
-              >
-                {pendingKey ? "■" : <ArrowUp size={16} aria-hidden="true" />}
-              </button>
-            </div>
-          </div>
-        </div>
-      </footer>
+      <footer className="composer-dock">{composerBoxNode}</footer>
     </>
   );
 }

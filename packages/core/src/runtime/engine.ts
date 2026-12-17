@@ -18,6 +18,7 @@ import {
   detectExecutorDirective,
   evaluateApprovalByPolicy,
   narrowApprovalPolicy,
+  normalizePlanSteps,
   approvalForDelivery,
   resolveEffectiveApprovalPolicy,
   WRITE_TOOL_NAME_PATTERN,
@@ -1403,6 +1404,28 @@ export class TaskRuntimeEngine {
         reads.add(digest);
       };
       const toolsSeen = new Set<string>();
+    let lastPlanSig = "";
+    const publishPlanIfChanged = (data: Record<string, unknown>) => {
+      const steps = normalizePlanSteps(data.steps);
+      if (steps.length === 0) return;
+      const sig = JSON.stringify(steps);
+      if (sig === lastPlanSig) return;
+      lastPlanSig = sig;
+      const explanation = typeof data.explanation === "string" ? data.explanation.slice(0, 300) : undefined;
+      this.store.publish({
+        taskId,
+        runId: run.id,
+        eventType: "plan_updated",
+        payload: { steps, ...(explanation ? { explanation } : {}), lease: run.leaseVersion },
+      });
+      this.emitStream({
+        taskId,
+        runId: run.id,
+        channel: "plan",
+        data: { steps, ...(explanation ? { explanation } : {}) },
+        timestamp: new Date().toISOString(),
+      });
+    };
       const observe = (text: string, source?: string) => {
         try { this.shadow.observe(taskId, run.id, text, source); }
         catch { /* Optional supervision cannot interrupt execution. */ }
@@ -1477,6 +1500,10 @@ export class TaskRuntimeEngine {
               if(version) noteRead(JSON.stringify([version,args?.offset,args?.limit,args?.line,args?.startLine,args?.endLine,args?.range]));
             }
             if(/edit|write|execute|shell|terminal/i.test(name))reads.clear();
+          }
+          if (ev.channel === "plan") {
+            publishPlanIfChanged(ev.data);
+            return;
           }
           if (drafts) {
             // Proposal bytes and tool payloads never enter chat or the public delta stream.

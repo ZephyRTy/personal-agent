@@ -1,5 +1,6 @@
 import { currentReview } from "../router/acceptance.ts";
 import {preview} from "../worktree/baseline.ts";
+import { readProjectWorkspaceDiff } from "../worktree/workspace-diff.ts";
 import {costReport,setBudget} from "../runtime/cost.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -359,6 +360,32 @@ export class CoreDaemonServer {
         const body = CreateProjectInputSchema.parse(await readJsonBody(req));
         const project = this.runtime.registerProject(body);
         sendJson(res, 201, { project });
+        return;
+      }
+      const projDiff = path.match(/^\/api\/projects\/([^/]+)\/diff$/);
+      if (method === "GET" && projDiff) {
+        const project = this.runtime.store.getProject(projDiff[1]);
+        if (!project) {
+          sendJson(res, 404, { error: "Project not found" });
+          return;
+        }
+        sendJson(res, 200, readProjectWorkspaceDiff(project.rootPath, project.isGitRepo));
+        return;
+      }
+      const projOpenIde = path.match(/^\/api\/projects\/([^/]+)\/open-ide$/);
+      if (method === "POST" && projOpenIde) {
+        const project = this.runtime.store.getProject(projOpenIde[1]);
+        if (!project) {
+          sendJson(res, 404, { error: "Project not found" });
+          return;
+        }
+        if (!existsSync(project.rootPath)) {
+          sendJson(res, 400, { error: "Project directory does not exist" });
+          return;
+        }
+        const body = OpenIdeInputSchema.parse(await readJsonBody(req));
+        await launchIde(body.ide, project.rootPath);
+        sendJson(res, 200, { opened: true, ide: body.ide, path: project.rootPath });
         return;
       }
       const projItem = path.match(/^\/api\/projects\/([^/]+)$/);

@@ -225,9 +225,52 @@ export const EventTypeSchema = z.enum([
   "worktree_cleaned",
   "upstream_diagnostic",
   "run_progress",
+  "plan_updated",
   "verification",
 ]);
 export type EventType = z.infer<typeof EventTypeSchema>;
+
+export const TaskPlanStepStatusSchema = z.enum(["pending", "in_progress", "done", "skipped", "failed"]);
+export type TaskPlanStepStatus = z.infer<typeof TaskPlanStepStatusSchema>;
+
+export const TaskPlanStepSchema = z.object({
+  title: z.string().min(1),
+  status: TaskPlanStepStatusSchema,
+});
+export type TaskPlanStep = z.infer<typeof TaskPlanStepSchema>;
+
+export function normalizePlanSteps(raw: unknown): TaskPlanStep[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object"
+      ? (raw as Record<string, unknown>).steps ??
+        (raw as Record<string, unknown>).plan ??
+        (raw as Record<string, unknown>).entries ??
+        (raw as Record<string, unknown>).todos
+      : null;
+  if (!Array.isArray(list)) return [];
+  const out: TaskPlanStep[] = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const title = String(obj.title ?? obj.step ?? obj.content ?? obj.label ?? "").trim();
+    if (!title) continue;
+    const rawStatus = String(obj.status ?? "pending").toLowerCase().trim();
+    let status: TaskPlanStepStatus = "pending";
+    if (rawStatus === "done" || rawStatus === "completed" || rawStatus === "complete" || rawStatus === "finished") {
+      status = "done";
+    } else if (rawStatus === "in_progress" || rawStatus === "inprogress" || rawStatus === "running" || rawStatus === "active") {
+      status = "in_progress";
+    } else if (rawStatus === "failed" || rawStatus === "error") {
+      status = "failed";
+    } else if (rawStatus === "skipped" || rawStatus === "cancelled" || rawStatus === "canceled") {
+      status = "skipped";
+    }
+    out.push({ title: title.slice(0, 160), status });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
 
 export const EventSchema = z.object({
   seq: z.number().int().positive(),

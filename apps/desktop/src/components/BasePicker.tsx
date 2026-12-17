@@ -53,10 +53,10 @@ export function BasePicker({
   const triggerLabel = update
     ? "更新隔离基线"
     : selected?.ref === "workspace"
-      ? "基线：工作区快照"
+      ? "工作区快照"
       : selected?.ref
-        ? `基线：${selected.ref.slice(0, 12)}`
-        : "基线：最新提交";
+        ? selected.ref.slice(0, 12)
+        : "最新提交";
 
   const panelClass =
     placement === "down"

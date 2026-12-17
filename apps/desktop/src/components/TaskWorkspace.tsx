@@ -6,12 +6,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   approvalForDelivery,
   detectExecutorDirective,
+  normalizePlanSteps,
   pickHandoffCandidates,
   type ApprovalPolicy,
   type ExecutorConfig,
   type HandoffPreview,
   type PermissionDecision,
   type Project,
+  type TaskPlanStep,
 } from "@personal-agent/shared";
 import {
   ArrowDown,
@@ -48,6 +50,8 @@ import {
   friendlyVerificationLabel,
   statusTone,
 } from "../lib/labels.ts";
+import { formatProgressSummary } from "../lib/format-progress.ts";
+import { pushToast } from "../lib/toast.ts";
 import { useStickToBottom } from "../lib/useStickToBottom.ts";
 import { AppDialog, ConfirmDialog } from "./AppDialog.tsx";
 import { DirectDeliveryCard } from "./DirectDeliveryCard.tsx";
@@ -57,6 +61,7 @@ import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
 import { TaskApprovalCard } from "./TaskApprovalCard.tsx";
 import { TaskCostPopover } from "./TaskCostPopover.tsx";
 import { TaskOptionsPopover } from "./TaskOptionsPopover.tsx";
+import { TaskStepsCard } from "./TaskStepsCard.tsx";
 
 interface TaskWorkspaceProps {
   onOpenTask:(id:string)=>void;
@@ -69,6 +74,7 @@ interface TaskWorkspaceProps {
   onChangeDraft: (value: string) => void;
   liveStreamLines: string[];
   liveAssistantText: string;
+  livePlanSteps?: TaskPlanStep[];
   rightPanelOpen: boolean;
   defaultIde: "cursor" | "vscode" | "antigravity" | "zed" | "finder";
   onToggleRightPanel: (open?: boolean) => void;
@@ -99,6 +105,7 @@ export function TaskWorkspace({
   onChangeDraft,
   liveStreamLines,
   liveAssistantText,
+  livePlanSteps,
   rightPanelOpen,
   defaultIde,
   onToggleRightPanel,
@@ -180,6 +187,14 @@ export function TaskWorkspace({
   const [termCmd, setTermCmd] = useState("");
   const [termLines, setTermLines] = useState<string[]>([]);
   const [notice, setNotice] = useState<{ tone: "sage" | "amber" | "rose"; text: string } | null>(null);
+  const showFeedback = (next: { tone: "sage" | "amber" | "rose"; text: string }) => {
+    // Long multi-line reports (e.g. review findings) stay inline; short confirmations float as Toasts
+    if (next.text.includes("\n") || next.text.length > 90) {
+      setNotice(next);
+    } else {
+      pushToast(next.tone, next.text);
+    }
+  };
   const [stopping, setStopping] = useState(false);
   const [merging, setMerging] = useState(false);
   const [verifying, setVerifying] = useState(false);
@@ -192,10 +207,10 @@ export function TaskWorkspace({
     setAnsweringIdle(true);
     try {
       const { accepted } = await client.resolveIdlePrompt(task.id, detail.idlePrompt, decision);
-      if (!accepted) setNotice({ tone: "amber", text: "任务状态已更新，这次选择未生效。" });
+      if (!accepted) showFeedback({ tone: "amber", text: "任务状态已更新，这次选择未生效。" });
       await onRefresh();
     } catch (error) {
-      setNotice({ tone: "rose", text: String(error) });
+      showFeedback({ tone: "rose", text: String(error) });
     } finally {
       setAnsweringIdle(false);
     }
@@ -389,6 +404,33 @@ export function TaskWorkspace({
       .filter((x): x is { seq: number; time: string; label: string } => Boolean(x.label));
   }, [events]);
 
+  const activePlanSteps = useMemo(() => {
+    if (livePlanSteps && livePlanSteps.length > 0) return livePlanSteps;
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i];
+      if (ev.eventType === "plan_updated") {
+        const parsed = normalizePlanSteps(ev.payload?.steps ?? ev.payload);
+        if (parsed.length > 0) return parsed;
+      }
+    }
+    return [];
+  }, [livePlanSteps, events]);
+
+  const lastAssistantIdx = useMemo(() => {
+    for (let i = threadItems.length - 1; i >= 0; i -= 1) {
+      if (threadItems[i].role === "assistant") return i;
+    }
+    return -1;
+  }, [threadItems]);
+
+  const actorDotClass = (actor: string): string => {
+    const lower = actor.toLowerCase();
+    if (lower.includes("codex")) return "actor-dot--codex";
+    if (lower.includes("agy")) return "actor-dot--agy";
+    if (lower.includes("deepseek")) return "actor-dot--deepseek";
+    return "";
+  };
+
   const uploads=useFiles(task.id,sending);
   const retry=useRef<{body:string;id:string}|null>(null);
   const handleSendSupplement = async () => {
@@ -420,11 +462,11 @@ export function TaskWorkspace({
       retry.current=null;
       uploads.reset();
       if (out.progressReply) {
-        setNotice({ tone: "sage", text: out.progressReply });
+        showFeedback({ tone: "sage", text: out.progressReply });
       } else if (out.queued) {
-        setNotice({ tone: "sage", text: out.task.status==="paused"?"已排队，恢复任务后执行。":"已排入下一轮，当前步骤完成后会自动按你的补充继续推进。" });
+        showFeedback({ tone: "sage", text: out.task.status==="paused"?"已排队，恢复任务后执行。":"已排入下一轮，当前步骤完成后会自动按你的补充继续推进。" });
       } else if ((out.supersededQueuedCount ?? 0) > 0) {
-        setNotice({
+        showFeedback({
           tone: "amber",
           text: `已立即插话补充，并替换了之前排队的 ${out.supersededQueuedCount} 条待执行项。`,
         });
@@ -432,7 +474,7 @@ export function TaskWorkspace({
       await onRefresh();
     } catch (err: any) {
       onChangeDraft(trimmed);
-      setNotice({ tone: "rose", text: err?.message ?? String(err) });
+      showFeedback({ tone: "rose", text: err?.message ?? String(err) });
     } finally {
       setOptimisticMsg(null);
       setSending(false);
@@ -447,20 +489,19 @@ export function TaskWorkspace({
       const truncNote = res.truncated ? "\n（完整输出已保存在校验日志产物中）" : "";
       setVerifyLog(`$ ${res.command}\n${res.output || `(退出码 ${res.exitCode})`}${truncNote}`);
       if (res.changedDuringVerify) {
-        setNotice({
+        showFeedback({
           tone: "amber",
           text: `校验执行期间工作区文件发生变化（${res.command}），结果已标记为未验证，请重新校验。`,
         });
       } else {
-        setNotice({
+        showFeedback({
           tone: res.verificationStatus === "verified_pass" ? "sage" : "rose",
-          text: task.progress?.verification.includes("失败") ? "存在失败的检查" :
-                    task.progress?.verification==="验证中" ? "验证中" : friendlyVerificationLabel(res.verificationStatus, res.snapshot?.verificationEvidence),
+          text: friendlyVerificationLabel(res.verificationStatus, res.snapshot?.verificationEvidence),
         });
       }
       await onRefresh();
     } catch (err: any) {
-      setNotice({ tone: "amber", text: err?.message ?? String(err) });
+      showFeedback({ tone: "amber", text: err?.message ?? String(err) });
     } finally {
       setVerifying(false);
     }
@@ -476,8 +517,8 @@ export function TaskWorkspace({
   const perform=async(operation:()=>Promise<unknown>)=>{
     if(busy)return;
     setBusy(true);
-    try{await operation();await onRefresh();setNotice({tone:"sage",text:"任务状态已更新。"});}
-    catch(err){setNotice({tone:"rose",text:String(err)});}
+    try{await operation();await onRefresh();showFeedback({tone:"sage",text:"任务状态已更新。"});}
+    catch(err){showFeedback({tone:"rose",text:String(err)});}
     finally{setBusy(false);}
   };
   const accept=()=>latestRun && perform(()=>client.changeTask(task.id,"accept-round",{runId:latestRun.id}));
@@ -486,11 +527,11 @@ export function TaskWorkspace({
     setNotice(null);
     try {
       await client.completeTask(task.id);
-      setNotice({ tone: "sage", text: "已将该任务标记为已完成并归档。" });
+      showFeedback({ tone: "sage", text: "已将该任务标记为已完成并归档。" });
       onToggleRightPanel(false);
       await onRefresh();
     } catch (err: any) {
-      setNotice({ tone: "rose", text: err?.message ?? String(err) });
+      showFeedback({ tone: "rose", text: err?.message ?? String(err) });
     } finally {
       setMerging(false);
     }
@@ -516,7 +557,7 @@ export function TaskWorkspace({
         snap = captured.snapshot;
       }
       await client.applySnapshot(task.id, snap.id);
-      setNotice({ tone: "sage", text: "已将改动应用到本地工作区（未自动 commit），你可以在 IDE 中继续微调或提交。" });
+      showFeedback({ tone: "sage", text: "已将改动应用到本地工作区（未自动 commit）。" });
       onToggleRightPanel(false);
       await onRefresh();
     } catch (err: any) {
@@ -525,7 +566,7 @@ export function TaskWorkspace({
         await client.captureSnapshot(task.id).catch(() => undefined);
         onToggleRightPanel(true);
       }
-      setNotice({
+      showFeedback({
         tone: "amber",
         text: friendlyMergeAdvice(reason, err?.payload?.applyResult?.detail ?? err?.message),
       });
@@ -559,7 +600,7 @@ export function TaskWorkspace({
         snap = captured.snapshot;
       }
       await client.mergeSnapshot(task.id, snap.id);
-      setNotice({ tone: "sage", text: `已将改动合并回 ${task.targetBranch ?? "目标分支"}，任务已完成。` });
+      showFeedback({ tone: "sage", text: `已将改动合并回 ${task.targetBranch ?? "目标分支"}，任务已完成。` });
       onToggleRightPanel(false);
       await onRefresh();
     } catch (err: any) {
@@ -568,7 +609,7 @@ export function TaskWorkspace({
         await client.captureSnapshot(task.id).catch(() => undefined);
         onToggleRightPanel(true);
       }
-      setNotice({
+      showFeedback({
         tone: "amber",
         text: friendlyMergeAdvice(reason, err?.payload?.mergeResult?.detail ?? err?.message),
       });
@@ -697,7 +738,7 @@ export function TaskWorkspace({
         : res.effectiveImmediately
           ? `已将本任务权限审批方式切换为「${label}」，对后续工具调用生效。`
           : `已将本任务权限审批方式切换为「${label}」，将在下一轮运行时生效。`;
-      setNotice({
+      showFeedback({
         tone: nextPolicy === "full_auto" ? "amber" : "sage",
         text,
       });
@@ -756,9 +797,10 @@ export function TaskWorkspace({
     }
   };
 
-  const changedCount = latestSnapshot?.changedFiles.length ?? 0;
+  const directEditCount = detail.directChanges?.edits.length ?? 0;
+  const changedCount = task.directRoot ? directEditCount : (latestSnapshot?.changedFiles.length ?? 0);
   const hasFileChanges = changedCount > 0;
-  const hasWorkspacePanel = Boolean(task.worktreePath) || hasFileChanges;
+  const hasWorkspacePanel = Boolean(task.worktreePath) || Boolean(task.directRoot) || hasFileChanges;
 
   return (
     <>
@@ -1110,8 +1152,8 @@ export function TaskWorkspace({
 
             {task.progress && (
               <div className="task-progress-strip">
-                <span>
-                  需求 v{task.progress.requirements} · {task.progress.summary}
+                <span title={task.progress.summary}>
+                  需求 v{task.progress.requirements} · {formatProgressSummary(task.progress.summary)}
                 </span>
                 {task.progress.shadow?.summary && !task.progress.shadow.advice && (
                   <span>· {task.progress.shadow.summary}</span>
@@ -1440,8 +1482,8 @@ export function TaskWorkspace({
             </section>
           )}
 
-          {/* Calm Delivery Summary Bar (deduplicates actions when right ChangesPanel is already open) */}
-          {["ready_for_review", "accepted"].includes(task.status) && hasFileChanges && (
+          {/* Calm Delivery Summary Bar (isolated worktree tasks only; deduplicates actions when DiffPanel is open) */}
+          {!task.directRoot && ["ready_for_review", "accepted"].includes(task.status) && hasFileChanges && (
             <section
               className={`delivery-bar ${rightPanelOpen ? "compact" : ""}`}
               aria-label="交付验收摘要"
@@ -1596,6 +1638,7 @@ export function TaskWorkspace({
               verifying={verifying}
               canClearDrafts={Boolean(canClearDrafts)}
               onVerify={() => void handleVerify()}
+              onOpenDiffPanel={() => onToggleRightPanel(true)}
               onRequestClearDrafts={() => {
                 setConfirmState({
                   title: "清除未写入的草稿？",
@@ -1680,7 +1723,7 @@ export function TaskWorkspace({
 
           {/* Natural Conversational Thread with Markdown Rendering */}
           <section className="dialogue-stream" aria-label="子代理对话流">
-            {threadItems.map((item) =>
+            {threadItems.map((item, idx) =>
               item.role === "user" ? (
                 <div key={item.id} className="msg-user-wrap">
                   <div className="msg-user-bubble">
@@ -1694,9 +1737,20 @@ export function TaskWorkspace({
                 </div>
               ) : (
                 <div key={item.id} className="msg-assistant-block">
+                  {idx === lastAssistantIdx && activePlanSteps.length > 0 && (
+                    <TaskStepsCard
+                      steps={activePlanSteps}
+                      startedAt={latestRun?.startedAt ?? task.createdAt}
+                      endedAt={latestRun?.endedAt}
+                      isRunning={isActivelyRunning}
+                    />
+                  )}
                   {item.actor && (
                     <div className="msg-assistant-actor">
-                      <span className="pill">{item.actor}</span>
+                      <span className="actor-badge">
+                        <span className={`actor-dot ${actorDotClass(item.actor)}`} aria-hidden="true" />
+                        <span>{item.actor}</span>
+                      </span>
                     </div>
                   )}
                   <MarkdownContent content={item.text} />
@@ -1707,6 +1761,15 @@ export function TaskWorkspace({
                   )}
                 </div>
               )
+            )}
+
+            {lastAssistantIdx === -1 && activePlanSteps.length > 0 && (
+              <TaskStepsCard
+                steps={activePlanSteps}
+                startedAt={latestRun?.startedAt ?? task.createdAt}
+                endedAt={latestRun?.endedAt}
+                isRunning={isActivelyRunning}
+              />
             )}
 
             {/* Optimistic bubble right after send while backend hands off / queues */}

@@ -199,6 +199,14 @@ export function friendlyEventSummary(eventType: string, payload: Record<string, 
           : "应用/合并暂未完成，已保留改动";
     case "run_progress":
       return String(payload.text ?? "");
+    case "plan_updated": {
+      const steps = Array.isArray(payload.steps) ? payload.steps : [];
+      if (steps.length === 0) return null;
+      const done = steps.filter(
+        (s) => s && typeof s === "object" && ((s as { status?: string }).status === "done" || (s as { status?: string }).status === "skipped")
+      ).length;
+      return `更新执行步骤（${done}/${steps.length} 已完成）`;
+    }
     case "upstream_diagnostic":
       if (payload.kind === "shadow_switch") return payload.enabled ? "已开启影子监督" : "已关闭影子监督";
       if (payload.kind === "shadow_result") return "影子监督记录 · " + payload.summary;

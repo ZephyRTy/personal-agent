@@ -158,8 +158,21 @@ export class AgyAcpAdapter implements ExecutorAdapter {
           const text = String((u.content as any)?.text ?? "");
           replyText += text;
           req.onStream({ channel: "text", data: { text } });
+        } else if (kind === "plan") {
+          const entries = (u as any).entries ?? (u as any).steps ?? (u as any).plan;
+          if (Array.isArray(entries) && entries.length > 0) {
+            req.onStream({ channel: "plan", data: { steps: entries } });
+          }
         } else if (kind === "tool_call") {
           flushProgress();
+          const name = String((u as any).name ?? (u as any).title ?? "");
+          const rawInput = ((u as any).rawInput ?? (u as any).args ?? {}) as Record<string, unknown>;
+          if (/update_steps|update_plan|todo_write/i.test(name)) {
+            const candidate = rawInput.steps ?? rawInput.plan ?? rawInput.todos;
+            if (Array.isArray(candidate) && candidate.length > 0) {
+              req.onStream({ channel: "plan", data: { steps: candidate } });
+            }
+          }
           req.onStream({ channel: "tool_call", data: u });
         } else if (kind === "tool_call_update") {
           req.onStream({ channel: "tool_update", data: u });

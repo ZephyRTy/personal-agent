@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Project, Task } from "@personal-agent/shared";
 import { ChevronDown, ChevronRight, Search, Sparkles, Trash2, X } from "lucide-react";
 import { ACTIVE_TASK_GROUPS, CLOSED_TASK_STATUSES, friendlyStatusLabel, statusTone } from "../lib/labels.ts";
+import { formatProgressSummary } from "../lib/format-progress.ts";
 import { matchesTaskTitleSearch } from "../lib/task-search.ts";
 import { formatTaskConsumption } from "../lib/task-consumption.ts";
 import "./kanban-board.css";
@@ -95,6 +96,16 @@ export function KanbanBoardView({
     const tone = statusTone(t.status);
     const hint = nextStepHint(t.status);
     const usage = formatTaskConsumption(t.consumption);
+    const dotClass =
+      tone === "rose"
+        ? "rose"
+        : tone === "amber"
+          ? "amber"
+          : tone === "sage"
+            ? "sage"
+            : tone === "blue"
+              ? "blue"
+              : "";
     return (
       <div key={t.id} className="kanban-card-wrap">
         <button
@@ -104,8 +115,13 @@ export function KanbanBoardView({
           onClick={() => onOpenTask(t.id)}
         >
           <div className="kanban-card-title">{t.title}</div>
-          {t.progress && <div className="task-progress">{t.progress.summary}</div>}
-          <div className="kanban-card-meta">
+          {t.progress && (
+            <div className="task-progress" title={t.progress.summary}>
+              {formatProgressSummary(t.progress.summary)}
+            </div>
+          )}
+          <div className="kanban-card-status-row">
+            <span className={`dot ${dotClass}`} aria-hidden="true" />
             <span
               style={{
                 color:
@@ -117,14 +133,20 @@ export function KanbanBoardView({
                         ? "var(--sage)"
                         : tone === "blue"
                           ? "var(--blue)"
-                          : "var(--ink-muted)",
-                fontWeight: tone === "rose" || tone === "amber" ? 500 : 400,
+                          : "var(--ink-secondary)",
+                fontWeight: 500,
               }}
             >
               {friendlyStatusLabel(t.status, t.latestResult?.delivery)}
             </span>
-            {hint && <span>· {hint}</span>}
-            {t.targetBranch && <span className="kanban-card-meta-branch">· {t.targetBranch}</span>}
+            {hint && <span style={{ color: "var(--ink-muted)" }}>· {hint}</span>}
+          </div>
+          <div className="kanban-card-foot">
+            {t.targetBranch && (
+              <span className="kanban-branch-pill" title={t.targetBranch}>
+                {t.targetBranch}
+              </span>
+            )}
             <span
               className="kanban-card-usage"
               data-tone={usage.tone}
@@ -279,12 +301,12 @@ export function KanbanBoardView({
                           <span className={`dot ${col.dot === "neutral" ? "" : col.dot}`} aria-hidden="true" />
                           <span>{col.label}</span>
                         </span>
-                        <span>{items.length}</span>
+                        <span className="kanban-col-count">{items.length}</span>
                       </div>
 
                       {items.length === 0 ? (
-                        <div style={{ padding: "12px 6px", fontSize: "12.5px", color: "var(--ink-muted)" }}>
-                          {hasSearchQuery ? "暂无匹配任务" : "暂无"}
+                        <div className="kanban-col-empty">
+                          {hasSearchQuery ? "暂无匹配" : "暂无任务"}
                         </div>
                       ) : (
                         items.map(renderTaskCard)

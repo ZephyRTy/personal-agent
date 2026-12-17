@@ -1,7 +1,8 @@
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
+import { tokenizeCode } from "../lib/code-highlight.ts";
 
 interface MarkdownContentProps {
   content: string;
@@ -12,6 +13,7 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
   const match = /language-([\w-]+)/.exec(className ?? "");
   const lang = match?.[1] ?? "";
   const raw = String(children ?? "").replace(/\n$/, "");
+  const tokens = useMemo(() => tokenizeCode(raw, lang), [raw, lang]);
 
   const handleCopy = async () => {
     try {
@@ -33,7 +35,17 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
         </button>
       </div>
       <pre className="md-codeblock-pre">
-        <code className={className}>{raw}</code>
+        <code className={className}>
+          {tokens.map((tok, i) =>
+            tok.kind === "plain" ? (
+              tok.text
+            ) : (
+              <span key={i} className={`tok-${tok.kind}`}>
+                {tok.text}
+              </span>
+            )
+          )}
+        </code>
       </pre>
     </div>
   );
@@ -53,7 +65,6 @@ export function MarkdownContent({ content }: MarkdownContentProps) {
             );
           },
           pre({ children }) {
-            // Unwrap default <pre> so CodeBlock controls the block container cleanly
             return <>{children}</>;
           },
           code({ className, children, ...rest }) {

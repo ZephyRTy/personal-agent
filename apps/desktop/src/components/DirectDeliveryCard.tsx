@@ -1,5 +1,5 @@
 import type { Task } from "@personal-agent/shared";
-import { FlaskConical, FolderOpen, RotateCcw } from "lucide-react";
+import { FileDiff, FlaskConical, FolderOpen, RotateCcw } from "lucide-react";
 import type { TaskDetailPayload } from "../lib/client.ts";
 
 interface DirectDeliveryCardProps {
@@ -12,6 +12,7 @@ interface DirectDeliveryCardProps {
   verifying: boolean;
   canClearDrafts: boolean;
   onVerify: () => void;
+  onOpenDiffPanel: () => void;
   onRequestUndo: () => void;
   onRequestClearDrafts: () => void;
 }
@@ -26,6 +27,7 @@ export function DirectDeliveryCard({
   verifying,
   canClearDrafts,
   onVerify,
+  onOpenDiffPanel,
   onRequestUndo,
   onRequestClearDrafts,
 }: DirectDeliveryCardProps) {
@@ -56,6 +58,12 @@ export function DirectDeliveryCard({
           <span className={`pill ${verifyTone}`}>{verifyText}</span>
         </div>
         <div className="delivery-bar-actions">
+          {!!directChanges?.edits.length && (
+            <button type="button" className="btn btn-ghost" onClick={onOpenDiffPanel}>
+              <FileDiff size={13} aria-hidden="true" />
+              <span>在 Diff 面板审阅</span>
+            </button>
+          )}
           {!isRunning && !isStopUnconfirmed && task.status !== "archived" && (
             <>
               <button type="button" className="btn btn-ghost" disabled={verifying} onClick={onVerify}>

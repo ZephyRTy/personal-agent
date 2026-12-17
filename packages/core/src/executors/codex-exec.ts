@@ -455,10 +455,25 @@ export class CodexExecAdapter implements ExecutorAdapter {
         return;
       }
       if (method === "item/started" || method === "item/completed" || method === "turn/diff/updated" ||
+          method === "turn/plan/updated" ||
           (params.delta && ["item/agentMessage/delta", "item/reasoning/textDelta",
             "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta",
             "item/fileChange/outputDelta", "command/exec/outputDelta"].includes(method))) {
         activity();
+      }
+
+      if (method === "turn/plan/updated") {
+        const rawPlan = params.plan ?? params.steps;
+        if (Array.isArray(rawPlan) && rawPlan.length > 0) {
+          req.onStream({
+            channel: "plan",
+            data: {
+              steps: rawPlan,
+              explanation: typeof params.explanation === "string" ? params.explanation : undefined,
+            },
+          });
+        }
+        return;
       }
 
       if (method === "item/agentMessage/delta") {
