@@ -1,5 +1,8 @@
+import { mergeCodexMessages } from "./lib/codex-messages.ts";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
+  CodexMessageSchema,
+  type CodexMessage,
   createLatestRequestGuard,
   normalizePlanSteps,
   type ApprovalPolicy,
@@ -98,6 +101,7 @@ export function App() {
     Record<string, ApprovalPolicy | "">
   >({});
   const [streamLogs, setStreamLogs] = useState<Record<string, string[]>>({});
+  const [liveMessages, setLiveMessages] = useState<{ runId: string; items: CodexMessage[] }>();
   const [liveTextByRun, setLiveTextByRun] = useState<Record<string, string>>({});
   const [livePlanByTask, setLivePlanByTask] = useState<Record<string, TaskPlanStep[]>>({});
   const [draftByTask, setDraftByTask] = useState<Record<string, string>>({});
@@ -358,6 +362,16 @@ export function App() {
             const steps = normalizePlanSteps(msg.data.steps);
             if (steps.length > 0) {
               setLivePlanByTask((prev) => ({ ...prev, [msg.taskId]: steps }));
+            }
+            return;
+          }
+          if (msg.channel === "text" && msg.data.codexMessage) {
+            const parsed = CodexMessageSchema.safeParse(msg.data.codexMessage);
+            if (parsed.success && msg.taskId === selectedTaskIdRef.current) {
+              setLiveMessages(prev => ({
+                runId: msg.runId,
+                items: mergeCodexMessages(prev?.runId === msg.runId ? prev.items : [], [parsed.data]),
+              }));
             }
             return;
           }
@@ -894,6 +908,7 @@ export function App() {
               }))
             }
             liveStreamLines={streamLogs[taskDetail.task.id] ?? []}
+            liveMessages={liveMessages?.runId === taskDetail.task.activeRunId ? liveMessages?.items : undefined}
             liveAssistantText={liveTextByRun[taskDetail.task.activeRunId ?? ""] ?? ""}
             livePlanSteps={livePlanByTask[taskDetail.task.id]}
             rightPanelOpen={rightPanelOpen}

@@ -608,7 +608,7 @@ export class CoreDaemonServer {
         sendJson(res, 200, {
           task:{...task,progress:this.runtime.progress(task)},
           independentReview: currentReview(this.runtime, task.id),
-          runs: this.runtime.store.listRunsByTask(task.id),
+          runs: this.runtime.dialogueRuns(task.id),
           idlePrompt: this.runtime.getIdlePrompt(task.id),
           approvals: this.runtime.store.listApprovals(task.id),
           snapshots: this.runtime.store.listReviewSnapshots(task.id),

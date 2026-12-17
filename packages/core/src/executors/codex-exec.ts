@@ -1,3 +1,4 @@
+import { codexMessages } from "./codex-messages.ts";
 import {codexMeter} from "../runtime/cost.ts";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -232,12 +233,9 @@ export class CodexExecAdapter implements ExecutorAdapter {
     let nextId = 1;
     let activeThreadId: string | null = null;
     let activeTurnId: string | null = null;
-    let deltaText = "";
+    const messages = codexMessages(req.onStream);
     let usageUpdate=codexMeter(!!req.resumeSessionId);
     let tokens:import("@personal-agent/shared").RunUsage|undefined;
-    let finalAnswer = "";
-    let sawProgress = false;
-    let fallbackItemText = "";
     let stderrBuf = "";
     const startedAt = Date.now();
 
@@ -336,6 +334,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
       }, idleMs);
     };
     const permission = async (payload: Parameters<typeof req.onPermissionRequest>[0]) => {
+      messages.boundary();
       awaiting++;
       clearIdle();
       try {
@@ -476,40 +475,29 @@ export class CodexExecAdapter implements ExecutorAdapter {
         return;
       }
 
+      if ((method === "item/started" || method === "item/completed") && params.item?.type === "reasoning") return;
+      if (method === "item/started" && params.item?.type === "agentMessage") {
+        messages.start(params.item.id, params.item.phase);
+        return;
+      }
       if (method === "item/agentMessage/delta") {
-        const delta = String(params.delta ?? "");
-        if (delta) {
-          deltaText += delta;
-          req.onStream({ channel: "text", data: { text: delta } });
-        }
+        messages.delta(params.itemId, String(params.delta ?? ""));
         return;
       }
 
       if (method === "item/completed") {
         const item = params.item as Record<string, any> | undefined;
-        if (item?.type === "agentMessage" && typeof item.text === "string") {
-          if (item.phase === "commentary") {
-            sawProgress = true;
-            if (deltaText && !deltaText.endsWith("\n\n")) {
-              const sep = deltaText.endsWith("\n") ? "\n" : "\n\n";
-              deltaText += sep;
-              req.onStream({ channel: "text", data: { text: sep } });
-            }
-            req.onStream({ channel: "progress", data: { text: item.text } });
-            return;
-          }
-          if (item.phase === "final_answer") finalAnswer = item.text;
-          fallbackItemText = item.text;
-          if (!deltaText) {
-            req.onStream({ channel: "text", data: { text: item.text } });
-          }
+        if (item?.type === "agentMessage") {
+          messages.finish(item.id ?? params.itemId, item.phase, typeof item.text === "string" ? item.text : "");
         } else if (item) {
+          messages.boundary();
           req.onStream({ channel: "tool_update", data: item });
         }
         return;
       }
 
       if (method === "item/started" || method === "command/exec/outputDelta" || method === "turn/diff/updated") {
+        if (method === "item/started") messages.boundary();
         req.onStream({ channel: "tool_update", data: { method, ...params } });
         return;
       }
@@ -529,6 +517,13 @@ export class CodexExecAdapter implements ExecutorAdapter {
       if (method === "turn/completed") {
         const turn = params.turn as Record<string, any> | undefined;
         if (activeTurnId && turn?.id && turn.id !== activeTurnId) return;
+        if (Array.isArray(turn?.items)) {
+          for (const item of turn.items) {
+            if (item?.type === "agentMessage" && item.id && typeof item.text === "string") {
+              messages.finish(item.id, item.phase, item.text);
+            }
+          }
+        }
         const status = String(turn?.status ?? "completed");
         const errMsg = turn?.error?.message ? String(turn.error.message) : undefined;
         if (errMsg && CODEX_RATE_LIMIT_PATTERN.test(errMsg)) {
@@ -668,8 +663,8 @@ export class CodexExecAdapter implements ExecutorAdapter {
         activity();
         const outcome = await turnCompletedPromise;
 
-        const summary = (finalAnswer || fallbackItemText || (sawProgress ? "" : deltaText)).trim();
-        if (sawProgress && !summary && outcome.status === "completed" && !outcome.errorMessage) {
+        const summary = messages.summary();
+        if (messages.hasProgress() && !summary && outcome.status === "completed" && !outcome.errorMessage) {
           return { stopReason: "failed", summary: "", errorMessage: "仅收到进度消息，缺少最终回答。" };
         }
         const turnCompletedCleanly = outcome.status === "completed" && !outcome.errorMessage;
@@ -698,7 +693,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
         const isRateLimited = rateLimited || CODEX_RATE_LIMIT_PATTERN.test(msg);
         return {
           stopReason: cancelSent ? "cancelled" : isRateLimited ? "rate_limited" : "failed",
-          summary: (finalAnswer || fallbackItemText || (sawProgress ? "" : deltaText)).trim(),
+          summary: messages.summary(),
           errorMessage: msg,
           usage: { ...tokens, durationMs: Date.now() - startedAt },
         };
@@ -753,7 +748,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
     let exitCode: number | null = null;
     let exitSignal: string | null = null;
     let cancelSent = false;
-    let lastMessage = "";
+    const messages = codexMessages(req.onStream);
     let stderrBuf = "";
     const startedAt = Date.now();
 
@@ -763,9 +758,9 @@ export class CodexExecAdapter implements ExecutorAdapter {
       if (!trimmed) return;
       try {
         const ev = JSON.parse(trimmed);
+        if (ev.item?.type === "reasoning") return;
         if (ev.type === "item.completed" && ev.item?.type === "agent_message" && typeof ev.item.text === "string") {
-          lastMessage = ev.item.text;
-          req.onStream({ channel: "text", data: { text: ev.item.text } });
+          messages.finish(ev.item.id, ev.item.phase, ev.item.text);
         } else {
           req.onStream({ channel: "tool_update", data: ev });
         }
@@ -785,7 +780,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
         cancelSent = true;
         resolve({
           stopReason: "failed",
-          summary: lastMessage,
+          summary: messages.summary(),
           errorMessage: `Codex exec timed out after ${req.timeoutMs ?? 180_000}ms`,
           usage: { durationMs: Date.now() - startedAt },
         });
@@ -799,7 +794,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
         const rateLimited = /429|rate limit|quota/i.test(stderrBuf);
         resolve({
           stopReason: cancelSent ? "cancelled" : rateLimited ? "rate_limited" : code === 0 ? "completed" : "failed",
-          summary: lastMessage.trim(),
+          summary: messages.summary(),
           errorMessage: code === 0 ? undefined : stderrBuf.trim() || `Codex exited with code ${code}`,
           usage: { durationMs: Date.now() - startedAt },
         });

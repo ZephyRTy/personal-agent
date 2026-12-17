@@ -1,3 +1,4 @@
+import { mergeCodexMessages } from "../lib/codex-messages.ts";
 import { ReviewResults } from "./ReviewResults.tsx";
 import { ShadowAdviceCard } from "./ShadowAdviceCard.tsx";
 import {BasePicker} from "./BasePicker.tsx";
@@ -9,6 +10,7 @@ import {
   normalizePlanSteps,
   pickHandoffCandidates,
   type ApprovalPolicy,
+  type CodexMessage,
   type ExecutorConfig,
   type HandoffPreview,
   type PermissionDecision,
@@ -73,6 +75,7 @@ interface TaskWorkspaceProps {
   draft: string;
   onChangeDraft: (value: string) => void;
   liveStreamLines: string[];
+  liveMessages?: CodexMessage[];
   liveAssistantText: string;
   livePlanSteps?: TaskPlanStep[];
   rightPanelOpen: boolean;
@@ -89,6 +92,7 @@ interface ThreadItem {
   id: string;
   role: "user" | "assistant";
   actor?: string;
+  messages?: CodexMessage[];
   text: string;
   badge?: string;
   error?: string | null;
@@ -104,6 +108,7 @@ export function TaskWorkspace({
   draft,
   onChangeDraft,
   liveStreamLines,
+  liveMessages,
   liveAssistantText,
   livePlanSteps,
   rightPanelOpen,
@@ -159,7 +164,7 @@ export function TaskWorkspace({
   const [confirmBusy, setConfirmBusy] = useState(false);
 
   const { scrollRef, bottomRef, showJumpButton, handleScroll, scrollToBottom } = useStickToBottom(
-    `${task.id}:${optimisticMsg ? 1 : 0}:${runs.length}:${events.length}:${liveAssistantText.length > 0 ? 1 : 0}`
+    `${task.id}:${optimisticMsg ? 1 : 0}:${runs.length}:${events.length}:${liveMessages?.length ?? (liveAssistantText.length > 0 ? 1 : 0)}`
   );
 
   useEffect(() => {
@@ -378,13 +383,17 @@ export function TaskWorkspace({
             ? `已保存 ${detail.directChanges.draftCount} 个草稿片段，等待完整交付…`
             : "正在准备交付，等待完整结果…"
           : liveAssistantText || "正在处理你的请求…";
-      const text = r.resultSummary || (isActiveRun ? activeText : "");
-      if (text || r.errorMessage) {
+      const messages = mergeCodexMessages(r.codexMessages, isActiveRun ? liveMessages : undefined);
+      const text = messages.length
+        ? (isActiveRun && isWaitingApproval ? activeText : "")
+        : r.resultSummary || (isActiveRun ? activeText : "");
+      if (messages.length || text || r.errorMessage) {
         items.push({
           id: r.id,
           role: "assistant",
           actor: friendlyExecutorName(r.executorId),
-          text: text || "执行未完成",
+          messages,
+          text: messages.length ? text : text || "执行未完成",
           error: r.errorMessage,
           createdAt: r.startedAt,
         });
@@ -393,7 +402,7 @@ export function TaskWorkspace({
 
     items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     return items;
-  }, [task, events, runs, liveAssistantText, detail.directChanges?.draftCount, isWaitingApproval]);
+  }, [task, events, runs, liveMessages, liveAssistantText, detail.directChanges?.draftCount, isWaitingApproval]);
 
   const processSummaries = useMemo(() => {
     return events
@@ -1611,7 +1620,10 @@ export function TaskWorkspace({
                       </span>
                     </div>
                   )}
-                  <MarkdownContent content={item.text} />
+                  {item.messages?.map(message => (
+                    <MarkdownContent key={message.index} content={message.text} />
+                  ))}
+                  {item.text && <MarkdownContent content={item.text} />}
                   {item.error && (
                     <div className="delivery-bar rose" style={{ padding: "10px 14px", fontSize: "13px" }}>
                       {item.error}

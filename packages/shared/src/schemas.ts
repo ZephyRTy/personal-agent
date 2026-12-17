@@ -184,6 +184,14 @@ export const RunUsageSchema = z.object({
 });
 export type RunUsage = z.infer<typeof RunUsageSchema>;
 
+export const CodexMessageSchema = z.object({
+  index: z.number().int().nonnegative(),
+  revision: z.number().int().positive(),
+  text: z.string(),
+  complete: z.boolean(),
+});
+export type CodexMessage = z.infer<typeof CodexMessageSchema>;
+
 export const RunSchema = z.object({
   id: z.string(),
   taskId: z.string(),
@@ -201,6 +209,7 @@ export const RunSchema = z.object({
   usage: RunUsageSchema.nullable(),
   delivery: DeliverySchema.optional(),
   resultSummary: z.string().nullable(),
+  codexMessages: z.array(CodexMessageSchema).optional(),
   errorMessage: z.string().nullable(),
   startedAt: z.string(),
   endedAt: z.string().nullable(),

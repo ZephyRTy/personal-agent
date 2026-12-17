@@ -1,5 +1,6 @@
 import type {
   ApprovalPolicy,
+  CodexMessage,
   ExecutorCapabilities,
   ModelCatalogEntry,
   PermissionLevel,
@@ -16,6 +17,7 @@ export interface UpstreamDiagnostic {
 }
 
 export interface StreamEvent {
+  codexMessage?: CodexMessage;
   channel: "progress" | "thought" | "text" | "tool_call" | "tool_update" | "terminal" | "diagnostic" | "plan";
   data: Record<string, unknown>;
 }

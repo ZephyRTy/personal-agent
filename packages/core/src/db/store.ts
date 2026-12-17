@@ -1206,6 +1206,22 @@ export class HarnessStore {
     return rows.map(mapRun);
   }
 
+  // Fetch transcripts only for the task detail view, in one query across all turns.
+  listDialogueRuns(taskId: string): Run[] {
+    const rows = this.db.prepare(`
+      SELECT r.*, m.value AS codex_messages
+      FROM runs r LEFT JOIN task_metadata m
+        ON m.task_id = r.task_id AND m.name = 'codexMessages:' || r.id
+        AND r.executor_id = 'codex-exec'
+      WHERE r.task_id = ? ORDER BY r.started_at DESC
+    `).all(taskId) as Row[];
+    return rows.map(row => {
+      const run = mapRun(row);
+      if (row.codex_messages) run.codexMessages = JSON.parse(String(row.codex_messages));
+      return run;
+    });
+  }
+
   /**
    * T04 + CR-02 Daemon Restart Recovery:
    * Scans ALL runs that have not yet reached `stop_confirmed` (including runs left in `stop_requested`

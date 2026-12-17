@@ -27,6 +27,7 @@ import {
   type AppendTaskInput,
   type Approval,
   type ApprovalPolicy,
+  type CodexMessage,
   type CreateProjectInput,
   type ExecutorConfig,
   type ExecutorModelCatalog,
@@ -70,6 +71,7 @@ export interface StreamDeltaMessage {
 export type StreamDeltaListener = (msg: StreamDeltaMessage) => void;
 
 interface ActiveRunContext {
+  codexMessages?: Map<number, CodexMessage>;
   idlePrompt?: { id: string; resume: () => void };
   reviewController?: AbortController;
   taskId: string;
@@ -303,6 +305,22 @@ export class TaskRuntimeEngine {
         capabilities: adapter.capabilities,
       });
     }
+  }
+
+  private saveCodexMessages(ctx: ActiveRunContext) {
+    if (ctx.codexMessages) {
+      this.store.saveMeta(ctx.taskId, "codexMessages:" + ctx.runId, [...ctx.codexMessages.values()]);
+    }
+  }
+
+  dialogueRuns(taskId: string): Run[] {
+    const active = this.activeRuns.get(taskId);
+    const runs = this.store.listDialogueRuns(taskId);
+    if (active?.codexMessages) {
+      const current = runs.find(run => run.id === active.runId);
+      if (current) current.codexMessages = [...active.codexMessages.values()];
+    }
+    return runs;
   }
 
   onStreamDelta(listener: StreamDeltaListener): () => void {
@@ -1530,6 +1548,18 @@ export class TaskRuntimeEngine {
             }
             return;
           }
+          // Only public agent messages reach the dialogue, after the direct proposal guard.
+          if (ev.codexMessage && !isDirect) {
+            const message = ev.codexMessage;
+            (ctx.codexMessages ??= new Map()).set(message.index, message);
+            if (message.complete) this.saveCodexMessages(ctx);
+            this.emitStream({
+              taskId, runId: run.id, channel: "text",
+              data: { text: ev.data.text, codexMessage: message },
+              timestamp: new Date().toISOString(),
+            });
+            if (ev.channel === "text") return;
+          }
           if (ev.channel === "tool_call" || ev.channel === "tool_update") {
             const item = (ev.data.item && typeof ev.data.item === "object"
               ? (ev.data.item as Record<string, unknown>)
@@ -1787,6 +1817,7 @@ export class TaskRuntimeEngine {
         if (ctx.stopRequested) return;
 
         const stopEvidence = await handle.confirmStop();
+        this.saveCodexMessages(ctx);
         for (const resolver of pendingApprovalResolvers.values()) {
           resolver({ outcome: "cancelled", reason: "run_ended" });
         }
@@ -1989,6 +2020,7 @@ export class TaskRuntimeEngine {
       .catch(async (err) => {
         if (ctx.stopRequested) return;
         const stopEvidence = await handle.confirmStop();
+        this.saveCodexMessages(ctx);
         if (this.activeRuns.get(taskId)?.runId === run.id) {
           this.activeRuns.delete(taskId);
         }
@@ -2160,6 +2192,7 @@ export class TaskRuntimeEngine {
     }
 
     ctx.stopRequested = true;
+    this.saveCodexMessages(ctx);
     ctx.reviewController?.abort();
     ctx.stopNextStatus = nextStatus;
     ctx.stopReason = reason;
