@@ -1,3 +1,4 @@
+import {metering} from "../runtime/cost.ts";
 import {shadowReview} from "./acceptance.ts";
 import {progressQuery} from "../runtime/supervision.ts";
 import {
@@ -166,6 +167,7 @@ function computeCommandFingerprint(input: SubmitCommandInput): string {
     executorId: input.executorId ?? null,
     modelId: input.modelId ?? null,
     reasoningEffort: input.reasoningEffort ?? null,
+    baseline:input.baseline,parent:input.parent,contextNote:input.contextNote,
     expectedBranch: input.expectedBranch,
     deliveryMode: input.deliveryMode,
     permLevel: input.permLevel ?? null,
@@ -219,7 +221,7 @@ export class CommandRouter {
     const brain=this.brain;
     if(!brain?.consult) throw Error("未配置只读复核模型");
     return shadowReview(this.runtime,id,(instruction,data,signal)=>
-      brain.consult!(instruction,data,this.getBrainPreference(),signal));
+      metering.run({store:this.runtime.store,task:id,role:"复核"},()=>brain.consult!(instruction,data,this.getBrainPreference(),signal)));
   }
 
   cancelAssistant(key: string) {
@@ -445,15 +447,11 @@ export class CommandRouter {
       }
       if (existingEvent.eventType === "task_created" && existingEvent.taskId) {
         const task = this.runtime.store.getTask(existingEvent.taskId);
-        // WP-04 (B6): Only short-circuit as deduplicated success if the task did not fail at startup;
-        // if it failed without an active run, fall through so same-key retry can recover cleanly!
-        if (task && !(task.status === "failed" && !task.activeRunId)) {
-          return {
-            action: "task_created",
-            deduplicated: true,
-            task,
-            runId: task.activeRunId,
-          };
+        const receipt = task ? this.runtime.store.getInitialRouteDecision(task.id) : null;
+        // A successful dispatch remains idempotent even after the run fails or is handed off.
+        // Preserve WP-04 startup retry when execution never produced a receipt.
+        if (task && (receipt || !(task.status === "failed" && !task.activeRunId))) {
+          return this.replayTaskCreation(task, receipt);
         }
       }
       if (existingEvent.payload?.cachedRouteResult) {
@@ -466,7 +464,12 @@ export class CommandRouter {
 
     const controller = new AbortController();
     if (input.source === "assistant") this.thinking.set(key, controller);
-    const promise = this.handleCommandInternal(input, controller.signal).catch((err): CommandRouteResult => {
+    const promise = metering.run({store:this.runtime.store,role:"主脑",project:input.projectId,request:key},
+      ()=>this.handleCommandInternal(input, controller.signal)).then(result=>{
+        const id="task" in result ? result.task?.id : "taskId" in result ? result.taskId : undefined;
+        if(id && this.runtime.store.getTask(id)) this.runtime.store.database.db.prepare("UPDATE model_cost SET task_id=? WHERE request=? AND task_id IS NULL").run(id,key);
+        return result;
+      }).catch((err): CommandRouteResult => {
       if (!controller.signal.aborted) throw err;
       const stopped = {action:"direct_reply", deduplicated:false, executorId:"router", reply:"已中止本轮生成，未派发任务。"} as const;
       this.recordRouteDecisionEvent(input, stopped);
@@ -523,24 +526,23 @@ export class CommandRouter {
     const reqEpoch = this.getScopeEpoch(scopeKey);
 
     const text = anchors.cleanText;
+    if(input.parent){
+      if(!input.forceNewTask || explicitTaskId || forbidsDispatch(input.text) || input.constraints?.some(forbidsDispatch) || input.controlAction || detectControlIntent(text))
+        throw Error("后续任务请单独发送明确的新需求");
+      if(input.attachments?.length)checkFiles(input.attachments,explicitExecutorId);
+      return this.dispatchNewSubagent(input,text,resolvedProject?.id??null,explicitExecutorId,deriveReadableTitle(text),scopeKey,reqEpoch);
+    }
     const redispatch = input.source === "assistant" && !independentRequest(text) && !input.referenceRunId &&
       /^(?:请|帮我|麻烦|你|给我|再|把|将|现在|先|\s)*(?:重新派发|重新分派|重派|重新派个|重新派一个|重新指派)/.test(text) &&
       !detectControlIntent(text);
-    let attachmentExecutor: string | undefined;
     if(input.attachments?.length) {
       if(forbidsDispatch(input.text)||input.constraints?.some(forbidsDispatch)||input.controlAction||detectControlIntent(text))
         throw Error("附件需要派发给执行器，请单独发送控制或不派发指令。");
       if(input.projectId && resolvedProject?.id!==input.projectId) throw Error("请切换到目标项目后再发送附件");
       checkFiles(input.attachments,explicitExecutorId);
-      if(!explicitTaskId || redispatch){
-        const chosen=explicitExecutorId ?? (resolvedProject?.autoRouteEnabled===false?resolvedProject.defaultExecutorId:undefined) ?? ["agy-acp","codex-exec"].find(id=>{
-          const config=this.runtime.store.getExecutorConfig(id);
-          return config?.enabled && this.runtime.registry.get(id) && (!config.cooldownUntil || Date.parse(config.cooldownUntil)<=Date.now());
-        });
-        if(!chosen)throw Error("请启用 AGY 或 Codex 后再发送附件");
-        if (!redispatch)
-          return this.dispatchNewSubagent(input,text,resolvedProject?.id??null,chosen,deriveReadableTitle(text),scopeKey,reqEpoch);
-        attachmentExecutor = chosen;
+      if (!explicitTaskId && !redispatch) {
+        return this.dispatchNewSubagent(input, text, resolvedProject?.id ?? null, explicitExecutorId,
+          deriveReadableTitle(text), scopeKey, reqEpoch);
       }
     }
     if (
@@ -832,7 +834,7 @@ export class CommandRouter {
       };
       const title = deriveReadableTitle(anchors.cleanText + " · " + context.excerpt);
       return this.dispatchNewSubagent(input, source.objective, resolvedProject?.id ?? null,
-        attachmentExecutor ?? explicitExecutorId, title, scopeKey, reqEpoch, undefined, context);
+        explicitExecutorId, title, scopeKey, reqEpoch, undefined, context);
     };
     if (redispatch || input.contextSelection || input.referenceRunId || (input.source === "assistant" && (manualPreview || references))) {
       return resolveContext();
@@ -1190,19 +1192,44 @@ export class CommandRouter {
     );
   }
 
+  private replayTaskCreation(
+    task: Task,
+    receipt = this.runtime.store.getInitialRouteDecision(task.id)
+  ): CommandRouteResult {
+    const saved = receipt?.payload;
+    // Legacy explicit dispatches have no route event. Recover only recorded facts.
+    const firstRun = receipt
+      ? receipt.runId ? this.runtime.store.getRun(receipt.runId) : null
+      : this.runtime.store.listRunsByTask(task.id).at(-1);
+    return {
+      action: "task_created",
+      deduplicated: true,
+      task,
+      runId: receipt?.runId ?? this.runtime.store.listRunsByTask(task.id).at(-1)?.id ?? null,
+      executorId: typeof saved?.executorId === "string" ? saved.executorId : firstRun?.executorId,
+      modelId: typeof saved?.modelId === "string" ? saved.modelId : firstRun?.modelId ?? null,
+      routingReason: typeof saved?.reason === "string" ? saved.reason : undefined,
+    };
+  }
+
   private resolveAutoExecutor(
     cleanText: string,
     projectId: string | null,
+    input: SubmitCommandInput,
     suggestedExecutorId?: string
-  ): { executorId: string; reason: string; category: string } {
+  ): { executorId: string; reason: string; category: string; fallbackUsed: boolean } {
     const project = projectId ? this.runtime.store.getProject(projectId) : null;
     if (project && project.autoRouteEnabled === false) {
       return {
         executorId: project.defaultExecutorId,
         reason: `项目「${project.name}」已关闭自动分流，固定使用默认助理 ${project.defaultExecutorId}`,
         category: "project_fixed_default",
+        fallbackUsed: false,
       };
     }
+    const attachmentKind = input.attachments?.length
+      ? input.attachments.some(file => file.mime !== "text/plain") ? "image" : "text"
+      : undefined;
     const registeredIds = new Set(this.runtime.registry.list().map((a) => a.id));
     const candidates = this.runtime.store
       .listExecutorConfigs()
@@ -1211,6 +1238,8 @@ export class CommandRouter {
         executorId: cfg.executorId,
         enabled: cfg.enabled,
         worktreeWrite: cfg.capabilities.worktreeWrite,
+        acceptsImages: attachmentKind === "image" && ["agy-acp", "codex-exec"].includes(cfg.executorId)
+          ? this.runtime.resolveInitialModel(cfg.executorId, project, input).acceptsImages : undefined,
         cooldownUntil: cfg.cooldownUntil,
         configured: cfg.executorId === "direct-llm" ? Boolean(this.directLlm?.isConfigured()) : true,
         verifiedLevel: cfg.capabilities.verifiedLevel,
@@ -1221,12 +1250,9 @@ export class CommandRouter {
       candidates,
       defaultExecutorId: project?.defaultExecutorId ?? null,
       suggestedExecutorId: suggestedExecutorId ?? null,
+      attachmentKind,
     });
-    return {
-      executorId: decision.executorId,
-      reason: decision.reason,
-      category: decision.category,
-    };
+    return decision;
   }
 
   private redispatchSources(projectId: string, text: string, taskId?: string) {
@@ -1257,12 +1283,26 @@ export class CommandRouter {
     suggestedExecutorId?: string,
     dispatchContext?: Task["dispatchContext"]
   ): Promise<CommandRouteResult> {
+    if(input.parent){
+      const parent=this.runtime.store.getTask(input.parent);
+      if(!parent || parent.projectId!==projectId || !["accepted","archived"].includes(parent.status))
+        throw Error("来源任务已变化或不属于此项目");
+      const excerpt=input.contextNote??"";
+      dispatchContext={version:1,sourceId:"task:"+input.parent,digest:createHash("sha256").update(excerpt).digest("hex"),instruction:cleanText,excerpt};
+    }
     const initialConstraints = [...(input.constraints ?? [])];
     if (!projectId) throw Error("请先选择项目目录后再派发任务。");
     const finalPermLevel = "worktree_write";
 
-    const autoRouted = executorId ? null : this.resolveAutoExecutor(cleanText, projectId, suggestedExecutorId);
-    const chosenExecutorId = executorId ?? autoRouted?.executorId;
+    const route = executorId
+      ? {
+          executorId,
+          category: input.executorId ? "explicit_selection" : "explicit_directive",
+          reason: `按你的显式指定派发给 ${executorId}（${input.executorId ? "请求中选择的执行器" : "消息中的执行器指令"}）`,
+          fallbackUsed: false,
+        }
+      : this.resolveAutoExecutor(cleanText, projectId, input, suggestedExecutorId);
+    const chosenExecutorId = route.executorId;
 
     this.thinking.delete(input.idempotencyKey);
     if (dispatchContext && this.getScopeEpoch(scopeKey) !== reqEpoch) throw new Error("引用来源已失效。");
@@ -1273,6 +1313,7 @@ export class CommandRouter {
       title,
       attachments:input.attachments,
       goal: cleanText,
+      baseline:input.baseline,parent:input.parent,
       dispatchContext,
       constraints: initialConstraints,
       executorId: chosenExecutorId,
@@ -1284,33 +1325,38 @@ export class CommandRouter {
       approvalPolicy: input.approvalPolicy,
     });
 
-    if (autoRouted && !created.deduplicated) {
-      this.runtime.store.appendEvent({
-        taskId: created.task.id,
-        runId: created.run?.id ?? null,
-        eventType: "route_decision",
-        payload: {
-          action: "task_created",
-          executorId: autoRouted.executorId,
-          category: autoRouted.category,
-          reason: autoRouted.reason,
-        },
-      });
-    }
+    if (created.deduplicated) return this.replayTaskCreation(created.task);
+
+    const runId = created.run?.id ?? null;
+    const dispatchedExecutor = created.run?.executorId ?? chosenExecutorId;
+    const modelId = created.run ? created.run.modelId ?? null
+      : this.runtime.store.meta<{wireModelId:string|null}>(created.task.id,"pin")?.wireModelId ?? null;
+    const routingReason = dispatchedExecutor === chosenExecutorId ? route.reason
+      : `${route.reason}。运行记录中的实际执行器为 ${dispatchedExecutor}`;
+    this.runtime.store.appendEvent({
+      taskId: created.task.id,
+      runId,
+      eventType: "route_decision",
+      payload: {
+        action: "task_created",
+        executorId: dispatchedExecutor,
+        modelId,
+        effort: created.run?.reasoningEffort ?? this.runtime.store.meta<{wireEffort:string|null}>(created.task.id,"pin")?.wireEffort,
+        category: route.category,
+        fallbackUsed: route.fallbackUsed,
+        reason: routingReason,
+      },
+    });
 
     this.recordTurn(scopeKey, reqEpoch, cleanText, `已派发子代理「${created.task.title}」(${created.task.id})`);
     return {
       action: "task_created",
-      deduplicated: created.deduplicated,
+      deduplicated: false,
       task: created.task,
-      runId: created.run?.id ?? null,
-      executorId: created.run?.executorId ?? chosenExecutorId,
-      modelId: created.run?.modelId ?? input.modelId ?? null,
-      routingReason: autoRouted
-        ? autoRouted.reason
-        : executorId
-          ? `按你的显式指定派发给 ${executorId}`
-          : undefined,
+      runId,
+      executorId: dispatchedExecutor,
+      modelId,
+      routingReason,
     };
   }
 

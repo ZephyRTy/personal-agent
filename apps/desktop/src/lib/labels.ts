@@ -71,7 +71,7 @@ export const TASK_GROUPS: Array<{
   { key: "needs_attention", label: "待我处理", dot: "amber", statuses: ["needs_input", "failed", "rate_limited"] },
   { key: "active", label: "执行与等待", dot: "blue", statuses: ["running", "queued", "paused"] },
   { key: "answers", label: "分析完成", dot: "sage", statuses: ["answered"] },
-  { key: "review", label: "待验收", dot: "sage", statuses: ["ready_for_review"] },
+  { key: "review", label: "验收", dot: "sage", statuses: ["ready_for_review","accepted"] },
   { key: "closed", label: "已结束", dot: "neutral", statuses: ["archived", "cancelled"] },
 ];
 
@@ -110,10 +110,11 @@ export function friendlyStatusLabel(status: TaskStatus, delivery?: Delivery): st
     running: "进行中",
     queued: "排队中",
     answered: "分析完成",
+    accepted: "已验收",
     ready_for_review: "待验收",
     paused: "已暂停",
     rate_limited: "限流等待",
-    archived: "已完成",
+    archived: "已归档",
     cancelled: "已取消",
     failed: "遇到问题",
   };
@@ -123,7 +124,7 @@ export function friendlyStatusLabel(status: TaskStatus, delivery?: Delivery): st
 export function statusTone(status: TaskStatus): "amber" | "blue" | "sage" | "rose" | "neutral" {
   if (status === "needs_input") return "amber";
   if (status === "running" || status === "queued") return "blue";
-  if (status === "ready_for_review" || status === "archived") return "sage";
+  if (status === "accepted" || status === "ready_for_review" || status === "archived") return "sage";
   if (status === "failed" || status === "rate_limited") return "rose";
   return "neutral";
 }

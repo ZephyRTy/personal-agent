@@ -90,6 +90,8 @@
 }
 
 .project-popover {
+  max-block-size: min(65vh, 560px);
+  overflow-y: auto;
   position: absolute;
   inset-block-start: calc(100% - 4px);
   inset-inline: 10px;
@@ -103,6 +105,8 @@
   gap: 2px;
   z-index: 30;
 }
+
+.project-popover > * { flex-shrink: 0; }
 
 .project-popover-divider {
   block-size: 1px;

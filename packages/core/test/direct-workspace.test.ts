@@ -1,7 +1,7 @@
 import {fileURLToPath} from 'node:url';
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   mkdtempSync,
   realpathSync,
@@ -17,11 +17,15 @@ import { tmpdir } from "node:os";
 import { setTimeout as wait } from "node:timers/promises";
 import * as direct from "../src/runtime/direct.ts";
 import {
+  CommandRouter,
   ExecutorRegistry,
   HarnessStore,
   TaskRuntimeEngine,
 } from "../src/index.ts";
 import { AgyAcpAdapter } from "../src/executors/agy-acp.ts";
+import {preview,confirmBase} from "../src/worktree/baseline.ts";
+import {deliveryChannel} from "../src/runtime/delivery-channel.ts";
+import {codexMeter,beginCall,metering,costReport,setBudget,taskUsage} from "../src/runtime/cost.ts";
 function fixture(t: test.TestContext) {
   const temp = realpathSync(mkdtempSync(join(tmpdir(), "direct-")));
   t.after(() => rmSync(temp, { recursive: true, force: true }));
@@ -92,10 +96,12 @@ test("direct: authorization, queue, pinning, undo conflict and archive", async (
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
+  const wire:unknown[]=[];
   let calls = 0;
   mock.startRun = async (req) => {
     assert.equal(req.permLevel, "worktree_write");
     assert.equal(req.cwd, root);
+    wire.push([req.modelId,req.reasoningEffort]);
     const n = ++calls;
     return {
       requestCancel() {},
@@ -134,10 +140,13 @@ test("direct: authorization, queue, pinning, undo conflict and archive", async (
     directAuthorized: true,
     defaultDeliveryMode: "direct",
   });
+  const cfg=store.getExecutorConfig(mock.id)!;
+  store.upsertExecutorConfig({...cfg,defaultModel:"model-a",config:{defaultEffort:"high"}});
   const first = await rt.createAndStartTask(request);
   const second = await rt.createAndStartTask(request);
   assert.equal(second.task.status, "queued");
   assert.equal(calls, 1);
+  store.upsertExecutorConfig({...cfg,defaultModel:"model-b",config:{defaultEffort:"medium"}});
   rt.updateProject(p.id, { defaultDeliveryMode: "isolated" });
   release();
   for (
@@ -146,10 +155,41 @@ test("direct: authorization, queue, pinning, undo conflict and archive", async (
     i++
   )
     await wait(50);
+  assert.deepEqual(wire,[["model-a","high"],["model-a","high"]]);
+  const id=second.task.id;
+  metering.run({store,task:id,role:"主脑"},()=>{
+    const finish=beginCall("brain");
+    finish({totalTokens:15});finish({totalTokens:15});
+  });
+  setBudget(store,id,10);setBudget(store,id,12,true);
+  assert.equal(costReport(store,id).notices.length,2);
+  assert.equal(costReport(store,id).notices.length,0);
+  assert.deepEqual(taskUsage(store).get(id),{total:15,calls:2,known:1});
+  assert.throws(()=>rt.acceptTask(id,"stale"));
+  const runId=store.listRunsByTask(id)[0].id;
+  assert.equal(rt.acceptTask(id,runId).status,"accepted");
+  assert.equal(rt.acceptTask(id,runId).status,"accepted");
   assert.equal(readFileSync(page, "utf8"), "v2");
   assert.throws(() => rt.undoDirect(first.task.id));
   rt.completeTask(second.task.id);
   assert.equal(readFileSync(page, "utf8"), "v2");
+  await assert.rejects(rt.handoffOrResumeTask(id,{}),/归档/);
+  const childRequest={source:"assistant" as const,forceNewTask:true,parent:id,projectId:p.id,
+    contextNote:"验收第一轮",text:"修复后续问题",executorId:mock.id,idempotencyKey:"follow",deliveryMode:"direct" as const};
+  const router=new CommandRouter(rt);
+  const child=await router.handleCommand(childRequest);
+  assert.equal(child.action,"task_created");
+  const replay=await router.handleCommand(childRequest);
+  assert.equal(replay.action,"task_created");
+  assert.equal(replay.task.id,child.task.id);
+  assert.deepEqual(store.linked(id),[child.task.id]);
+  assert.equal(store.getTask(id)?.status,"archived");
+  for(let i=0;i<60 && store.getTask(child.task.id)?.activeRunId;i++)await wait(50);
+  assert.equal(rt.restoreTask(id).status,"accepted");
+  assert.equal(store.getTask(id)?.activeRunId,null);
+  assert.equal(wire.length,3);
+  rt.undoDirect(child.task.id);
+  assert.equal(readFileSync(page,"utf8"),"v2");
   assert.equal(store.getTask(first.task.id)?.directRoot, root);
   await rt.dispatchRun(first.task.id, { executorId: mock.id, prompt: "retry" });
   for (let i = 0; i < 40 && store.getTask(first.task.id)?.activeRunId; i++)
@@ -168,7 +208,7 @@ test("direct: authorization, queue, pinning, undo conflict and archive", async (
   const replacement = new TaskRuntimeEngine({ dataDir: temp, store, registry });
   replacement.recoverOnBoot();
   assert.equal(store.getTask(interrupted.task.id)?.status, "paused");
-  assert.equal(calls, 3);
+  assert.equal(calls, 4); // two initial runs, one linked follow-up, one explicit retry
 });
 test("direct: interrupted journal blocks redelivery and undo", (t) => {
   const { root, file, page } = fixture(t);
@@ -495,6 +535,7 @@ test("DIR-02 large file, explicit restart reuse, replay and undo", (t) => {
   assert.equal(readFileSync(page, "utf8"), "user" + middle + "last");
   const resumed = direct.createDraftStream(file, "second");
   assert.ok(resumed.prompt.includes(draft.id));
+  resumed.close();
   const raw = batch(
     { reuse: draft.id },
     { path: "page", before: "last", after: "end" },
@@ -583,7 +624,9 @@ test("DIR-01 interrupted proposal stays private, tools coalesce, resume uses sav
     } else {
       const id = req.prompt.match(/"id":"([a-f0-9]{16})","change"/)?.[1];
       assert.ok(id);
-      summary = batch({ reuse: id });
+      const version = rt.directChanges(req.taskId)!.draftVersion!;
+      assert.throws(() => rt.discardDirectDrafts(req.taskId, version), /已停止/);
+      summary = JSON.stringify({ reuse: id }) + '\n{"summary":"已修正","commit":true}';
     }
     return {
       done: Promise.resolve({ stopReason: "completed" as const, summary }),
@@ -621,6 +664,7 @@ test("DIR-01 interrupted proposal stays private, tools coalesce, resume uses sav
   const events = store.listEventsByTask(task.id);
   assert.equal(events.filter((e) => e.eventType === "run_progress").length, 75);
   assert.equal(rt.directChanges(task.id)?.draftCount, 1);
+  assert.throws(() => rt.discardDirectDrafts(task.id, "old"), /已变化/);
   assert.ok(
     !JSON.stringify([
       publicEvents,
@@ -666,4 +710,163 @@ test("DIR-02 revoke during generation blocks subsequent drafts and writes", asyn
   assert.equal(store.getTask(task.id)?.status, "paused");
   assert.equal(rt.directChanges(task.id)?.draftCount, 0);
   assert.equal(readFileSync(page, "utf8"), "user");
+});
+
+test("DIR recovery: 38 fragments, full index, selective read, correction and single application", (t) => {
+  const { root, file: journal, page } = fixture(t);
+  const originals = Array.from({ length: 37 }, (_, i) => "[slot-" + i + "]");
+  writeFileSync(page, originals.join("\n"));
+  direct.baseline(journal, direct.identity(root));
+  const parts = originals.map((before, i) => ({ path: "page", before, after: String(i) + "x".repeat(2400) }));
+  const large = { path: "new.test.ts", content: "private-test-content" + "z".repeat(29223) };
+  const raw = batch(...parts, large).replace('"apply":38', '"apply":39');
+  assert.throws(() => direct.deliverWithEvidence(journal, raw, "bad-count"), /声明 39.*收到 38/);
+  const drafts = direct.loadJournal(journal).drafts!;
+  assert.equal(drafts.length, 38);
+  assert.equal(readFileSync(page, "utf8"), originals.join("\n"));
+  assert.ok(!existsSync(join(root, large.path)));
+  const recovery = direct.createDraftStream(journal, "resume");
+  const prompt = recovery.prompt;
+  assert.ok(drafts.every((d) => prompt.includes(d.id)));
+  assert.ok(!prompt.includes("private-test-content"));
+  assert.ok(prompt.length < 19000);
+  const directory = JSON.parse(prompt.match(/按需只读查看 (".*") 下对应/)![1]);
+  assert.ok(!directory.startsWith(root + "/"));
+  assert.deepEqual(JSON.parse(readFileSync(join(directory, drafts[37].id + ".json"), "utf8")), large);
+  recovery.close();
+  assert.ok(!existsSync(directory));
+  const confirmed = (...rows: object[]) =>
+    [...rows, { summary: "fixed", commit: true }].map((r) => JSON.stringify(r)).join("\n");
+  const refs = drafts.map(({ id }) => ({ reuse: id }));
+  assert.throws(() => direct.deliver(journal, confirmed(refs[0], refs[0])), /重复/);
+  const revised = confirmed(...refs.slice(1), { ...parts[0], after: "corrected" });
+  assert.equal(direct.deliverWithEvidence(journal, revised, "resume").changed, true);
+  assert.equal(direct.deliverWithEvidence(journal, revised, "resume").changed, false);
+  assert.equal(readFileSync(page, "utf8"), ["corrected", ...parts.slice(1).map((p) => p.after)].join("\n"));
+  assert.equal(readFileSync(join(root, large.path), "utf8"), large.content);
+  assert.equal(direct.loadJournal(journal).drafts, undefined);
+});
+
+test("DIR recovery: no implicit commit, preflight detects drift, versioned clear preserves history", (t) => {
+  const { root, file, page } = fixture(t);
+  direct.baseline(file, direct.identity(root));
+  direct.deliver(file, change("prior", "note"));
+  const prior = direct.loadJournal(file);
+  const line = JSON.stringify(part);
+  for (const trailer of [
+    "",
+    '{"commit":false,"summary":"no"}',
+    '{"commit":true,"apply":1,"summary":"bad"}',
+    '{"commit":true',
+  ]) {
+    assert.throws(() => direct.deliverWithEvidence(file, line + "\n" + trailer, "paused"));
+  }
+  assert.equal(readFileSync(page, "utf8"), "user");
+  const old = direct.draftVersion(direct.loadJournal(file).drafts!);
+  writeFileSync(page, "external");
+  const stream = direct.createDraftStream(file, "new");
+  assert.match(stream.prompt, /预检失败/);
+  stream.push('{"path":"other","content":"new"}\n');
+  stream.close();
+  assert.throws(() => direct.discardDrafts(file, old), /已变化/);
+  const current = direct.loadJournal(file);
+  assert.equal(current.drafts?.length, 2);
+  direct.discardDrafts(file, direct.draftVersion(current.drafts!));
+  assert.deepEqual(direct.loadJournal(file), prior);
+  assert.equal(readFileSync(page, "utf8"), "external");
+  assert.equal(readFileSync(join(root, "note"), "utf8"), "prior");
+});
+
+test("ISO-01 snapshot includes binary, deletions and real disk, preserves index, excludes secrets and detects drift",t=>{
+ const {root,page,git}=fixture(t);
+ writeFileSync(join(root,".env"),"secret");
+ writeFileSync(join(root,"extra"),"new");git("add","extra");rmSync(join(root,"extra"));
+ writeFileSync(join(root,"bin"),Buffer.from([0,1,2]));
+ const before=git("status","--porcelain");
+ const selection=preview(root,"workspace");
+ const result=confirmBase(root,selection);
+ assert.equal(git("show",result.commit+":page"),"user");
+ assert.equal(git("show",result.commit+":bin"),"\0\x01\x02");
+ assert.deepEqual(git("ls-tree","--name-only",result.commit).trim().split("\n"),["bin","note","page"]);
+ assert.equal(git("show",":page"),"staged");
+ assert.equal(git("status","--porcelain"),before);
+ assert.equal(confirmBase(root,preview(root,"main")).commit,git("rev-parse","HEAD").trim());
+ rmSync(page);
+ assert.throws(()=>confirmBase(root,selection),/已变化/);
+ assert.ok(preview(root,"workspace").files.includes("D\tpage"));
+});
+
+test("COST-01 resumed cumulative notifications count only the new turn",()=>{
+ const meter=codexMeter(true);
+ const total={totalTokens:120,inputTokens:100,cachedInputTokens:75,outputTokens:20};
+ const last={totalTokens:17,inputTokens:12,cachedInputTokens:7,outputTokens:5};
+ assert.equal(meter({total}),undefined);
+ assert.equal(meter({total,last})?.inputTokens,5);
+ assert.equal(meter({total,last})?.totalTokens,17);
+ assert.equal(meter({total:{...total,totalTokens:130,inputTokens:110},last})?.totalTokens,27);
+});
+
+test("DIR preflight invalidates old receipt, checkpoint preserves accepted round on undo",async t=>{
+ const {root,page,file}=fixture(t);
+ direct.baseline(file,direct.identity(root));
+ const channel=await deliveryChannel(file,"one",()=>true);
+ t.after(channel.close);
+ const tool=channel.prompt.match(/node "([^"]+)"/)![1];
+ const ask=(s:string)=>new Promise<string>((resolve,reject)=>{
+   const child=spawn(process.execPath,[tool]);
+   let result="";
+   child.stdout.on("data",b=>result+=b);
+   child.on("error",reject).on("close",code=>code?reject(Error(String(code))):resolve(result));
+   child.stdin.end(s);
+ });
+ const receipt=await ask(batch(part));
+ assert.ok(JSON.parse(receipt).receipt);
+ assert.ok(JSON.parse(await ask(batch({...part,before:"missing"}))).error);
+ assert.throws(()=>channel.resolve(receipt));
+ assert.equal(readFileSync(page,"utf8"),"user");
+ const final=await ask(batch(part));
+ direct.deliverWithEvidence(file,channel.resolve(final),"one");
+ assert.throws(()=>channel.resolve(final));
+ direct.checkpoint(file,"one");
+ direct.deliver(file,change("next"));
+ direct.undo(file);
+ assert.equal(readFileSync(page,"utf8"),"agent");
+});
+
+test("ISO-01 update migrates only task delta, rollback retains old version, rejects target drift",async t=>{
+ const {root,page,temp,git}=fixture(t);
+ const store=new HarnessStore(join(temp,"db"));
+ t.after(()=>store.close());
+ const rt=new TaskRuntimeEngine({dataDir:temp,store,registry:new ExecutorRegistry()});
+ const p=rt.registerProject({rootPath:root,name:"x",scopePartition:"personal",defaultExecutorId:"agy-acp"});
+ const {task}=await rt.createAndStartTask({projectId:p.id,title:"iso",goal:"test",deliveryMode:"isolated",autoStart:false,baseline:preview(root,"workspace")});
+ const id=task.id;
+ const old=task.worktreePath!;
+ assert.equal(readFileSync(join(old,"page"),"utf8"),"user");
+ assert.deepEqual(rt.captureTaskSnapshot(id).snapshot.changedFiles,[]);
+ writeFileSync(join(old,"page"),"agent");
+ const initial=rt.captureTaskSnapshot(id).snapshot;
+ assert.deepEqual(initial.changedFiles,["page"]);
+ store.transitionTaskStatus(id,"paused",{});
+ writeFileSync(page,"human");
+ assert.throws(()=>rt.applyTaskSnapshot(id,initial.id),/已变化/);
+ assert.throws(()=>rt.updateBaseline(id,preview(root,"workspace")),/冲突/);
+ assert.equal(store.getTask(id)?.worktreePath,old);
+ writeFileSync(page,"user");
+ writeFileSync(join(root,"independent"),"added");
+ rt.updateBaseline(id,preview(root,"workspace"));
+ const next=store.getTask(id)!.worktreePath!;
+ assert.notEqual(next,old);
+ assert.equal(readFileSync(join(next,"independent"),"utf8"),"added");
+ assert.equal(readFileSync(join(next,"page"),"utf8"),"agent");
+ assert.throws(()=>rt.applyTaskSnapshot(id,initial.id),/过期/);
+ rt.updateBaseline(id,"rollback");
+ assert.equal(store.getTask(id)?.worktreePath,old);
+ rt.updateBaseline(id,"rollback");
+ assert.equal(store.getTask(id)?.worktreePath,next);
+ const migrated=rt.captureTaskSnapshot(id).snapshot;
+ assert.deepEqual(migrated.changedFiles,["page"]);
+ assert.ok(rt.applyTaskSnapshot(id,migrated.id).applied);
+ assert.equal(readFileSync(page,"utf8"),"agent");
+ assert.equal(git("show",":page"),"staged");
 });

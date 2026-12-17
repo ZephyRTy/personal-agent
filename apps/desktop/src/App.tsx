@@ -529,6 +529,8 @@ export function App() {
       taskId?: string;
       controlAction?: "pause" | "resume" | "cancel";
       disambiguationId?: string;
+      baseline?:{ref:string;digest:string};
+      parent?:string;contextNote?:string;
       expectedBranch?:string;
       deliveryMode?: "direct"|"isolated";
       permLevel?: "read_only" | "worktree_write";
@@ -567,6 +569,7 @@ export function App() {
               executorId: payload.executorId,
               modelId: payload.modelId,
               reasoningEffort: payload.reasoningEffort,
+              baseline:payload.baseline,
               expectedBranch: payload.expectedBranch,
               deliveryMode: payload.deliveryMode,
               permLevel: payload.permLevel,
@@ -691,6 +694,7 @@ export function App() {
         </div>}
         {activeView === "assistant" && (
           <GlobalAssistantView
+            client={client}
             activeProject={activeProject}
             projects={projects}
             tasks={tasks}
@@ -743,6 +747,16 @@ export function App() {
 
         {activeView === "task" && taskDetail && taskDetail.task.id === selectedTaskId && (
           <TaskWorkspace
+            onOpenTask={(id)=>void handleSelectTask(id)}
+            onFollow={async (text,contextNote)=>{
+              if(!taskProject) return;
+              await handleSubmitAssistant({projectId:taskProject.id,scopeLabel:taskProject.name,
+                forceNewTask:true,text,contextNote,parent:taskDetail.task.id,
+                deliveryMode:taskDetail.task.directRoot?"direct":"isolated",
+                expectedBranch:taskDetail.task.directRoot?taskProject.currentBranch??"":undefined});
+              setAttachedTask(null);
+              setActiveView("assistant");
+            }}
             key={taskDetail.task.id}
             client={client}
             detail={taskDetail}

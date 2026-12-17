@@ -9,6 +9,7 @@ export interface ModelRoutingCandidate {
   executorId: string;
   enabled: boolean;
   worktreeWrite: boolean;
+  acceptsImages?: boolean;
   cooldownUntil?: string | null;
   configured?: boolean;
   verifiedLevel?: "verified" | "experimental" | "unverified";
@@ -16,7 +17,7 @@ export interface ModelRoutingCandidate {
 
 export interface ModelRoutingDecision {
   executorId: string;
-  category: TaskRoutingCategory;
+  category: TaskRoutingCategory | "brain_suggestion" | "attachment" | "image_attachment";
   reason: string;
   fallbackUsed: boolean;
 }
@@ -59,18 +60,27 @@ export function classifyTaskForRouting(
   };
 }
 
-function isCandidateReady(
-  c: ModelRoutingCandidate,
+function unavailableReason(
+  c: ModelRoutingCandidate | undefined,
   permLevel: PermissionLevel,
-  nowMs: number
-): boolean {
-  if (!c.enabled) return false;
-  if (c.configured === false) return false;
-  // WP-06 (E2): Never auto-select unverified/deferred executors (e.g. opencode-acp)
-  if (c.verifiedLevel === "unverified") return false;
-  if (permLevel === "worktree_write" && !c.worktreeWrite) return false;
-  if (c.cooldownUntil && Date.parse(c.cooldownUntil) > nowMs) return false;
-  return true;
+  nowMs: number,
+  needsImages: boolean
+): string | null {
+  if (!c) return "未注册";
+  if (!c.enabled) return "已禁用";
+  if (c.configured === false) return "未配置";
+  if (c.verifiedLevel === "unverified") return "尚未验证";
+  if (permLevel === "worktree_write" && !c.worktreeWrite) return "不支持写入";
+  if (needsImages && c.acceptsImages === false) return "所选模型不支持图片";
+  if (c.cooldownUntil && Date.parse(c.cooldownUntil) > nowMs) return "处于限流冷却期";
+  return null;
+}
+
+function executorLabel(id: string): string {
+  if (id === "agy-acp") return "AGY (Gemini) [agy-acp]";
+  if (id === "codex-exec") return "Codex (GPT) [codex-exec]";
+  if (id === "direct-llm") return "DeepSeek [direct-llm]";
+  return id;
 }
 
 /**
@@ -84,11 +94,23 @@ export function selectExecutorByPolicy(input: {
   candidates: ModelRoutingCandidate[];
   defaultExecutorId?: string | null;
   suggestedExecutorId?: string | null;
+  attachmentKind?: "text" | "image";
   nowMs?: number;
 }): ModelRoutingDecision {
   const nowMs = input.nowMs ?? Date.now();
   const byId = new Map(input.candidates.map((c) => [c.executorId, c]));
-  const { category, preferredOrder, baseReason } = classifyTaskForRouting(input.text, input.permLevel);
+  const policy = classifyTaskForRouting(input.text, input.permLevel);
+  const needsImages = input.attachmentKind === "image";
+  // Attachments have always preferred AGY, then Codex. Keep this order independent of keywords.
+  const preferredOrder = input.attachmentKind ? ["agy-acp", "codex-exec"] : policy.preferredOrder;
+  const suggestion = !input.attachmentKind && input.suggestedExecutorId && byId.has(input.suggestedExecutorId)
+    ? input.suggestedExecutorId : null;
+  const category: ModelRoutingDecision["category"] = input.attachmentKind
+    ? needsImages ? "image_attachment" : "attachment"
+    : suggestion ? "brain_suggestion" : policy.category;
+  const baseReason = input.attachmentKind
+    ? `${needsImages ? "图片附件" : "文本附件"}自动分流，优先选择 ${executorLabel(preferredOrder[0])}`
+    : suggestion ? `主脑建议派发给 ${executorLabel(suggestion)}` : policy.baseReason;
 
   // Build ordered preference list:
   // 1) policy preferred order (with optional brain suggestion promoted if valid)
@@ -99,34 +121,39 @@ export function selectExecutorByPolicy(input: {
     if (id && !order.includes(id)) order.push(id);
   };
 
-  if (input.suggestedExecutorId && byId.has(input.suggestedExecutorId)) {
-    pushUnique(input.suggestedExecutorId);
-  }
+  pushUnique(suggestion);
   for (const id of preferredOrder) pushUnique(id);
-  pushUnique(input.defaultExecutorId);
-  for (const c of input.candidates) pushUnique(c.executorId);
-
-  for (let i = 0; i < order.length; i++) {
-    const id = order[i];
-    const cand = byId.get(id);
-    if (cand && isCandidateReady(cand, input.permLevel, nowMs)) {
-      const primaryId = preferredOrder[0];
-      const fallbackUsed = id !== primaryId && id !== input.suggestedExecutorId;
-      return {
-        executorId: id,
-        category,
-        reason: fallbackUsed ? `${baseReason}（首选不可用或限流中，自动顺延至 ${id}）` : baseReason,
-        fallbackUsed,
-      };
-    }
+  if (!input.attachmentKind) {
+    pushUnique(input.defaultExecutorId);
+    for (const c of input.candidates) pushUnique(c.executorId);
   }
 
-  // Final fallback when every candidate is cooling down or disabled
+  const skipped: string[] = [];
+  for (const id of order) {
+    const unavailable = unavailableReason(byId.get(id), input.permLevel, nowMs, needsImages);
+    if (unavailable) {
+      skipped.push(`${executorLabel(id)} ${unavailable}`);
+      continue;
+    }
+    return {
+      executorId: id,
+      category,
+      reason: skipped.length
+        ? `${baseReason}。${skipped.join("，")}，自动降级至 ${executorLabel(id)}`
+        : baseReason,
+      fallbackUsed: skipped.length > 0,
+    };
+  }
+
+  if (input.attachmentKind) {
+    throw new Error(`没有可用的附件执行器。${skipped.join("，")}。请启用 AGY 或 Codex 后再发送附件`);
+  }
+  // Preserve the existing last-resort default for non-attachment requests.
   const fallbackId = input.defaultExecutorId || preferredOrder[0] || "agy-acp";
   return {
     executorId: fallbackId,
     category,
-    reason: `${baseReason}（当前无空闲候选，回退至默认执行器 ${fallbackId}）`,
+    reason: `${baseReason}。${skipped.join("，")}，当前无空闲候选，回退至 ${executorLabel(fallbackId)}`,
     fallbackUsed: true,
   };
 }

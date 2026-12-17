@@ -1,3 +1,5 @@
+import {preview} from "../worktree/baseline.ts";
+import {costReport,setBudget} from "../runtime/cost.ts";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -179,6 +181,12 @@ export class CoreDaemonServer {
         // T04 + WP-07 (F1): Paginate ALL missed events after `afterSeq` and report ONLY the last delivered seq
         const afterSeqParam = Number(url.searchParams.get("afterSeq") ?? "0");
         let cursor = Number.isFinite(afterSeqParam) && afterSeqParam >= 0 ? afterSeqParam : 0;
+        // A new desktop renderer loads the full HTTP state at replay_complete.
+        // Only opt-in cold starts can skip the historic event stream.
+        if(cursor===0 && url.searchParams.get("initialSnapshot")==="1"){
+          this.sendWs(ws,{type:"replay_complete",lastSeq:this.runtime.store.getLatestSeq()});
+          return;
+        }
         const PAGE_SIZE = 500;
         while (ws.readyState === ws.OPEN) {
           const page = this.runtime.store.listEventsAfterSeq(cursor, PAGE_SIZE);
@@ -333,6 +341,12 @@ export class CoreDaemonServer {
           setTimeout(() => void this.onShutdownRequested?.(), 50);
         }
         return;
+      }
+      if(method==="POST" && path==="/api/baseline"){
+        const {projectId,ref}=z.object({projectId:z.string(),ref:z.string().min(1).max(256)}).parse(await readJsonBody(req));
+        const p=this.runtime.store.getProject(projectId);
+        if(!p?.isGitRepo)throw Error("项目不可用");
+        sendJson(res,200,preview(p.rootPath,ref));return;
       }
       // Projects
       if (method === "GET" && path === "/api/projects") {
@@ -492,11 +506,7 @@ export class CoreDaemonServer {
 
       // Tasks
       if (method === "GET" && path === "/api/tasks") {
-        sendJson(res, 200, {
-          tasks: this.runtime.store
-            .listTasksWithResults()
-            .map((t) => ({ ...t, progress: this.runtime.progress(t) })),
-        });
+        sendJson(res, 200, {tasks:this.runtime.dashboardTasks()});
         return;
       }
       const receipt = path.match(/^\/api\/tasks\/([^/]+)\/receipt$/);
@@ -567,6 +577,12 @@ export class CoreDaemonServer {
           snapshots: this.runtime.store.listReviewSnapshots(task.id),
           artifacts: this.runtime.store.listArtifacts(task.id),
           events: this.runtime.store.listEventsByTask(task.id),
+          hasPreviousBase:!!this.runtime.store.meta<unknown[]>(task.id,"previousBases")?.length,
+          cost:costReport(this.runtime.store,task.id),
+          acceptances:this.runtime.store.meta(task.id,"acceptances"),
+          parent:this.runtime.store.meta(task.id,"parent"),
+          children:this.runtime.store.linked(task.id),
+          initialRouteDecision: this.runtime.store.getInitialRouteDecision(task.id),
           unknownReceipts:this.runtime.store.receipts(task.id).filter(r=>r.state==="未知"),
           queuedSupplements: this.runtime.getQueuedSupplements(task.id),
           undelivered: this.runtime.inspectTaskUndelivered(task.id),
@@ -588,16 +604,39 @@ export class CoreDaemonServer {
       }
 
       const taskAction = path.match(
-        /^\/api\/tasks\/([^/]+)\/(idle-decision|undo-direct|pause|resume|cancel|handoff|append|snapshot|verify|apply|merge|complete|discard|open-ide|terminal-exec|recheck-stop)$/
+        /^\/api\/tasks\/([^/]+)\/(baseline|accept-round|restore|budget|idle-decision|discard-drafts|undo-direct|pause|resume|cancel|handoff|append|snapshot|verify|apply|merge|complete|discard|open-ide|terminal-exec|recheck-stop)$/
       );
       if (method === "POST" && taskAction) {
         const [, taskId, action] = taskAction;
+        if(action==="baseline"){
+          const selection=z.union([z.literal("rollback"),z.object({ref:z.string(),digest:z.string().length(64)})]).parse(await readJsonBody(req));
+          this.runtime.updateBaseline(taskId,selection);
+          sendJson(res,200,{ok:true});return;
+        }
+        if(action==="accept-round"){
+          const {runId}=z.object({runId:z.string().min(1)}).parse(await readJsonBody(req));
+          sendJson(res,200,{task:this.runtime.acceptTask(taskId,runId)});return;
+        }
+        if(action==="restore"){
+          sendJson(res,200,{task:this.runtime.restoreTask(taskId)});return;
+        }
+        if(action==="budget"){
+          const {limit,project}=z.object({project:z.boolean().optional(),limit:z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)}).parse(await readJsonBody(req));
+          setBudget(this.runtime.store,taskId,limit,project);
+          sendJson(res,200,{ok:true});return;
+        }
         if (action === "idle-decision") {
           const { id, runId, decision } = z.object({
             id: z.string().min(1), runId: z.string().min(1), decision: z.enum(["continue", "pause"]),
           }).parse(await readJsonBody(req));
           const accepted = await this.runtime.resolveIdlePrompt(taskId, id, runId, decision);
           sendJson(res, 200, { accepted });
+          return;
+        }
+        if (action === "discard-drafts") {
+          const {version} = z.object({version: z.string().regex(/^[a-f0-9]{64}$/)}).strict().parse(await readJsonBody(req));
+          this.runtime.discardDirectDrafts(taskId, version);
+          sendJson(res, 200, {ok:true});
           return;
         }
         if (action === "undo-direct") {

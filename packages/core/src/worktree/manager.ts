@@ -138,9 +138,9 @@ export class WorktreeManager {
   /**
    * F03: Locks the exact current target branch & baseline commit at task creation time.
    */
-  createWorktree(repoDir: string, projectId: string, taskId: string, explicitTargetBranch?: string): WorktreeRef {
+  createWorktree(repoDir: string, projectId: string, taskId: string, explicitTargetBranch?: string, initialCommit?:string): WorktreeRef {
     const targetBranch = explicitTargetBranch ?? this.getCurrentBranch(repoDir);
-    const baseCommit = git(repoDir, ["rev-parse", targetBranch]);
+    const baseCommit = initialCommit ?? git(repoDir, ["rev-parse", targetBranch]);
     const worktreeBranch = `agent/${taskId}`;
     const projectWtDir = join(this.worktreesRoot, projectId);
     mkdirSync(projectWtDir, { recursive: true });

@@ -1,3 +1,4 @@
+import {BasePicker} from "./BasePicker.tsx";
 import {FileStrip,useFiles} from "./Attachments.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -48,6 +49,8 @@ import { MarkdownContent } from "./MarkdownContent.tsx";
 import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
 
 interface TaskWorkspaceProps {
+  onOpenTask:(id:string)=>void;
+  onFollow:(text:string,note:string)=>Promise<void>;
   client: HarnessApiClient;
   detail: TaskDetailPayload;
   project: Project | null;
@@ -77,6 +80,7 @@ interface ThreadItem {
 }
 
 export function TaskWorkspace({
+  onFollow,onOpenTask,
   client,
   detail,
   project,
@@ -114,6 +118,7 @@ export function TaskWorkspace({
   const [sending, setSending] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
   const [recheckingStop, setRecheckingStop] = useState(false);
+  const [omitSummary,setOmitSummary]=useState(false);
   const [handoffPreviewOpen, setHandoffPreviewOpen] = useState(false);
   const [handoffPreview, setHandoffPreview] = useState<HandoffPreview | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -167,16 +172,24 @@ export function TaskWorkspace({
   const isClosed = task.status === "archived" || task.status === "cancelled";
   const dispatchBlocked = isClosed || isStopUnconfirmed;
 
+  const initialRoute = (detail.initialRouteDecision ?? events.find(event =>
+    event.eventType === "route_decision" && event.payload.action === "task_created"
+  ))?.payload;
+  const initialExecutor = typeof initialRoute?.executorId === "string" ? initialRoute.executorId : undefined;
   const collaborators = useMemo(() => {
     const ordered: string[] = [];
     for (const r of runs.slice().reverse()) {
       const name = friendlyExecutorName(r.executorId);
       if (ordered[ordered.length - 1] !== name) ordered.push(name);
     }
-    return ordered.length > 0 ? ordered.join(" → ") : friendlyExecutorName(project?.defaultExecutorId);
-  }, [runs, project?.defaultExecutorId]);
+    return ordered.length > 0 ? ordered.join(" → ") : friendlyExecutorName(initialExecutor ?? project?.defaultExecutorId);
+  }, [runs, initialExecutor, project?.defaultExecutorId]);
 
   const latestRun = runs[0] ?? null;
+  const draftVersion = detail.directChanges?.draftVersion;
+  const canClearDrafts = draftVersion && !isRunning && !isStopUnconfirmed && !task.activeRunId &&
+    ["paused", "failed", "cancelled", "rate_limited"].includes(task.status);
+  const lastBlocked = runs.find(r => r.delivery?.status === "blocked" && r.usage?.totalTokens != null);
   const [report, setReport] = useState<{id:string; text:string} | null>(null);
   const activeExecutorId =
     selectedExecutor || detectExecutorDirective(draft) || latestRun?.executorId || project?.defaultExecutorId || "agy-acp";
@@ -410,7 +423,23 @@ export function TaskWorkspace({
     }
   };
 
+  const [follow,setFollow]=useState<{note:string;goal:string;round?:string}>();
+  function referenceFor(runId?:string) {
+    const round=detail.acceptances?.find(a=>a.runId===runId);
+    const run=runs.find(r=>r.id===runId)??latestRun;
+    return [task.title,run?.id,round?.verification??"历史验收结果未知",round?.files?.join("、"),task.goal,...task.constraints,run?.resultSummary].filter(Boolean).join("\n").slice(0,6000);
+  }
+  const [busy,setBusy]=useState(false);
+  const perform=async(operation:()=>Promise<unknown>)=>{
+    if(busy)return;
+    setBusy(true);
+    try{await operation();await onRefresh();setNotice({tone:"sage",text:"任务状态已更新。"});}
+    catch(err){setNotice({tone:"rose",text:String(err)});}
+    finally{setBusy(false);}
+  };
+  const accept=()=>latestRun && perform(()=>client.changeTask(task.id,"accept-round",{runId:latestRun.id}));
   const handleComplete = async () => {
+    if(!window.confirm("归档将关闭补充入口。历史记录和原目录中的文件会保留，空闲且无改动的隔离目录可能被清理。"))return;
     setMerging(true);
     setNotice(null);
     try {
@@ -500,13 +529,16 @@ export function TaskWorkspace({
     setHandingOff(true);
     setNotice(null);
     // M2-03: Reuse the same idempotencyKey across retries for the same handoff intent; clear on success
-    const sig = `${task.id}:${targetExecutorId}:${forceFreshSession}`;
+    const preview=handoffPreviewOpen?handoffPreview:null;
+    const sig = JSON.stringify([task.id,targetExecutorId,forceFreshSession,preview?.previewRunId,omitSummary]);
     if (!handoffKeyRef.current || handoffKeyRef.current.sig !== sig) {
       handoffKeyRef.current = { sig, key: `handoff_${task.id}_${targetExecutorId}_${Date.now()}` };
     }
     const idempotencyKey = handoffKeyRef.current.key;
     try {
       await client.handoffTask(task.id, {
+        previewRunId:preview?.previewRunId,
+        omitPreviousSummary:!!preview && omitSummary,
         idempotencyKey,
         executorId: targetExecutorId,
         forceFreshSession,
@@ -535,6 +567,7 @@ export function TaskWorkspace({
     setLoadingPreview(true);
     try {
       const res = await client.getHandoffPreview(task.id, targetExecutorId);
+      setOmitSummary(false);
       setHandoffPreview(res.preview);
     } catch (err: any) {
       setNotice({ tone: "rose", text: `加载交接摘要失败：${err?.message ?? String(err)}` });
@@ -778,7 +811,7 @@ export function TaskWorkspace({
                     }}
                   >
                     <CheckCircle2 size={14} aria-hidden="true" />
-                    <span>标为已完成</span>
+                    <span>归档并关闭补充入口</span>
                   </button>
                 )}
 
@@ -970,6 +1003,28 @@ export function TaskWorkspace({
               )}
             </div>
             <div className="doc-meta-line">
+              {detail.cost?.notices?.map(msg=><span role="alert" key={msg}>{msg}</span>)}
+              {detail.cost && <details className="context-receipt">
+                <summary>已知 {detail.cost.total.toLocaleString()} Token · 覆盖 {detail.cost.known}/{detail.cost.rows.length}
+                  {detail.cost.budget>0 && (detail.cost.total>=detail.cost.budget?" · 已达预算":" · 预算 "+detail.cost.budget)}
+                </summary>
+                <p>统计执行轮次和主脑调用，未上报的用量不计入。重复查询或读取 {detail.cost.duplicates} 次。工具级 Token 未单独上报，无法拆分。</p>
+                {detail.cost.rows.map(r=><div key={r.id}>{r.role} · {r.model} · 输入 {r.usage?.inputTokens??"未知"} · 缓存读 {r.usage?.cachedReadTokens??"未知"} · 缓存写 {r.usage?.cachedWriteTokens??"未知"} · 输出 {r.usage?.outputTokens??"未知"} · 其中推理 {r.usage?.thoughtTokens??"未知"} · 合计 {r.usage?.totalTokens??"未知"}</div>)}
+                {[detail.cost, detail.cost.project].map((scope,i)=>scope && <form key={task.id+"/"+i+"/"+scope.budget} onSubmit={event=>{
+                  event.preventDefault();
+                  const limit=Number(new FormData(event.currentTarget).get("limit"));
+                  if(Number.isSafeInteger(limit)&&limit>=0)void perform(()=>client.changeTask(task.id,"budget",{limit,project:i===1}));
+                }}>
+                  <label>{i?"项目":"任务"}已用 {scope.total.toLocaleString()} Token {scope.budget>0 && scope.total>=scope.budget?" · 已达预算":""} · 提醒阈值
+                    <input type="number" name="limit" required min="0" step="1" defaultValue={scope.budget}/>
+                  </label>
+                  <button type="submit" disabled={busy} className="btn">保存提醒</button>
+                </form>)}
+                <small>设为 0 可关闭提醒。超出阈值不会中止执行或更换模型。</small>
+              </details>}
+              {detail.parent && <button className="btn" onClick={()=>onOpenTask(detail.parent!)}>来源任务</button>}
+              {detail.children?.map((id,i)=><button key={id} className="btn" onClick={()=>onOpenTask(id)}>后续任务 {i+1}</button>)}
+              {detail.acceptances?.map((a,i)=><details key={a.runId} className="context-receipt"><summary>第 {i+1} 轮已验收 · {a.verification}</summary>{a.at} · {a.files?.join("、")} · {runs.find(r=>r.id===a.runId)?.resultSummary}</details>)}
               <span>项目 {project?.name ?? "全局"}</span>
               {task.targetBranch && (
                 <>
@@ -979,6 +1034,12 @@ export function TaskWorkspace({
               )}
               <span className="meta-sep">·</span>
               <span>协作助理 {collaborators}</span>
+              {initialExecutor && typeof initialRoute?.reason === "string" && (
+                <details className="context-receipt">
+                  <summary>首次派发 · {friendlyExecutorName(initialExecutor)}{typeof initialRoute.modelId === "string" ? ` · ${initialRoute.modelId}` : ""}</summary>
+                  <div>分流说明：{initialRoute.reason}</div>
+                </details>
+              )}
               {latestRun?.modelId && (
                 <>
                   <span className="meta-sep">·</span>
@@ -1246,6 +1307,11 @@ export function TaskWorkspace({
                         {handoffPreview.targetModelId ? ` (${handoffPreview.targetModelId})` : ""} · 权限：
                         可写（{friendlyApprovalPolicyLabel(handoffPreview.approvalPolicy)}）
                       </div>
+                      {handoffPreview.previousSummary && <label>
+                        <input type="checkbox" checked={!omitSummary} onChange={e=>setOmitSummary(!e.target.checked)}/>
+                        携带上轮自述（最多 800 字，取消后保留目标、约束与磁盘证据）
+                        <pre style={{whiteSpace:"pre-wrap"}}>{handoffPreview.previousSummary}</pre>
+                      </label>}
                       <div>目标：{handoffPreview.goal}</div>
                       {handoffPreview.constraints.length > 0 && (
                         <div>保留约束：{handoffPreview.constraints.join("；")}</div>
@@ -1273,7 +1339,7 @@ export function TaskWorkspace({
           )}
 
           {/* Calm Delivery Summary Bar when actual file changes exist */}
-          {task.status === "ready_for_review" && hasFileChanges && (
+          {["ready_for_review","accepted"].includes(task.status) && hasFileChanges && (
             <section className="delivery-bar" aria-label="交付验收摘要">
               <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
                 <Check size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
@@ -1330,6 +1396,26 @@ export function TaskWorkspace({
             </section>
           )}
 
+          {!isRunning && !isStopUnconfirmed && !task.activeRunId && <div className="delivery-bar-actions" style={{flexWrap:"wrap"}}>
+            {task.status==="ready_for_review" && (task.directRoot||hasFileChanges) && <button className="btn btn-primary" disabled={busy} onClick={()=>void accept()}>验收通过，保留会话</button>}
+            {task.status==="accepted" && <button className="btn" onClick={()=>void handleComplete()}>归档任务</button>}
+            {task.status==="archived" && <button className="btn" disabled={busy} onClick={()=>void perform(()=>client.changeTask(task.id,"restore"))}>恢复归档</button>}
+            {["accepted","archived"].includes(task.status) && project &&
+              <button className="btn" onClick={()=>setFollow({goal:"",round:detail.acceptances?.at(-1)?.runId,note:referenceFor(detail.acceptances?.at(-1)?.runId)})}>创建后续任务</button>}
+            {!task.directRoot && project?.isGitRepo && !isClosed && task.status!=="queued" &&
+              <BasePicker projectId={project.id} client={client} update onSelect={v=>v&&perform(()=>client.changeTask(task.id,"baseline",v))}/>}
+            {detail.hasPreviousBase && !isClosed && <button className="btn" onClick={()=>void perform(()=>client.changeTask(task.id,"baseline","rollback"))}>切回上一工作区</button>}
+          </div>}
+          {follow && <section style={{padding:12}}>
+            <p>来源任务 · {task.title} · {project?.name}</p>
+            {!!detail.acceptances?.length && <label>引用轮次<select value={follow.round} onChange={e=>setFollow({...follow,round:e.target.value,note:referenceFor(e.target.value)})}>
+              {detail.acceptances.map((a,i)=><option key={a.runId} value={a.runId}>第 {i+1} 轮 · {a.at}</option>)}
+            </select></label>}
+            <label>引用材料 · 可删减<textarea className="composer-input" rows={4} value={follow.note} maxLength={6000} onChange={e=>setFollow({...follow,note:e.target.value})}/></label>
+            <label>新任务要求<textarea className="composer-input" rows={2} value={follow.goal} onChange={e=>setFollow({...follow,goal:e.target.value})}/></label>
+            <button className="btn" onClick={()=>setFollow(undefined)}>取消</button>
+            <button className="btn btn-primary" disabled={busy||!follow.goal.trim()} onClick={async()=>{setBusy(true);try{await onFollow(follow.goal,follow.note)}finally{setBusy(false)}}}>通过主脑派发 · {task.directRoot?"直接开发":"隔离开发"}</button>
+          </section>}
           {task.directRoot && (
             <section aria-label="直接开发交付" style={{ padding: 12, maxHeight: "35vh", overflow: "auto" }}>
               <div>
@@ -1338,12 +1424,30 @@ export function TaskWorkspace({
               {detail.directChanges?.interrupted && <strong>写入中断，请人工核对文件和恢复记录</strong>}
               {!detail.directChanges?.interrupted && (
                 <div>
-                  {detail.directChanges?.edits.length ? `已写入 ${detail.directChanges.edits.length} 个文件` : "尚未写入文件"}
+                  {detail.directChanges?.edits.length ? `本轮已写入 ${detail.directChanges.edits.length} 个文件` : task.status==="accepted"?"本轮已验收，文件保留在项目中":"本轮暂无未验收的改动"}
                   {task.status === "paused" && !detail.directChanges?.draftCount && " · 暂无可恢复的草稿"}
                   {!!detail.directChanges?.draftCount && (
                     <details>
-                      <summary>另有 {detail.directChanges.draftCount} 个未写入的草稿片段，继续时可复用</summary>
+                      <summary>{detail.directChanges.draftCount} 个未写入片段 · {detail.directChanges.draftPaths?.length} 个文件</summary>
+                      {!isClosed && <div>继续时将提供全部片段索引，子代理可按需读取并复用。</div>}
+                      {lastBlocked && (
+                        <div className="delivery-bar amber">
+                          最近一次受阻的交付消耗了 {lastBlocked.usage?.totalTokens?.toLocaleString()} Token（含缓存读取），重试会产生额外用量。
+                        </div>
+                      )}
                       {detail.directChanges.draftPaths?.map(path => <div key={path}>{path}</div>)}
+                      {canClearDrafts && (
+                        <button className="btn" onClick={async () => {
+                          if (!window.confirm("清除当前任务全部未写入的草稿？此操作无法撤销，已写入的文件和任务历史将保留。")) return;
+                          try {
+                            await client.discardDirectDrafts(task.id, draftVersion);
+                            await onRefresh();
+                            setNotice({ tone: "sage", text: "未写入的草稿已清除。" });
+                          } catch (err) {
+                            setNotice({ tone: "amber", text: String(err) });
+                          }
+                        }}>清除草稿</button>
+                      )}
                     </details>
                   )}
                 </div>
@@ -1382,7 +1486,7 @@ export function TaskWorkspace({
                       className="btn"
                       disabled={verifying || !detail.directChanges?.edits.length}
                       onClick={async () => {
-                        if (!window.confirm("撤销本任务的全部改动？如有外部修改将停止。")) return;
+                        if (!window.confirm("撤销本轮未验收的改动？已验收的成果会保留。如有外部修改将停止。")) return;
                         try {
                           await client.undoDirect(task.id);
                           await onRefresh();
@@ -1393,15 +1497,6 @@ export function TaskWorkspace({
                     >
                       撤销本次改动
                     </button>
-                    {task.status === "ready_for_review" && (
-                      <button
-                        className="btn btn-primary"
-                        disabled={verifying}
-                        onClick={() => void handleComplete()}
-                      >
-                        完成任务并保留文件
-                      </button>
-                    )}
                   </>
                 )}
               </div>
@@ -1417,7 +1512,7 @@ export function TaskWorkspace({
                   <span>
                     {task.status === "answered"
                       ? "分析完成，可继续补充修改要求。"
-                      : "本轮未产生代码文件改动，确认结果无误后可直接归档，或继续补充指令"}
+                      : "本轮未产生代码文件改动，确认结果无误后可验收，或继续补充指令"}
                   </span>
                 </div>
                 <div className="delivery-bar-actions">
@@ -1425,9 +1520,9 @@ export function TaskWorkspace({
                     type="button"
                     className="btn btn-primary"
                     disabled={merging}
-                    onClick={() => void handleComplete()}
+                    onClick={() => void accept()}
                   >
-                    标为已完成
+                    验收通过
                   </button>
                 </div>
               </section>

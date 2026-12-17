@@ -42,6 +42,23 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS project_budget (
+ project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+ threshold INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cost_notice (
+ scope TEXT NOT NULL, threshold INTEGER NOT NULL, PRIMARY KEY(scope,threshold)
+);
+CREATE TABLE IF NOT EXISTS model_cost (
+ id TEXT PRIMARY KEY, request TEXT, task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+ project_id TEXT, run_id TEXT, role TEXT NOT NULL, model TEXT NOT NULL, usage TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cost_task ON model_cost(task_id);
+CREATE INDEX IF NOT EXISTS idx_cost_request ON model_cost(request);
+CREATE TABLE IF NOT EXISTS task_metadata (
+ task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ name TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(task_id,name)
+);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id, updated_at DESC);
 
@@ -76,6 +93,7 @@ CREATE TABLE IF NOT EXISTS events (
   payload_json        TEXT NOT NULL,
   created_at          TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_events_task_type ON events(task_id,event_type,seq);
 CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
 
 CREATE TABLE IF NOT EXISTS approvals (

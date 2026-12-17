@@ -1,3 +1,4 @@
+import {beginCall,openUsage} from "../runtime/cost.ts";
 import { DEFAULT_DEEPSEEK_MODEL, type ExecutorCapabilities, type ModelCatalogEntry } from "@personal-agent/shared";
 import type {
   ExecutorAdapter,
@@ -114,6 +115,7 @@ export class DirectLlmAdapter implements ExecutorAdapter {
 
   async completeJson<T = Record<string, unknown>>(systemPrompt: string, userPrompt: string, model?: string, signal?: AbortSignal): Promise<T | null> {
     if (!this.isConfigured()) return null;
+    const record=beginCall(model??this.defaultModel??"direct-llm");
     const res = await fetch(`${this.baseUrl}/chat/completions`, {
       method: "POST", signal,
       headers: {
@@ -132,6 +134,7 @@ export class DirectLlmAdapter implements ExecutorAdapter {
     });
     if (!res.ok) return null;
     const data = (await res.json()) as any;
+    record(openUsage(data.usage));
     const text = data?.choices?.[0]?.message?.content;
     if (typeof text !== "string") return null;
     return JSON.parse(text) as T;
@@ -195,9 +198,7 @@ export class DirectLlmAdapter implements ExecutorAdapter {
           stopReason: "completed",
           summary: text.trim(),
           usage: {
-            inputTokens: data?.usage?.prompt_tokens,
-            outputTokens: data?.usage?.completion_tokens,
-            totalTokens: data?.usage?.total_tokens,
+            ...openUsage(data.usage),
             durationMs: Date.now() - startedAt,
           },
         };

@@ -16,6 +16,7 @@ export const TaskStatusSchema = z.enum([
   "paused",
   "rate_limited",
   "ready_for_review",
+  "accepted",
   "answered", // Desktop projection for read-only answers, preserving the M2 lifecycle on disk.
   "archived",
   "cancelled",
@@ -117,6 +118,7 @@ export const TaskSchema = z.object({
   directRoot: z.string().optional(),
   progress:z.object({summary:z.string(),needsAction:z.boolean(),seq:z.number().optional(),
     verification:z.string(),kernel:z.boolean(),requirements:z.number()}).optional(),
+  consumption: z.object({known:z.number(),calls:z.number(),total:z.number()}).optional(),
   latestResult: z.object({ delivery: DeliverySchema.optional(), runId: z.string(), summary: z.string(), error: z.string().nullable(), files: z.array(z.string()) }).optional(),
   dispatchContext: z.object({
     version: z.literal(1),
@@ -169,6 +171,7 @@ export type StopEvidence = z.infer<typeof StopEvidenceSchema>;
 export const RunUsageSchema = z.object({
   inputTokens: z.number().int().nonnegative().optional(),
   outputTokens: z.number().int().nonnegative().optional(),
+  cachedWriteTokens: z.number().int().nonnegative().optional(),
   cachedReadTokens: z.number().int().nonnegative().optional(),
   thoughtTokens: z.number().int().nonnegative().optional(),
   totalTokens: z.number().int().nonnegative().optional(),

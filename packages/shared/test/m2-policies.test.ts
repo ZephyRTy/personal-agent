@@ -124,6 +124,43 @@ test("M2 Multi-Model Routing: GPT/Gemini/DS classification, write guards, and co
   assert.equal(backendBug.executorId, "codex-exec");
   assert.equal(backendBug.category, "backend_debug_test_audit");
 
+  for (const [text, suggestedExecutorId, expected, rejected] of [
+    ["优化前端布局，保留后端接口并补回归测试", "agy-acp", "AGY", "Codex"],
+    ["优化前端组件布局", "codex-exec", "Codex", "AGY"],
+  ]) {
+    const result = selectExecutorByPolicy({ text, suggestedExecutorId, candidates, permLevel: "worktree_write", nowMs: now });
+    assert.equal(result.executorId, suggestedExecutorId);
+    assert.equal(result.category, "brain_suggestion");
+    assert.equal(result.fallbackUsed, false);
+    assert.match(result.reason, /主脑建议/);
+    assert.ok(result.reason.includes(expected));
+    assert.ok(!result.reason.includes(rejected));
+  }
+
+  const brainFallback = selectExecutorByPolicy({
+    text: "后端回归测试", suggestedExecutorId: "agy-acp", permLevel: "worktree_write", nowMs: now,
+    candidates: candidates.map(c => c.executorId === "agy-acp" ? { ...c, cooldownUntil: new Date(now + 60000).toISOString() } : c),
+  });
+  assert.equal(brainFallback.executorId, "codex-exec");
+  assert.equal(brainFallback.fallbackUsed, true);
+  assert.match(brainFallback.reason, /主脑建议.*AGY.*限流.*Codex/);
+
+  const attachment = {
+    text: "后端回归测试", permLevel: "worktree_write" as const, nowMs: now,
+    candidates: candidates.map(c => ({ ...c, acceptsImages: c.executorId === "agy-acp" })),
+  };
+  const imageRoute = selectExecutorByPolicy({ ...attachment, attachmentKind: "image" });
+  assert.equal(imageRoute.executorId, "agy-acp");
+  assert.match(imageRoute.reason, /图片附件自动分流/);
+  assert.doesNotMatch(imageRoute.reason, /显式指定|Codex/);
+  const reverse = attachment.candidates.map(c => ({ ...c, acceptsImages: c.executorId === "codex-exec" }));
+  const visualFallback = selectExecutorByPolicy({ ...attachment, candidates: reverse, attachmentKind: "image" });
+  assert.equal(visualFallback.executorId, "codex-exec");
+  assert.match(visualFallback.reason, /AGY.*不支持图片.*Codex/);
+  assert.equal(selectExecutorByPolicy({ ...attachment, candidates: reverse, attachmentKind: "text" }).executorId, "agy-acp");
+  assert.throws(() => selectExecutorByPolicy({ ...attachment, attachmentKind: "image",
+    candidates: candidates.map(c => ({ ...c, acceptsImages: false })) }), /不支持图片/);
+
   const frontendUi = selectExecutorByPolicy({
     text: "优化桌面端侧栏和看板的前端样式交互",
     permLevel: "worktree_write",
@@ -163,6 +200,7 @@ test("M2 Multi-Model Routing: GPT/Gemini/DS classification, write guards, and co
   });
   assert.equal(cooled.executorId, "agy-acp");
   assert.equal(cooled.fallbackUsed, true);
+  assert.match(cooled.reason, /Codex.*限流.*AGY/);
 
   // Handoff candidate filtering skips cooling/current/unwritable executors
   const alts = pickHandoffCandidates({

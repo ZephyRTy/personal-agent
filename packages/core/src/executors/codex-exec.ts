@@ -1,3 +1,4 @@
+import {codexMeter} from "../runtime/cost.ts";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import {
@@ -232,6 +233,8 @@ export class CodexExecAdapter implements ExecutorAdapter {
     let activeThreadId: string | null = null;
     let activeTurnId: string | null = null;
     let deltaText = "";
+    const usageUpdate=codexMeter(!!req.resumeSessionId);
+    let tokens:import("@personal-agent/shared").RunUsage|undefined;
     let finalAnswer = "";
     let sawProgress = false;
     let fallbackItemText = "";
@@ -446,6 +449,11 @@ export class CodexExecAdapter implements ExecutorAdapter {
 
       if (activeThreadId && params.threadId && params.threadId !== activeThreadId) return;
       if (activeTurnId && params.turnId && params.turnId !== activeTurnId) return;
+      if(method==="thread/tokenUsage/updated"){
+        const next=usageUpdate(params.tokenUsage);
+        if(next && (next.totalTokens??0)>(tokens?.totalTokens??-1)){tokens=next;req.onUsage?.(next)}
+        return;
+      }
       if (method === "item/started" || method === "item/completed" || method === "turn/diff/updated" ||
           (params.delta && ["item/agentMessage/delta", "item/reasoning/textDelta",
             "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta",
@@ -660,7 +668,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
           stopReason,
           summary,
           errorMessage: outcome.errorMessage,
-          usage: { durationMs: Date.now() - startedAt },
+          usage: { ...tokens, durationMs: Date.now() - startedAt },
         };
       } catch (err: any) {
         const msg = err?.message ?? String(err);
@@ -669,7 +677,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
           stopReason: cancelSent ? "cancelled" : isRateLimited ? "rate_limited" : "failed",
           summary: (finalAnswer || fallbackItemText || (sawProgress ? "" : deltaText)).trim(),
           errorMessage: msg,
-          usage: { durationMs: Date.now() - startedAt },
+          usage: { ...tokens, durationMs: Date.now() - startedAt },
         };
       } finally {
         watching = false;

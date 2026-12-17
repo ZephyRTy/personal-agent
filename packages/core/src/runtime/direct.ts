@@ -9,6 +9,8 @@ import {
   unlinkSync,
   renameSync,
   mkdirSync,
+  mkdtempSync,
+  rmdirSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -54,6 +56,7 @@ type Journal = {
   base: Identity;
   files: Record<string, string>;
   edits: Edit[];
+  accepted?: {runId:string; edits:Edit[]; verification?:string}[];
   pending?: Edit[];
   drafts?: Draft[];
   applied?: { runId: string; digest: string; summary: string }[];
@@ -82,17 +85,90 @@ function baseFor(state: Journal, path: string) {
   return state.files[path];
 }
 
+export function draftVersion(drafts: Draft[]) {
+  return digest(JSON.stringify(drafts.map((d) => d.id)));
+}
+
+export function discardDrafts(file: string, expectedVersion: string) {
+  const state = loadJournal(file);
+  if (state.pending) throw Error("存在未确认的写入，不能清除草稿");
+  if (!state.drafts?.length || draftVersion(state.drafts) !== expectedVersion)
+    throw Error("草稿已变化，请刷新后确认");
+  delete state.drafts;
+  persist(file, state);
+}
+
+// Never expose the journal (baseline, previous edits and undo history) as a draft document.
+function openDraftView(file: string, state: Journal) {
+  const drafts = state.drafts ?? [];
+  if (!drafts.length)
+    return { prompt: draftPrompt([], "", new Map()), close() {} };
+  const directory = mkdtempSync(join(dirname(file), "draft-view-"));
+  const created: string[] = [];
+  const close = () => {
+    for (const name of created.splice(0)) {
+      try {
+        unlinkSync(name);
+      } catch {
+        /* already gone or unavailable */
+      }
+    }
+    try {
+      rmdirSync(directory);
+    } catch {
+      /* never recursively remove unknown files */
+    }
+  };
+  try {
+    const conflicts = new Map<string, string>();
+    const originals = new Map<string, string | null>();
+    for (const draft of drafts) {
+      if (!/^[a-f0-9]{16}$/.test(draft.id)) throw Error("草稿编号无效");
+      const name = join(directory, draft.id + ".json");
+      writeFileSync(name, JSON.stringify(draft.change, null, 2), {
+        flag: "wx",
+        mode: 0o400,
+      });
+      created.push(name);
+      try {
+        materialize([draft], (path) => {
+          if (!originals.has(path))
+            originals.set(path, read(state.base.root, path));
+          return originals.get(path)!;
+        });
+      } catch {
+        conflicts.set(
+          draft.id,
+          "预检失败，检查路径、文件版本和原文，勿直接复用",
+        );
+      }
+    }
+    return { prompt: draftPrompt(drafts, directory, conflicts), close };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
 export function createDraftStream(
   file: string,
   runId: string,
   canSave: () => boolean = () => true,
 ) {
   const state = loadJournal(file);
+  let view: ReturnType<typeof openDraftView> | undefined;
   const checked = new Set<string>();
   let buffer = "";
   let overflow = false;
   return {
-    prompt: draftPrompt(state.drafts ?? []),
+    get prompt() {
+      view ??= openDraftView(file, state);
+      return view.prompt;
+    },
+    close() {
+      view?.close();
+      view = undefined;
+    },
     resetLine() {
       buffer = "";
       overflow = false;
@@ -249,7 +325,7 @@ function write(
 export function deliver(file: string, raw: string) {
   return deliverWithEvidence(file, raw).summary;
 }
-export function deliverWithEvidence(file: string, raw: string, runId?: string) {
+export function deliverWithEvidence(file: string, raw: string, runId?: string, preview = false) {
   const state = loadJournal(file);
   check(state);
   if (raw.length > 2_000_000) throw Error("变更过大，请拆分任务");
@@ -288,7 +364,7 @@ export function deliverWithEvidence(file: string, raw: string, runId?: string) {
       };
     }
   } catch (err) {
-    if (runId && body.includes("\n")) {
+    if (!preview && runId && body) {
       // Some executors only provide a final answer, without streaming every line.
       try {
         createDraftStream(file, runId).push(body + "\n");
@@ -327,6 +403,7 @@ export function deliverWithEvidence(file: string, raw: string, runId?: string) {
     if (before !== content) edits.push({ path, before, after: content });
   }
   if (!edits.length) return { summary: result.summary, changed: false };
+  if(preview) return {summary:result.summary,changed:true};
   const initial = loadJournal(file);
   delete state.verification;
   state.pending = edits;
@@ -362,6 +439,19 @@ export function deliverWithEvidence(file: string, raw: string, runId?: string) {
   }
   return { summary: result.summary, changed: true };
 }
+export function checkpoint(file:string, runId:string) {
+  const state=loadJournal(file);
+  if(state.accepted?.some(a=>a.runId===runId))return;
+  validate(file);
+  (state.accepted??=[]).push({runId,edits:state.edits,verification:state.verification});
+  for(const edit of state.edits) Object.defineProperty(state.files,edit.path,{
+    value:digest(edit.after),enumerable:true,writable:true,configurable:true
+  });
+  state.edits=[];
+  delete state.verification;
+  persist(file,state);
+}
+
 export function undo(file: string) {
   const state = loadJournal(file);
   check(state);

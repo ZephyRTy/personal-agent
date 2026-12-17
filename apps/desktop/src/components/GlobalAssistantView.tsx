@@ -1,3 +1,5 @@
+import {BasePicker} from "./BasePicker.tsx";
+import type {HarnessApiClient} from "../lib/client.ts";
 import {projectLabel} from "../lib/project-label.ts";
 import {FileStrip,useFiles} from "./Attachments.tsx";
 import { useEffect, useRef, useState } from "react";
@@ -41,6 +43,7 @@ export interface GlobalFeedEntry {
     executorId?: string;
     modelId?: string;
     reasoningEffort?: string;
+    baseline?:{ref:string;digest:string};
     expectedBranch?: string;
     deliveryMode?: "direct"|"isolated";
     permLevel?: "read_only" | "worktree_write";
@@ -67,6 +70,7 @@ interface GlobalAssistantViewProps {
   onRefreshModels: (executorId: string) => Promise<void>;
   feed: GlobalFeedEntry[];
   attachedTask: { id: string; title: string } | null;
+  client:HarnessApiClient;
   onAttachTask: (task: Task) => void;
   onDetachTask: () => void;
   projectBanner: { tone: "sage" | "amber"; text: string } | null;
@@ -86,6 +90,7 @@ interface GlobalAssistantViewProps {
     taskId?: string;
     controlAction?: "pause" | "resume" | "cancel";
     disambiguationId?: string;
+    baseline?:{ref:string;digest:string};
     expectedBranch?: string;
     deliveryMode?: "direct"|"isolated";
     permLevel?: "read_only" | "worktree_write";
@@ -126,6 +131,7 @@ export function GlobalAssistantView({
   onRefreshModels,
   feed,
   attachedTask,
+  client,
   onAttachTask,
   onDetachTask,
   projectBanner,
@@ -182,6 +188,7 @@ export function GlobalAssistantView({
     approvalPolicy ||
     (effectiveScope === "project" && activeProject ? activeProject.defaultApprovalPolicy : "on_request");
 
+  const [base,setBase]=useState<{projectId:string;ref:string;digest:string}>();
   const direct = deliveryMode === "direct";
   const selectedPolicy = approvalPolicy ? approvalForDelivery(approvalPolicy, direct) : "";
   const uploads=useFiles(JSON.stringify([effectiveScope,activeProject?.id,attachedTask?.id]),sending||!!pendingKey);
@@ -200,11 +207,13 @@ export function GlobalAssistantView({
         executorId: executorId || undefined,
         modelId: modelId || undefined,
         reasoningEffort: reasoningEffort || undefined,
+        baseline: !direct && !attachedTask && base && base.projectId===activeProject?.id ? {ref:base.ref,digest:base.digest}:undefined,
         expectedBranch: deliveryMode==="direct" ? activeProject?.currentBranch ?? "" : undefined,
         deliveryMode,
         approvalPolicy: selectedPolicy || undefined,
         scopeLabel,
       });
+      setBase(undefined);
       uploads.reset();
       setOverride(undefined);
     } catch (err: any) {
@@ -454,6 +463,7 @@ export function GlobalAssistantView({
                           </div>
                         </div>
                         {liveCreatedTask?.progress && <div className="task-progress">{liveCreatedTask.progress.summary}</div>}
+                        {liveCreatedTask?.consumption && <small>已知 {liveCreatedTask.consumption.total.toLocaleString()} Token · 有用量记录 {liveCreatedTask.consumption.known}/{liveCreatedTask.consumption.calls}</small>}
                         {liveCreatedTask?.latestResult && (
                           <section aria-label="子代理最新结果">
                             {liveCreatedTask.latestResult.error && <p role="alert">{liveCreatedTask.latestResult.error}</p>}
@@ -571,7 +581,8 @@ export function GlobalAssistantView({
                                     executorId: entry.requestMeta?.executorId,
                                     modelId: entry.requestMeta?.modelId,
                                     reasoningEffort: entry.requestMeta?.reasoningEffort,
-                                    expectedBranch: entry.requestMeta?.expectedBranch,
+                                    baseline: entry.requestMeta?.baseline,
+                                  expectedBranch: entry.requestMeta?.expectedBranch,
                                     deliveryMode: entry.requestMeta?.deliveryMode,
                                     permLevel: entry.requestMeta?.permLevel,
                                     approvalPolicy: entry.requestMeta?.approvalPolicy,
@@ -599,6 +610,7 @@ export function GlobalAssistantView({
                                   executorId: entry.requestMeta?.executorId,
                                   modelId: entry.requestMeta?.modelId,
                                   reasoningEffort: entry.requestMeta?.reasoningEffort,
+                                  baseline: entry.requestMeta?.baseline,
                                   expectedBranch: entry.requestMeta?.expectedBranch,
                                     deliveryMode: entry.requestMeta?.deliveryMode,
                                     permLevel: entry.requestMeta?.permLevel,
@@ -698,6 +710,9 @@ export function GlobalAssistantView({
           {direct && effectiveApprovalPolicy === "full_auto" && (
             <div className="composer-context-bar">直接开发使用工作区自动审批。完全跳过审批仅适用于隔离开发。</div>
           )}
+          {!direct && projectSupportsIsolation && activeProject && !attachedTask &&
+            <BasePicker key={activeProject.id} client={client} projectId={activeProject.id}
+              selected={base?.projectId===activeProject.id?base:undefined} onSelect={setBase}/>}
           {deliveryMode!=="direct" && effectiveApprovalPolicy === "full_auto" && (
             <div
               className="composer-context-bar"

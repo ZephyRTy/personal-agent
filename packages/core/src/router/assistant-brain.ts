@@ -1,3 +1,4 @@
+import {beginCall} from "../runtime/cost.ts";
 import { join } from "node:path";
 import type { PermissionLevel } from "@personal-agent/shared";
 import { AcpTransport } from "../executors/acp-transport.ts";
@@ -263,7 +264,9 @@ class AgyWarmBrainSession {
         this.historyKey = historyKey;
         this.currentBuffer = "";
         const combined = `${systemPrompt}\n\n---\n${userPrompt}`;
-        await transport.prompt(sessionId, combined, timeoutMs);
+        const record=beginCall(this.modelId);
+        const reply=await transport.prompt(sessionId, combined, timeoutMs);
+        record(reply?.usage);
         return extractJsonObject(this.currentBuffer);
       } catch {
         await this.close();

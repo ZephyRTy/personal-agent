@@ -307,6 +307,17 @@ export class HarnessStore {
     return rows.map(mapEvent);
   }
 
+  getInitialRouteDecision(taskId: string): HarnessEvent | null {
+    // The first dispatch must survive handoffs and the rolling task-event window.
+    const row = this.db.prepare(`
+      SELECT * FROM events
+      WHERE task_id = ? AND event_type = 'route_decision'
+        AND json_extract(payload_json, '$.action') = 'task_created'
+      ORDER BY seq ASC LIMIT 1
+    `).get(taskId) as Row | undefined;
+    return row ? mapEvent(row) : null;
+  }
+
   listEventsByTask(taskId: string, limit = 200): HarnessEvent[] {
     // WP-07 (E1): Return the LATEST `limit` events in ascending seq order so long tasks don't lose recent state/recovery events
     const rows = this.db
@@ -504,8 +515,19 @@ export class HarnessStore {
 
   // ---------- Tasks (Atomic with Events) ----------
 
+  meta<T>(id:string, name:string):T|undefined {
+    const row=this.db.prepare("SELECT value FROM task_metadata WHERE task_id=? AND name=?").get(id,name);
+    return row ? JSON.parse(String(row.value)) : undefined;
+  }
+  saveMeta(id:string,name:string,value:unknown) {
+    this.db.prepare("INSERT OR REPLACE INTO task_metadata(task_id,name,value) VALUES(?,?,?)").run(id,name,JSON.stringify(value));
+  }
+  linked(id:string) {
+    return this.db.prepare("SELECT task_id FROM task_metadata WHERE name='parent' AND value=?").all(JSON.stringify(id)).map(r=>String(r.task_id));
+  }
   createTaskWithEvent(input: {
     attachments?:Attachment[];
+    metadata?:Record<string,unknown>;
     direct?: {root:string; branch:string; head:string};
     dispatchContext?: Task["dispatchContext"];
     idempotencyKey?: string;
@@ -551,6 +573,7 @@ export class HarnessStore {
           ts
         );
 
+      for(const [name,value] of Object.entries(input.metadata??{})) this.saveMeta(id,name,value);
       if(input.attachments) this.saveFiles(id,"initial",input.attachments);
       if (input.direct) this.db.prepare("UPDATE tasks SET direct_root=?, target_branch=?, base_commit=? WHERE id=?")
         .run(input.direct.root,input.direct.branch,input.direct.head,id);
@@ -583,7 +606,7 @@ export class HarnessStore {
       SELECT t.*, r.delivery_json, r.id AS result_id, substr(r.result_summary, 1, 6000) AS answer, r.error_message AS answer_error,
         (SELECT changed_files_json FROM review_snapshots WHERE task_id = t.id AND run_id = r.id ORDER BY created_at DESC LIMIT 1) AS files
       FROM tasks t LEFT JOIN runs r ON r.task_id = t.id AND r.lease_version = t.lease_version
-        AND r.stop_state = 'stop_confirmed' AND t.status IN ('ready_for_review', 'failed')
+        AND r.stop_state = 'stop_confirmed' AND t.status IN ('ready_for_review', 'failed', 'accepted', 'archived')
       ORDER BY t.updated_at DESC`).all() as Row[];
     return rows.map(row => ({
       ...mapTask(row),
@@ -867,6 +890,20 @@ export class HarnessStore {
     return res;
   }
 
+  restoreArchived(taskId:string) {
+    const result=this.database.transaction(()=>{
+      const prev=this.getTask(taskId);
+      if(prev?.status!=="archived"||prev.activeRunId) throw Error("仅能恢复已归档的空闲任务");
+      const latest=this.listRunsByTask(taskId)[0];
+      const accepted=this.meta<{runId:string}[]>(taskId,"acceptances")?.at(-1);
+      const status=latest && accepted?.runId===latest.id?"accepted":"paused";
+      this.db.prepare("UPDATE tasks SET status=?,updated_at=?,control_epoch=control_epoch+1 WHERE id=?").run(status,nowIso(),taskId);
+      const event=this.appendEvent({taskId,eventType:"task_state_changed",payload:{from:"archived",to:status,reason:"user_restored"}});
+      return {task:this.getTask(taskId)!,event};
+    });
+    this.emit(result.event);
+    return result.task;
+  }
   transitionTaskStatus(
     taskId: string,
     status: TaskStatus,
@@ -1087,7 +1124,7 @@ export class HarnessStore {
         .run(
           newStopState,
           JSON.stringify(input.stopEvidence),
-          input.usage ? JSON.stringify(input.usage) : run.usage ? JSON.stringify(run.usage) : null,
+          input.usage || run.usage ? JSON.stringify({...run.usage,...input.usage}) : null,
           input.delivery ? JSON.stringify(input.delivery) : null,
           input.resultSummary ?? run.resultSummary,
           input.errorMessage ?? run.errorMessage,

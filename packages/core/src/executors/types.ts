@@ -50,6 +50,7 @@ export interface ExecutorRunRequest {
   onStream: (event: StreamEvent) => void;
   onPermissionRequest: (payload: PermissionCallbackPayload) => Promise<PermissionOutcome>;
   onDiagnostic?: (diag: UpstreamDiagnostic) => void;
+  onUsage?:(usage:RunUsage)=>void;
   onRuntimeInfo?: (info: { pid?: number; externalSessionId?: string }) => void;
 }
 

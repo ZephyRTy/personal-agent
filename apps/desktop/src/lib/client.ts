@@ -51,6 +51,9 @@ function displayTask(task: Task, delivery = task.latestResult?.delivery): Task {
     ? { ...task, status: "answered" } : task;
 }
 
+export interface BasePreview {
+  branch:string;head:string;ref:string;digest:string;base:string;files:string[];status:string[];excluded:string[];
+}
 export interface TaskDetailPayload {
   idlePrompt?: { id: string; runId: string } | null;
   task: Task;
@@ -59,12 +62,17 @@ export interface TaskDetailPayload {
   snapshots: ReviewSnapshot[];
   artifacts: Artifact[];
   events: HarnessEvent[];
+  hasPreviousBase?:boolean;
+  parent?:string;children?:string[];
+  acceptances?:{at:string;runId:string;files?:string[];verification:string}[];
+  cost?:{rows:{id:string;role:string;model:string;usage:Run["usage"]}[];total:number;known:number;budget:number;duplicates:number;notices:string[];project?:{total:number;known:number;calls:number;budget:number}};
+  initialRouteDecision?: HarnessEvent | null;
   unknownReceipts?:{id:string;text:string}[];
   queuedSupplements?: QueuedSupplementItem[];
   undelivered?: UndeliveredSummary;
   recoveryInfo?: TaskRecoveryInfo;
   attachments?:import("@personal-agent/shared").Attachment[];
-  directChanges?: {draftCount?:number;draftPaths?:string[];edits:{path:string;before:string|null;after:string}[];interrupted:boolean;verification?:string};
+  directChanges?: {draftCount?:number;draftVersion?:string;draftPaths?:string[];edits:{path:string;before:string|null;after:string}[];interrupted:boolean;verification?:string};
   taskAllowPatterns?: string[];
   snapshotStale?: boolean;
 }
@@ -132,6 +140,7 @@ export class HarnessApiClient {
 
   private async request<T>(method: string, path: string, body?: unknown, allowAuthRetry = true): Promise<T> {
     const res = await fetch(`${this.conn.baseUrl}${path}`, {
+      signal:method==="GET" && ["/api/projects","/api/tasks","/api/executors"].includes(path) ? AbortSignal.timeout(15000) : undefined,
       method,
       headers: {
         Authorization: `Bearer ${this.conn.authToken}`,
@@ -162,7 +171,7 @@ export class HarnessApiClient {
     this.closed = false;
     const open = () => {
       if (this.closed) return;
-      const url = `${this.conn.wsUrl}?token=${encodeURIComponent(this.conn.authToken)}&afterSeq=${this.lastSeq}`;
+      const url = `${this.conn.wsUrl}?token=${encodeURIComponent(this.conn.authToken)}&afterSeq=${this.lastSeq}${this.lastSeq===0?"&initialSnapshot=1":""}`;
       const ws = new WebSocket(url);
       this.ws = ws;
 
@@ -267,6 +276,12 @@ export class HarnessApiClient {
     const q = opts?.confirmDiscard ? "?confirmDiscard=true" : "";
     return this.request<{ deleted: boolean }>("DELETE", `/api/tasks/${id}${q}`, opts);
   }
+  baseline(projectId:string,ref:string){
+    return this.request<BasePreview>("POST","/api/baseline",{projectId,ref});
+  }
+  changeTask(id:string,action:"accept-round"|"restore"|"budget"|"baseline",body:unknown={}){
+    return this.request("POST",`/api/tasks/${id}/${action}`,body);
+  }
   completeTask(id: string) {
     return this.request<{ task: Task }>("POST", `/api/tasks/${id}/complete`);
   }
@@ -329,6 +344,8 @@ export class HarnessApiClient {
   handoffTask(
     id: string,
     body: {
+      omitPreviousSummary?:boolean;
+      previewRunId?:string;
       idempotencyKey?: string;
       executorId: string;
       modelId?: string;
@@ -360,6 +377,9 @@ export class HarnessApiClient {
   }
   switchKernel(id:string,enabled:boolean) {
     return this.request("PATCH",`/api/tasks/${id}/kernel`,{enabled});
+  }
+  discardDirectDrafts(id: string, version: string) {
+    return this.request("POST", `/api/tasks/${id}/discard-drafts`, {version});
   }
   undoDirect(id:string) {
     return this.request("POST", `/api/tasks/${id}/undo-direct`);

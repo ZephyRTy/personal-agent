@@ -7,6 +7,7 @@ const statusLabels: Record<Task["status"], string> = {
   needs_input: "等待输入",
   paused: "已暂停",
   rate_limited: "执行器限流",
+  accepted: "本轮已验收，可继续补充",
   ready_for_review: "待人工验收",
   answered: "已答复",
   archived: "已归档",
@@ -14,11 +15,12 @@ const statusLabels: Record<Task["status"], string> = {
   failed: "执行失败",
 };
 
-export function supervise(store: HarnessStore, task: Task, verification: string) {
-  const control = store.coordination(task.id);
-  const run = store.listRunsByTask(task.id).find((r) => r.leaseVersion === task.leaseVersion);
+export function supervise(store: HarnessStore, task: Task, verification: string,
+  empty?:{kernel:number;requirements:number;reason?:string}) {
+  const control = empty ?? store.coordination(task.id);
+  const run = empty ? undefined : store.listRunsByTask(task.id).find((r) => r.leaseVersion === task.leaseVersion);
   const event = run ? store.latestActivity(task.id, run.id) : null;
-  const approval = store
+  const approval = !task.activeRunId ? undefined : store
     .listApprovals(task.id)
     .find((a) => a.runId === task.activeRunId && a.status === "pending");
   const blocked = approval
@@ -34,13 +36,14 @@ export function supervise(store: HarnessStore, task: Task, verification: string)
     task.status === "running" && event?.eventType === "run_progress"
       ? String(event.payload.text || "具体步骤未知").slice(0, 150)
       : statusLabels[task.status];
-  const receipts = store.receipts(task.id);
+  const receipts = empty ? [] : store.receipts(task.id);
   const needsAction =
     verification !== "验证中" &&
     (!!approval || ["needs_input", "ready_for_review", "failed", "paused", "rate_limited"].includes(task.status));
   const summary = [
     step,
     blocked,
+    task.status==="paused" && !run ? empty?.reason ?? store.meta<string>(task.id,"queueError") : "",
     needsAction ? "待你处理" : "",
     event ? "最后活动 " + event.createdAt + " #" + event.seq : "最后活动未知",
     ...receipts

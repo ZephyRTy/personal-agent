@@ -583,6 +583,11 @@ async function run() {
   check(p?.rootPath === repo && p.isGitRepo, "project registration");
   await shot("01-project");
   record("registered temporary Git project via UI");
+  if(process.env.HARNESS_SCALE && !live) {
+    step="scale";
+    const {exercise}=await import("./scale-ui.mjs");
+    return exercise({data,p,repo,api,launch:async()=>{info=undefined;await launch()},closeWindow,until,shot,getPage:()=>page,report,record});
+  }
   if(settingsOnly) return checkSettings(p);
   await checkContext(p);
   step = "dispatch";
@@ -832,7 +837,18 @@ async function run() {
     page.once("dialog", dialog=>dialog.accept());
     await page.getByRole("button",{name:"撤销本次改动"}).click();
     await until("undo direct",async()=>read(join(repo,"guard.txt"))===seed["guard.txt"]);
-    await page.getByRole("button",{name:"完成任务并保留文件"}).click();
+    const statusIs=async status=>(await api("/api/tasks/"+directTask.id)).task.status===status;
+    await page.getByRole("button",{name:"验收通过，保留会话"}).click();
+    await until("accept direct",()=>statusIs("accepted"));
+    const archive=async()=>{
+      page.once("dialog",dialog=>dialog.accept());
+      await page.getByRole("button",{name:"归档任务",exact:true}).click();
+      await until("archive direct",()=>statusIs("archived"));
+    };
+    await archive();
+    await page.getByRole("button",{name:"恢复归档"}).click();
+    await until("restore direct",()=>statusIs("accepted"));
+    await archive();
     await until("archive direct",async()=>(await api("/api/tasks/"+directTask.id)).task.status==="archived");
     check(git(repo,"rev-parse","HEAD")===report.baseline,"direct task committed");
     record("direct workspace preview, undo and archive");

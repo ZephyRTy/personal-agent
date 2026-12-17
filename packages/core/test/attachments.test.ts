@@ -79,9 +79,35 @@ test("attachments: queue, handoff, idempotency, isolation and restart", async (t
       text: "不要派发任务",
     }),
   );
+  const agy = store.getExecutorConfig("agy-acp")!;
+  const codex = store.getExecutorConfig("codex-exec")!;
+  for (const [cfg, modelId, acceptsImages] of [
+    [agy, "vision-model", true], [codex, "text-model", false],
+  ] as const) {
+    store.upsertExecutorConfig({ ...cfg, defaultModel: modelId, config: {
+      ...cfg.config, modelCatalog: { models: [{ id: modelId, displayName: modelId, efforts: [], acceptsImages }] },
+    } });
+  }
+  await assert.rejects(router.handleCommand({
+    ...input, idempotencyKey: "bug01-explicit-text", executorId: "codex-exec", modelId: "text-model",
+  }), /所选模型不支持图片/);
+  assert.equal(store.getEventByIdempotencyKey("bug01-explicit-text"), null);
+  assert.equal(calls.length, 0);
   const result = await router.handleCommand(input);
   assert.equal(result.action, "task_created");
   const id = result.task.id;
+  assert.equal(result.executorId, "agy-acp");
+  assert.equal(result.modelId, "vision-model");
+  assert.match(result.routingReason!, /图片附件自动分流.*AGY/);
+  assert.doesNotMatch(result.routingReason!, /显式指定/);
+  const receipt = store.getInitialRouteDecision(id)!;
+  assert.equal(receipt.runId, result.runId);
+  assert.equal(receipt.payload.executorId, store.getRun(result.runId!)?.executorId);
+  assert.equal(receipt.payload.modelId, store.getRun(result.runId!)?.modelId);
+  assert.equal(receipt.payload.reason, result.routingReason);
+  // Restore original catalogs before testing the existing cross-executor handoff.
+  store.upsertExecutorConfig(agy);
+  store.upsertExecutorConfig(codex);
   assert.equal(calls[0].permLevel, "worktree_write");
   assert.deepEqual(calls[0].images, [image]);
   await assert.rejects(router.handleCommand({ ...input, attachments: [note] }));
@@ -109,8 +135,28 @@ test("attachments: queue, handoff, idempotency, isolation and restart", async (t
   assert.match(calls[1].prompt, /FOLLOW_9876/);
   assert.ok(!JSON.stringify(store.listEventsByTask(id)).includes(image.data));
   assert.deepEqual(store.taskFiles("missing"), []);
+  const taskCount = store.listTasks({ projectId: input.projectId }).length;
+  for (let i = 0; i < 205; i++) {
+    store.appendEvent({ taskId: id, eventType: "route_decision", payload: { action: "task_appended" } });
+  }
+  assert.ok(!store.listEventsByTask(id).some(e => e.seq === receipt.seq));
+  store.upsertExecutorConfig({ ...agy, enabled: false, defaultModel: "changed-after-dispatch" });
   store.close();
   const again = new HarnessStore(path);
+  const restarted = new TaskRuntimeEngine({ dataDir: root, store: again, registry });
+  const replay = await new CommandRouter(restarted).handleCommand(input);
+  assert.equal(replay.action, "task_created");
+  assert.equal(replay.deduplicated, true);
+  assert.equal(replay.task.id, id);
+  assert.equal(replay.runId, result.runId);
+  assert.equal(replay.executorId, result.executorId);
+  assert.equal(replay.modelId, result.modelId);
+  assert.equal(replay.routingReason, result.routingReason);
+  assert.equal(again.getInitialRouteDecision(id)?.seq, receipt.seq);
+  assert.equal(again.listTasks({ projectId: input.projectId }).length, taskCount);
+  assert.equal(again.listRunsByTask(id).length, 2);
+  assert.equal(calls.length, 2);
+  await restarted.shutdownAll();
   assert.deepEqual(again.taskFiles(id), [image, note]);
   again.close();
 });

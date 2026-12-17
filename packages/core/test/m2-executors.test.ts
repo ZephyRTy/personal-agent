@@ -414,6 +414,56 @@ test("M2 WP2+WP3+Policy: auto_workspace blacklist, allow_for_task isolation, bid
   assert.equal(store.getRun(rFrontend.runId!)?.executorId, "agy-acp");
   await waitForStatus(store, rFrontend.task.id, ["ready_for_review"]);
 
+  // BUG-01: the brain can override keywords in either direction without inventing a category.
+  let suggestion = "agy-acp";
+  const brainRouter = new CommandRouter(runtime, undefined, {
+    async decide() { return { intent: "new_task", suggestedExecutorId: suggestion }; },
+    async close() {},
+  });
+  for (const [executorId, text, expected, rejected] of [
+    ["agy-acp", "优化前端布局，保留后端接口并补回归测试", "AGY", "Codex"],
+    ["codex-exec", "优化前端组件布局", "Codex", "AGY"],
+  ]) {
+    suggestion = executorId;
+    const result = await brainRouter.handleCommand({
+      idempotencyKey: `bug01-brain-${executorId}`, projectId: project.id, text, source: "assistant",
+    });
+    assert.equal(result.action, "task_created");
+    assert.equal(result.executorId, executorId);
+    assert.match(result.routingReason!, /主脑建议/);
+    assert.ok(result.routingReason!.includes(expected));
+    assert.ok(!result.routingReason!.includes(rejected));
+    const run = store.getRun(result.runId!)!;
+    const receipt = store.getInitialRouteDecision(result.task.id)!;
+    assert.equal(receipt.runId, run.id);
+    assert.equal(receipt.payload.executorId, run.executorId);
+    assert.equal(receipt.payload.modelId, run.modelId);
+    assert.equal(result.modelId, run.modelId);
+    assert.equal(receipt.payload.reason, result.routingReason);
+    assert.equal(receipt.payload.category, "brain_suggestion");
+    await waitForStatus(store, result.task.id, ["ready_for_review"]);
+  }
+
+  const explicit = await router.handleCommand({
+    idempotencyKey: "bug01-explicit", projectId: project.id, text: "@agy 优化后端接口", forceNewTask: true,
+  });
+  assert.equal(explicit.action, "task_created");
+  assert.equal(explicit.executorId, "agy-acp");
+  assert.match(explicit.routingReason!, /显式指定.*agy-acp.*消息/);
+  assert.equal(store.getInitialRouteDecision(explicit.task.id)?.payload.reason, explicit.routingReason);
+  await waitForStatus(store, explicit.task.id, ["ready_for_review"]);
+
+  store.setExecutorCooldown("codex-exec", new Date(Date.now() + 60000).toISOString());
+  const limited = await router.handleCommand({
+    idempotencyKey: "bug01-limited", projectId: project.id, text: "后端回归测试", forceNewTask: true,
+  });
+  assert.equal(limited.action, "task_created");
+  assert.equal(limited.executorId, "agy-acp");
+  assert.match(limited.routingReason!, /Codex.*限流.*AGY/);
+  assert.equal(store.getInitialRouteDecision(limited.task.id)?.payload.fallbackUsed, true);
+  store.setExecutorCooldown("codex-exec", null);
+  await waitForStatus(store, limited.task.id, ["ready_for_review"]);
+
   // Turning off project autoRouteEnabled locks routing to project.defaultExecutorId
   runtime.updateProject(project.id, { autoRouteEnabled: false });
   const rFixed = await router.handleCommand({
@@ -423,6 +473,8 @@ test("M2 WP2+WP3+Policy: auto_workspace blacklist, allow_for_task isolation, bid
   });
   assert.equal(rFixed.action, "task_created");
   assert.equal(store.getRun(rFixed.runId!)?.executorId, "agy-acp");
+  assert.match(rFixed.routingReason!, /关闭自动分流.*agy-acp/);
+  assert.doesNotMatch(rFixed.routingReason!, /显式指定|Codex/);
   await waitForStatus(store, rFixed.task.id, ["ready_for_review"]);
   runtime.updateProject(project.id, { autoRouteEnabled: true });
 

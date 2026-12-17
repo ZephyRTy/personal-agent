@@ -12,6 +12,9 @@ export type ContextSelection = z.infer<typeof ContextSelectionSchema>;
 
 export const SubmitCommandInputSchema = z.object({
   attachments: AttachmentsSchema.optional(),
+  baseline:z.object({ref:z.string().min(1).max(256),digest:z.string().length(64)}).optional(),
+  parent:z.string().optional(),
+  contextNote:z.string().max(6000).optional(),
   expectedBranch: z.string().optional(),
   deliveryMode: z.enum(["isolated","direct"]).optional(),
   referenceRunId: z.string().min(1).optional(),
@@ -177,6 +180,8 @@ export const UndeliveredSummarySchema = z.object({
 export type UndeliveredSummary = z.infer<typeof UndeliveredSummarySchema>;
 
 export const HandoffTaskInputSchema = z.object({
+  omitPreviousSummary:z.boolean().optional(),
+  previewRunId:z.string().optional(),
   idempotencyKey: z.string().optional(),
   executorId: z.string().min(1),
   modelId: z.string().optional(),
@@ -202,6 +207,8 @@ export const TaskRecoveryInfoSchema = z.object({
 export type TaskRecoveryInfo = z.infer<typeof TaskRecoveryInfoSchema>;
 
 export const HandoffPreviewSchema = z.object({
+  previewRunId:z.string().optional(),
+  previousSummary:z.string().optional(),
   briefText: z.string(),
   targetExecutorId: z.string(),
   targetModelId: z.string().nullable(),

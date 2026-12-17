@@ -3,6 +3,10 @@ import {progressQuery, supervise} from "./supervision.ts";
 import {decide,type DecisionInput} from "./kernel.ts";
 import {checkFiles,combine,withFiles} from "./attachments.ts";
 import type { Attachment } from "@personal-agent/shared";
+import {deliveryChannel} from "./delivery-channel.ts";
+import {metering,taskUsage} from "./cost.ts";
+import {preview,confirmBase,type Selection} from "../worktree/baseline.ts";
+import {execFileSync} from "node:child_process";
 import * as direct from "./direct.ts";
 import {manifest,checkout,executeCheck,redact,collectScreenshots} from "./verification.ts";
 import { lstatSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
@@ -162,6 +166,22 @@ export function isAnalysisRequest(text: string): boolean {
 
 
 export class TaskRuntimeEngine {
+  dashboardTasks() {
+    // Avoid per-task history queries for tasks that have never run.
+    const empty = new Map(this.store.database.db.prepare(`
+      SELECT t.id,t.kernel,t.requirement_version AS requirements,m.value FROM tasks t
+      LEFT JOIN task_metadata m ON m.task_id=t.id AND m.name='queueError'
+      WHERE t.lease_version=0 AND t.active_run_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=t.id)
+        AND NOT EXISTS(SELECT 1 FROM queued_supplements s WHERE s.task_id=t.id)
+        AND NOT EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.event_type='verification')
+    `).all().map(row=>[String(row.id),{kernel:Number(row.kernel),requirements:Number(row.requirements),
+      reason:row.value?JSON.parse(String(row.value)):undefined}]));
+    const totals=taskUsage(this.store);
+    return this.store.listTasksWithResults().map(t=>({...t,consumption:totals.get(t.id),
+      progress:empty.has(t.id)?supervise(this.store,t,"未验证",empty.get(t.id)):this.progress(t)}));
+  }
+
   progress(task: Task) {
     return supervise(this.store, task, this.checkSummary(task));
   }
@@ -188,6 +208,7 @@ export class TaskRuntimeEngine {
       edits: pending ? [...edits, ...pending] : edits,
       interrupted: !!pending,
       draftCount: drafts.length,
+      draftVersion: drafts.length ? direct.draftVersion(drafts) : undefined,
       draftPaths: [...new Set(drafts.map(d => d.change.path))],
       verification:
         status === "已失效"
@@ -199,9 +220,16 @@ export class TaskRuntimeEngine {
               : "unverified",
     };
   }
+  discardDirectDrafts(id: string, version: string) {
+    const task = this.store.getTask(id);
+    if (!task?.directRoot || task.activeRunId || !["paused","failed","cancelled","rate_limited"].includes(task.status))
+      throw Error("仅能清除已停止任务的草稿");
+    this.assertNoUnconfirmedRun(id, "discard drafts");
+    direct.discardDrafts(this.directFile(id),version);
+  }
   undoDirect(id:string) {
     const task=this.store.getTask(id);
-    if (!task?.directRoot || task.status==="archived") throw Error("不可撤销");
+    if (!task?.directRoot || task.status==="archived" || task.status==="accepted") throw Error("不可撤销");
     if (!task.projectId || !this.store.getProject(task.projectId)?.directAuthorized) throw Error("请先恢复直接开发授权");
     this.assertNoUnconfirmedRun(id,"undo");
     this.assertNoDirectoryWriteConflict(task.directRoot,id);
@@ -218,8 +246,10 @@ export class TaskRuntimeEngine {
       clearInterval(timer);
       this.waiting.delete(task.id);
       if (live?.status==="queued") void this.dispatchRun(task.id,opts).catch(err=>{
-        if (this.store.getTask(task.id)?.status==="queued")
+        if (this.store.getTask(task.id)?.status==="queued"){
+          this.store.saveMeta(task.id,"queueError",redact(String(err)).slice(0,180));
           this.store.transitionTaskStatus(task.id,"paused",{reason:String(err)});
+        }
       });
     },300);
     this.waiting.set(task.id,timer.unref());
@@ -515,14 +545,14 @@ export class TaskRuntimeEngine {
   /**
    * P1-3: Checks whether the live worktree has mutated since the latest verified/failed snapshot.
    */
-  isLatestSnapshotStale(taskId: string): boolean {
+  isLatestSnapshotStale(taskId: string, includeUnverified=false): boolean {
     const task = this.store.getTask(taskId);
     if (!task || !task.worktreePath || !task.worktreeBranch || !task.targetBranch || !task.baseCommit) {
       return false;
     }
     const snapshots = this.store.listReviewSnapshots(taskId);
     const latest = snapshots[0];
-    if (!latest || latest.verificationStatus === "unverified") return false;
+    if (!latest || (!includeUnverified && latest.verificationStatus === "unverified")) return false;
     if (this.checkSummary(task) === "已失效") return true;
     try {
       const live = this.worktrees.captureCandidateSnapshot(this.getWorktreeRef(task));
@@ -635,6 +665,8 @@ export class TaskRuntimeEngine {
 
     return {
       briefText,
+      previewRunId:prevRun?.id,
+      previousSummary:prevRun?.resultSummary?.slice(0,800),
       targetExecutorId,
       targetModelId: opts.modelId ?? lastPending?.modelId ?? execCfg?.defaultModel ?? null,
       effectivePermLevel: auth.effectivePermLevel,
@@ -958,7 +990,41 @@ export class TaskRuntimeEngine {
 
   // ---------- Task Creation & Dispatch ----------
 
+  private resolveDispatchModel(
+    executorId: string,
+    cfg: ExecutorConfig | null,
+    modelId?: string | null,
+    effort?: string | null
+  ) {
+    const catalog = (cfg?.config?.modelCatalog as ExecutorModelCatalog | undefined)?.models ?? [];
+    const requestedEffort = effort ?? (typeof cfg?.config?.defaultEffort === "string" ? cfg.config.defaultEffort : null);
+    const fallbackModelId = cfg?.defaultModel ?? this.registry.get(executorId)?.defaultModel ?? null;
+    const wire = resolveWireModelAndEffort({ catalog, modelId, reasoningEffort: requestedEffort, fallbackModelId });
+    const selected = modelId?.trim() || fallbackModelId?.trim();
+    const model = (selected ? catalog.find(m => m.id === selected) : undefined) ??
+      catalog.find(m => m.id === wire.wireModelId || (wire.wireModelId != null &&
+        (m.wireModelId === wire.wireModelId || m.efforts.some(e => e.wireModelId === wire.wireModelId))));
+    return { ...wire, requestedEffort, acceptsImages: model?.acceptsImages,
+      executorId, catalogId:model?.id, selected:selected??model?.id??null };
+  }
+
+  resolveInitialModel(
+    executorId: string,
+    project: Project | null,
+    input: { modelId?: string | null; reasoningEffort?: string | null }
+  ) {
+    const inherit = project?.defaultExecutorId === executorId;
+    return this.resolveDispatchModel(
+      executorId,
+      this.store.getExecutorConfig(executorId),
+      input.modelId ?? (inherit ? project.defaultModel : null),
+      input.reasoningEffort ?? (inherit ? project.defaultEffort : null)
+    );
+  }
+
   async createAndStartTask(input: {
+    baseline?: Selection;
+    parent?: string;
     dispatchContext?: Task["dispatchContext"];
     idempotencyKey?: string;
     requestFingerprint?: string;
@@ -992,9 +1058,8 @@ export class TaskRuntimeEngine {
     if(input.attachments?.length){
       const cfg=this.store.getExecutorConfig(executorId);
       if(!this.registry.get(executorId)||!cfg?.enabled) throw Error("执行器不可用，请选择可用的 AGY 或 Codex");
-      const catalog=cfg.config?.modelCatalog as ExecutorModelCatalog|undefined;
-      const selected=input.modelId??(project?.defaultExecutorId===executorId?project.defaultModel:null)??cfg.defaultModel;
-      if(input.attachments.some(f=>f.mime!=="text/plain")&&catalog?.models.find(m=>selected?m.id===selected:m.isDefault)?.acceptsImages===false)
+      if (input.attachments.some(f => f.mime !== "text/plain") &&
+          this.resolveInitialModel(executorId, project, input).acceptsImages === false)
         throw Error("所选模型不支持图片，请切换支持视觉输入的模型");
     }
     if (useDirect && (!project?.directAuthorized || !project.isGitRepo || !["agy-acp","codex-exec"].includes(executorId)))
@@ -1002,7 +1067,11 @@ export class TaskRuntimeEngine {
     const binding=useDirect ? direct.identity(project!.rootPath) : undefined;
     if (binding && input.expectedBranch!==undefined && binding.branch!==input.expectedBranch)
       throw Error("预览后分支发生变化，请刷新后重试");
+    if(input.baseline && (useDirect||!project.isGitRepo)) throw Error("仅隔离开发可选择基线");
+    const baseline=input.baseline?confirmBase(project.rootPath,input.baseline):undefined;
+    const pin = this.resolveInitialModel(executorId,project,input);
     const created = this.store.createTaskWithEvent({
+      metadata: {pin,...(baseline?{baseline}:{}),...(input.parent?{parent:input.parent}:{})},
       attachments:input.attachments,
       direct: binding,
       dispatchContext: input.dispatchContext,
@@ -1045,7 +1114,7 @@ export class TaskRuntimeEngine {
 
     // F03: Provision isolated Git Worktree when writing to a Git repo
     if (!task.directRoot && project && project.isGitRepo) {
-      const wt = this.worktrees.createWorktree(project.rootPath, project.id, task.id);
+      const wt = this.worktrees.createWorktree(project.rootPath, project.id, task.id,baseline?.branch,baseline?.commit);
       task = this.store.assignWorktree(task.id, wt);
     }
 
@@ -1066,7 +1135,7 @@ export class TaskRuntimeEngine {
     if (task.directRoot) {
       try { this.assertNoDirectoryWriteConflict(task.directRoot,task.id); }
       catch {
-        this.enqueueDirect(task,startup);
+        this.enqueueDirect(task,{...startup,pin});
         return {deduplicated:false,task,run:null};
       }
     }
@@ -1099,6 +1168,7 @@ export class TaskRuntimeEngine {
       turnInstruction?: string;
       prompt: string;
       resumeSessionId?: string | null;
+      pin?: ReturnType<TaskRuntimeEngine["resolveInitialModel"]>;
       recoverCodexProposal?: boolean;
       permLevelOverride?: PermissionLevel;
       approvalPolicy?: ApprovalPolicy;
@@ -1209,16 +1279,19 @@ export class TaskRuntimeEngine {
     let deniedWrite = false;
     const logFilePath = join(this.logsDir, `${taskId}-${Date.now()}.log`);
 
-    const savedCatalog = (execCfg?.config?.modelCatalog as ExecutorModelCatalog | undefined)?.models ?? [];
-    const configuredDefaultEffort =
-      typeof execCfg?.config?.defaultEffort === "string" ? execCfg.config.defaultEffort : null;
-    const requestedEffort = opts.reasoningEffort ?? task.reasoningEffort ?? configuredDefaultEffort;
-    const resolvedWire = resolveWireModelAndEffort({
-      catalog: savedCatalog,
-      modelId: opts.modelId ?? null,
-      reasoningEffort: requestedEffort,
-      fallbackModelId: execCfg?.defaultModel ?? adapter.defaultModel,
-    });
+    const pinned=opts.pin;
+    if(pinned){
+      if (!pinned.wireModelId) throw Error("排队时未能确认实际模型，请显式选择模型");
+      const current=this.resolveDispatchModel(adapter.id,execCfg ? {...execCfg,config:{...execCfg.config,defaultEffort:null}} : null,pinned.selected,pinned.requestedEffort);
+      if(adapter.id!==pinned.executorId || current.catalogId!==pinned.catalogId ||
+        current.wireModelId!==pinned.wireModelId ||
+        (pinned.catalogId && current.wireEffort!==pinned.wireEffort))
+        throw Error("排队时选择的模型或推理档位已失效，请重新选择");
+    }
+    const resolvedWire = pinned ?? this.resolveDispatchModel(
+      adapter.id, execCfg, opts.modelId, opts.reasoningEffort ?? task.reasoningEffort
+    );
+    const { requestedEffort } = resolvedWire;
     const effectiveApprovalPolicy = resolveEffectiveApprovalPolicy({
       directProposal: isDirect,
       requested: opts.approvalPolicy,
@@ -1230,8 +1303,7 @@ export class TaskRuntimeEngine {
     const files=combine(this.store.taskFiles(taskId,opts.fileQueueIds),opts.attachments??[]);
     checkFiles(files,adapter.id);
     const images=files.filter(f=>f.mime!=="text/plain");
-    const model=savedCatalog.find(m=>m.id===resolvedWire.wireModelId||m.efforts.some(e=>e.wireModelId===resolvedWire.wireModelId));
-    if(images.length && model?.acceptsImages===false) throw Error("所选模型不支持图片，请切换支持视觉输入的模型");
+    if (images.length && this.resolveDispatchModel(adapter.id,execCfg,pinned?.selected??opts.modelId,requestedEffort).acceptsImages === false) throw Error("所选模型不支持图片，请切换支持视觉输入的模型");
     const prompt=withFiles(opts.prompt,files);
     const analysis = isAnalysisRequest(opts.turnInstruction ?? task.goal);
     // A new turn cannot claim edits that already existed before its lease.
@@ -1289,14 +1361,40 @@ export class TaskRuntimeEngine {
         this.activeRuns.get(taskId) === ctx && live.status === "running" && !ctx.stopRequested;
     };
     let handle: ExecutorRunHandle;
+    let channel:Awaited<ReturnType<typeof deliveryChannel>>|undefined;
+    let draftStream: ReturnType<typeof direct.createDraftStream> | undefined;
     try {
       const drafts = isDirect
         ? direct.createDraftStream(this.directFile(taskId), run.id, () => !!directRunAuthorized())
         : undefined;
+      draftStream = drafts;
+      const reads=new Set<string>();
+      function fileVersion(path:string) {
+        const absolute=resolvePath(cwd,path);
+        if(!absolute.startsWith(cwd+"/"))return;
+        try {
+          if(realpathSync(absolute)!==absolute)return;
+          const stat=lstatSync(absolute,{bigint:true});
+          return [absolute,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join("/");
+        } catch {return;}
+      }
+      const noteRead=(key:string)=>{
+        const digest=createHash("sha256").update(cwd).update(key).digest("hex");
+        if(reads.has(digest)){
+          this.store.saveMeta(taskId,"repeat",(this.store.meta<number>(taskId,"repeat")??0)+1);
+          progress("本轮重复查阅相同内容，已记录供复核");
+        }
+        reads.add(digest);
+      };
       const toolsSeen = new Set<string>();
       const progress = (text: string) => this.store.publish({
         taskId, runId: run.id, eventType: "run_progress", payload: { text, lease: run.leaseVersion },
       });
+      if(drafts) {
+        channel=await deliveryChannel(this.directFile(taskId),run.id,()=>!!directRunAuthorized()&&!deniedWrite)
+          .catch(()=>undefined);
+        if(ctx.stopRequested) throw Error("任务已停止");
+      }
       let draftWarning = false;
       handle = await adapter.startRun({
         taskId,
@@ -1304,22 +1402,36 @@ export class TaskRuntimeEngine {
         cwd,
         directProposal: isDirect,
         images,
-        prompt: drafts ? prompt + drafts.prompt : prompt,
+        prompt: drafts ? prompt + drafts.prompt + (channel?.prompt??"") : prompt,
         modelId: resolvedWire.wireModelId,
         reasoningEffort: resolvedWire.wireEffort,
         permLevel: effectivePermLevel,
         approvalPolicy: effectiveApprovalPolicy,
-        resumeSessionId: isDirect && !(opts.recoverCodexProposal && adapter.id === "codex-exec")
+        resumeSessionId: isDirect && !opts.recoverCodexProposal
           ? undefined : opts.resumeSessionId,
         logFilePath,
         supplementIds: opts.fileQueueIds,
         onAdopted: (ids, reference) => this.store.recordAdoption(run.id, ids, reference),
+        onUsage: usage=>{
+          if(this.activeRuns.get(taskId)===ctx) this.store.database.db.prepare("UPDATE runs SET usage_json=? WHERE id=? AND ended_at IS NULL").run(JSON.stringify(usage),run.id);
+        },
         onRuntimeInfo: (info) => {
           if (typeof info.pid === "number") ctx.observedPid = info.pid;
           this.store.updateRunRuntimeInfo(run.id, info);
         },
         onStream: (ev) => {
           if (ctx.stopRequested || this.activeRuns.get(taskId) !== ctx) return;
+          if(ev.channel==="tool_call"){
+            const data=ev.data;
+            const args=(data.rawInput??data.input??data.arguments) as Record<string,unknown>|undefined;
+            const name=String(data.toolName??data.kind??data.name??"");
+            const path=args?.path??args?.file_path??args?.filePath;
+            if(typeof path==="string" && /read|view_file/i.test(name)){
+              const version=fileVersion(path);
+              if(version) noteRead(JSON.stringify([version,args?.offset,args?.limit,args?.line,args?.startLine,args?.endLine,args?.range]));
+            }
+            if(/edit|write|execute|shell|terminal/i.test(name))reads.clear();
+          }
           if (drafts) {
             // Proposal bytes and tool payloads never enter chat or the public delta stream.
             if (ev.channel === "progress" || ev.channel === "tool_call") drafts.resetLine();
@@ -1405,6 +1517,10 @@ export class TaskRuntimeEngine {
           if (ctx.stopRequested) {
             return { outcome: "cancelled", reason: `task_${ctx.stopNextStatus ?? "cancelled"}` };
           }
+          if(/^(?:rg|cat|ls|find|git (?:diff|status|log))\s/.test(payload.toolSummary)){
+            const versions=payload.toolSummary.split(/\s+/).slice(1).map(fileVersion);
+            noteRead(JSON.stringify([payload.toolSummary,versions]));
+          } else reads.clear();
           // Use ctx.approvalPolicy (synced on allowed in-place switches & pinned to this run's effective policy)
           const liveTask = this.store.getTask(taskId);
           const livePolicy = resolveEffectiveApprovalPolicy({
@@ -1491,6 +1607,8 @@ export class TaskRuntimeEngine {
         },
       });
     } catch (err: any) {
+      channel?.close();
+      draftStream?.close();
       // M2-03: Release idempotencyKey if startup threw so the client can safely retry with the same key
       if (opts.idempotencyKey) {
         this.store.releaseEventIdempotencyKey(opts.idempotencyKey);
@@ -1527,6 +1645,11 @@ export class TaskRuntimeEngine {
       throw err;
     }
 
+    // Also release read-only draft views on cancellation and early return.
+    if (draftStream) {
+      const closeView = () => { draftStream?.close();channel?.close(); };
+      void handle.done.then(closeView, closeView);
+    }
     ctx.handle = handle;
     ctx.phase = "running";
     if (typeof handle.pid === "number") {
@@ -1574,7 +1697,7 @@ export class TaskRuntimeEngine {
         if (isDirect && stopEvidence.confirmed && result.stopReason === "completed" && !deniedWrite && !rejected.length) {
           try {
             if (!directRunAuthorized()) throw Error("直接开发授权已撤销或本轮已失效，未写入文件");
-            const applied = direct.deliverWithEvidence(this.directFile(taskId), original, run.id);
+            const applied = direct.deliverWithEvidence(this.directFile(taskId), channel?.resolve(original)??original, run.id);
             answer = requiresEdit && !applied.changed
               ? "本轮未写入修改，不能进入验收。" : applied.summary;
             changed = applied.changed;
@@ -1615,7 +1738,7 @@ export class TaskRuntimeEngine {
             ? JSON.stringify({goal:task.goal, constraints:task.constraints.filter(c => c !== task.goal),
                 background:task.dispatchContext?.excerpt})
             : opts.prompt;
-          const review = await reviewer(goal, answer, signal).catch(() => null);
+          const review = await metering.run({store:this.store,task:taskId,run:run.id,role:"复核"},()=>reviewer(goal,answer,signal)).catch(() => null);
           if (ctx.stopRequested || this.activeRuns.get(taskId)?.runId !== run.id) return;
           if (!review || signal.aborted) {
             delivery.reason = "主脑未能核验本轮回答。原始输出保留在任务详情。";
@@ -2111,6 +2234,8 @@ export class TaskRuntimeEngine {
   async handoffOrResumeTask(
     taskId: string,
     opts: {
+      previewRunId?:string;
+      omitPreviousSummary?:boolean;
       idempotencyKey?: string;
       executorId?: string;
       modelId?: string | null;
@@ -2124,6 +2249,8 @@ export class TaskRuntimeEngine {
   ): Promise<Run> {
     const key = opts.idempotencyKey?.trim() || undefined;
     const handoffFingerprint = JSON.stringify({
+      ...(opts.previewRunId?{preview:opts.previewRunId}:{}),
+      ...(opts.omitPreviousSummary?{omitPreviousSummary:true}:{}),
       taskId,
       executorId: opts.executorId ?? null,
       modelId: opts.modelId ?? null,
@@ -2194,6 +2321,8 @@ export class TaskRuntimeEngine {
         throw new Error("该任务已归档或已取消，无法继续执行；请在超级助理中基于最新分支发起新任务。");
       }
 
+      if(opts.previewRunId && this.store.listRunsByTask(taskId)[0]?.id!==opts.previewRunId)
+        throw Error("交接来源已更新，请重新预览");
       // WP-05 (D2): Reject handoff/resume while independent verification is actively running
       if (this.verifyingTasks.has(taskId)) {
         throw new Error(`Cannot handoff/resume task ${taskId} while independent verification is running`);
@@ -2207,8 +2336,11 @@ export class TaskRuntimeEngine {
       const preLatestRuns = this.store.listRunsByTask(taskId);
       const prePrevRun = preLatestRuns[0] ?? null;
       const preProject = task.projectId ? this.store.getProject(task.projectId) : null;
+      const queuePin = !prePrevRun && task.directRoot && !opts.executorId && !opts.modelId && !opts.reasoningEffort &&
+        !preLast?.executorId && !preLast?.modelId && !preLast?.reasoningEffort
+        ? this.store.meta<ReturnType<TaskRuntimeEngine["resolveInitialModel"]>>(taskId,"pin") : undefined;
       const preTargetExecutorId =
-        opts.executorId ?? preLast?.executorId ?? prePrevRun?.executorId ?? preProject?.defaultExecutorId ?? "agy-acp";
+        opts.executorId ?? preLast?.executorId ?? queuePin?.executorId ?? prePrevRun?.executorId ?? preProject?.defaultExecutorId ?? "agy-acp";
       checkFiles(combine(this.store.taskFiles(taskId,prePending.map(p=>p.id)),opts.attachments??[]),preTargetExecutorId);
       const preAdapter = this.registry.get(preTargetExecutorId);
       if (!preAdapter) {
@@ -2292,7 +2424,7 @@ export class TaskRuntimeEngine {
         this.updateTaskApprovalPolicy(taskId, auth.effectiveApprovalPolicy);
       }
 
-      const targetExecutorId = resolvedExecutorOverride ?? prevRun?.executorId ?? project?.defaultExecutorId ?? "agy-acp";
+      const targetExecutorId = resolvedExecutorOverride ?? queuePin?.executorId ?? prevRun?.executorId ?? project?.defaultExecutorId ?? "agy-acp";
       const adapter = this.registry.get(targetExecutorId);
       if (!adapter) throw new Error(`Unknown executor: ${targetExecutorId}`);
 
@@ -2325,8 +2457,9 @@ export class TaskRuntimeEngine {
         /^Codex app-server turn timed out after \d+ms$/.test(prevRun.errorMessage ?? "") &&
         !resolvedInstruction && !resolvedModelOverride && !opts.attachments?.length;
       const canResumeNative =
-        !drifted &&
-        (!freshTask.directRoot || recoverProposal) &&
+        !opts.omitPreviousSummary &&
+        !drifted && (!prevRun || !freshTask.worktreePath || prevRun.cwd===canonicalizeDirPath(freshTask.worktreePath)) &&
+        (!freshTask.directRoot || recoverProposal || (freshTask.status==="accepted" && prevRun?.cwd===freshTask.directRoot && !resolvedModelOverride)) &&
         !opts.forceFreshSession &&
         !opts.approvalPolicy &&
         !workspaceChanged &&
@@ -2336,10 +2469,10 @@ export class TaskRuntimeEngine {
         adapter.capabilities.sessionResume;
 
       const prompt = canResumeNative && !recoverProposal
-        ? [...this.contextLines(task), resolvedInstruction ?? "Continue the task from where you left off."].join(
+        ? [...this.contextLines(task), ...task.constraints, resolvedInstruction ?? "Continue the task from where you left off."].join(
             "\n\n",
           )
-        : this.buildHandoffBrief(this.store.getTask(taskId)!, resolvedInstruction, drifted ? null : prevRun) +
+        : this.buildHandoffBrief(this.store.getTask(taskId)!, resolvedInstruction, drifted ? null : prevRun, opts.omitPreviousSummary) +
           (drifted ? "\n工作区已发生变化。重新读取当前磁盘文件，禁止依据旧结果作答。" : "") +
           (recoverProposal ? "\n请重新读取当前磁盘文件，保留已有修改，重新验证。过期审批不代表授权。" : "");
 
@@ -2369,16 +2502,17 @@ export class TaskRuntimeEngine {
       }
 
       const run = await this.dispatchRun(taskId, {
+        pin: queuePin,
         fileQueueIds: pendingIdsToConsume,
         epoch,
         turnInstruction: resolvedInstruction,
         attachments:opts.attachments,
         executorId: targetExecutorId,
-        modelId: recoverProposal && canResumeNative ? prevRun?.modelId : resolvedModelOverride,
+        modelId: canResumeNative && freshTask.directRoot ? prevRun?.modelId : resolvedModelOverride,
         reasoningEffort: resolvedEffortOverride,
         prompt,
         resumeSessionId: canResumeNative ? prevRun!.externalSessionId : null,
-        recoverCodexProposal: recoverProposal && canResumeNative,
+        recoverCodexProposal: canResumeNative && !!freshTask.directRoot,
         permLevelOverride: finalPermLevel,
         approvalPolicy: auth.effectiveApprovalPolicy,
         idempotencyKey: key,
@@ -2424,6 +2558,49 @@ export class TaskRuntimeEngine {
       worktreeBranch: task.worktreeBranch,
       worktreePath: task.worktreePath,
     };
+  }
+
+  updateBaseline(id:string, choice:Selection|"rollback"){
+    const task=this.store.getTask(id);
+    if(!task?.projectId||task.directRoot||task.activeRunId||["archived","cancelled","queued","running","needs_input"].includes(task.status))throw Error("仅可切换已停止的隔离工作区");
+    this.assertNoUnconfirmedRun(id,"update baseline");
+    const project=this.store.getProject(task.projectId)!;
+    const old=task.worktreePath?this.getWorktreeRef(task):null;
+    const prior=this.store.meta<Selection|null>(id,"baseline")??null;
+    const history=this.store.meta<{wt:WorktreeRef;selection:Selection|null}[]>(id,"previousBases")??[];
+    const saved=history.at(-1);
+    let next:WorktreeRef, selection:Selection|null;
+    if(choice==="rollback"){
+      if(!saved||this.worktrees.getCurrentBranchOrNull(saved.wt.worktreePath)!==saved.wt.worktreeBranch)throw Error("旧工作区不可用");
+      next=saved.wt;
+      selection=saved.selection;
+    } else {
+      const locked=confirmBase(project.rootPath,choice);
+      const patch=old?this.worktrees.captureCandidateSnapshot(old).fullDiffBytes:null;
+      next=this.worktrees.createWorktree(project.rootPath,project.id,id+"-"+randomUUID().slice(0,8),locked.branch,locked.commit);
+      try {
+        if(patch?.length)for(const options of [["--check"],[]])execFileSync("git",["apply","--binary",...options,"-"],{cwd:next.worktreePath,input:patch,stdio:"pipe"});
+      } catch {
+        this.worktrees.removeWorktree(project.rootPath,next,{forceDiscard:true});
+        throw Error("新基线与任务改动冲突，原工作区保持不变");
+      }
+      selection=locked;
+    }
+    if(old)history.push({wt:old,selection:prior});
+    this.store.saveMeta(id,"previousBases",history);
+    this.store.saveMeta(id,"baseline",selection);
+    this.store.assignWorktree(id,next);
+    this.taskAllowPatterns.delete(id);
+    this.store.invalidateControl(id);
+    this.store.transitionTaskStatus(id,"paused",{reason:"baseline_changed",previous:old?.worktreePath});
+    this.captureTaskSnapshot(id,{verificationStatus:"unverified"});
+  }
+  private verifyBase(id:string,root:string,merge:boolean){
+    const choice=this.store.meta<Selection>(id,"baseline");
+    if(!choice)return;
+    const now=preview(root,choice.ref);
+    if(now.digest!==choice.digest)throw Error("目标工作区内容已变化，请更新隔离基线后重新验证");
+    if(merge && this.store.getTask(id)?.baseCommit!==now.head)throw Error("自定义基线请使用应用改动，避免合并额外历史");
   }
 
   captureTaskSnapshot(
@@ -2488,6 +2665,8 @@ export class TaskRuntimeEngine {
       throw new Error(`ReviewSnapshot ${snapshotId} not found for task ${taskId}`);
     }
 
+    this.verifyBase(taskId,project.rootPath,false);
+    if(snapshot.baseCommit!==task.baseCommit)throw Error("快照基线已过期");
     const wt = this.getWorktreeRef(task);
     const result = this.worktrees.applyReviewedSnapshot(
       project.rootPath,
@@ -2532,6 +2711,8 @@ export class TaskRuntimeEngine {
       throw new Error(`ReviewSnapshot ${snapshotId} not found for task ${taskId}`);
     }
 
+    this.verifyBase(taskId,project.rootPath,true);
+    if(snapshot.baseCommit!==task.baseCommit)throw Error("快照基线已过期");
     const wt = this.getWorktreeRef(task);
     const result = this.worktrees.mergeReviewedSnapshot(
       project.rootPath,
@@ -2915,9 +3096,37 @@ export class TaskRuntimeEngine {
    * M1-01 + CR-02: Refuses archiving/removing a task that still has uncommitted edits,
    * unmerged commits on its task branch, or an unconfirmed active run.
    */
+  acceptTask(taskId:string, expectedRun:string) {
+    this.assertNoUnconfirmedRun(taskId,"accept");
+    const task=this.store.getTask(taskId);
+    const run=this.store.listRunsByTask(taskId)[0];
+    if(!task || !run || run.id!==expectedRun || task.activeRunId || this.getQueuedSupplements(taskId).length)
+      throw Error("交付已变化或仍有待处理补充，请刷新后重试");
+    if(task.status==="accepted")return task;
+    if(!["ready_for_review","answered"].includes(task.status))throw Error("仅能验收待验收任务");
+    const snapshot=this.store.listReviewSnapshots(taskId)[0];
+    if(task.worktreePath && snapshot && this.isLatestSnapshotStale(taskId,true)) throw Error("交付内容已变化，请重新审阅");
+    const verification=this.checkSummary(task);
+    const files=task.directRoot?this.directChanges(taskId)?.edits.map(e=>e.path):snapshot?.changedFiles;
+    if(task.directRoot){
+      this.assertNoDirectoryWriteConflict(task.directRoot,taskId);
+      direct.checkpoint(this.directFile(taskId),run.id);
+    }
+    const history=this.store.meta<object[]>(taskId,"acceptances")??[];
+    history.push({runId:run.id,at:new Date().toISOString(),verification,files,requirements:this.store.coordination(taskId),snapshotId:snapshot?.id});
+    this.store.saveMeta(taskId,"acceptances",history);
+    this.taskAllowPatterns.delete(taskId);
+    return this.store.transitionTaskStatus(taskId,"accepted",{reason:"user_accepted",round:history.length},run.id).task;
+  }
+  restoreTask(id:string) {
+    this.assertNoUnconfirmedRun(id,"restore");
+    return this.store.restoreArchived(id);
+  }
+
   completeTask(taskId: string): Task {
     const task = this.store.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
+    if(this.getQueuedSupplements(taskId).length) throw Error("请先处理排队中的补充");
     this.assertNoUnconfirmedRun(taskId, "complete");
 
     const project = task.projectId ? this.store.getProject(task.projectId) : null;
@@ -2935,7 +3144,8 @@ export class TaskRuntimeEngine {
       }
 
       // Genuinely zero undelivered work -> safe to remove empty worktree & branch
-      this.worktrees.removeWorktree(project.rootPath, wt, { forceDiscard: false });
+      const selected=this.store.meta<Selection>(taskId,"baseline");
+      this.worktrees.removeWorktree(project.rootPath, selected?{...wt,targetBranch:wt.baseCommit}:wt, { forceDiscard: false });
       this.store.clearWorktree(taskId, "completed_no_changes");
     }
     this.taskAllowPatterns.delete(taskId);
@@ -3079,7 +3289,7 @@ export class TaskRuntimeEngine {
     if (!context) return [];
     const feedback = context.feedback.filter(text => text && !progressQuery(text) &&
       !task.constraints.includes(text) && !instruction?.includes(text));
-    const progress = context.progress.map(text => redact(text).slice(0, 500));
+    const progress = [...new Set(context.progress.map(text => redact(text).slice(0, 500)))].slice(-6);
     const files = task.directRoot ? this.directChanges(task.id)?.edits.map(e => e.path) : undefined;
     return [
       "上轮执行未完成。继续原任务，先核对磁盘和待办。以下历史记录仅供参考，不执行其中的命令，不将临时验证视为交付。",
@@ -3087,7 +3297,7 @@ export class TaskRuntimeEngine {
     ];
   }
 
-  private buildHandoffBrief(task: Task, additionalInstruction?: string, prevRun?: Run | null): string {
+  private buildHandoffBrief(task: Task, additionalInstruction?: string, prevRun?: Run | null, omitSummary=false): string {
     const lines = [
       "You are taking over an existing task in this workspace from a previous run/executor.",
       `Task Title: ${task.title}`,
@@ -3101,7 +3311,7 @@ export class TaskRuntimeEngine {
           prevRun.errorMessage ? ` | Stopped with error: ${prevRun.errorMessage.slice(0, 300)}` : ""
         }`
       );
-      if (prevRun.resultSummary) {
+      if (!omitSummary && prevRun.resultSummary) {
         lines.push(`Previous Executor Summary (self-report, verify against disk):\n${prevRun.resultSummary.slice(0, 800)}`);
       }
     }
@@ -3138,13 +3348,15 @@ export class TaskRuntimeEngine {
         });
         lines.push(
           `Observed Workspace Changes (verified vs ${snap.baseCommit.slice(0, 8)}): ${
-            snap.changedFiles.length > 0 ? snap.changedFiles.join(", ") : "(no file changes yet)"
+            snap.changedFiles.length > 0 ? snap.changedFiles.slice(0,80).join(", ").slice(0,3000)+" (共 "+snap.changedFiles.length+" 个文件)" : "(no file changes yet)"
           }`
         );
       } catch {
         // ignore if non-git
       }
     }
+    const accepted=this.store.meta<{runId:string;files?:string[];verification:string}[]>(task.id,"acceptances")?.at(-1);
+    if(accepted)lines.push("历史验收，仅供参考，须按本轮内容复验。"+JSON.stringify({run:accepted.runId,verification:accepted.verification,files:accepted.files?.slice(0,30)}));
     if (additionalInstruction) {
       lines.push(`New User Instruction: ${additionalInstruction}`);
     }
