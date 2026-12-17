@@ -1,3 +1,4 @@
+import { preferences } from "../lib/preferences.ts";
 import { useEffect, useMemo, useState } from "react";
 import type { Project } from "@personal-agent/shared";
 import {
@@ -104,9 +105,9 @@ export function DiffPanel({
   onResetWidth,
 }: DiffPanelProps) {
   const [viewMode, setViewMode] = useState<DiffViewMode>(() =>
-    localStorage.getItem(STORAGE_DIFF_VIEW) === "split" ? "split" : "unified"
+    preferences.getItem(STORAGE_DIFF_VIEW) === "split" ? "split" : "unified"
   );
-  const [wrapLines, setWrapLines] = useState<boolean>(() => localStorage.getItem(STORAGE_DIFF_WRAP) === "1");
+  const [wrapLines, setWrapLines] = useState<boolean>(() => preferences.getItem(STORAGE_DIFF_WRAP) === "1");
   const [fileQuery, setFileQuery] = useState("");
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -121,11 +122,11 @@ export function DiffPanel({
   const [confirmAction, setConfirmAction] = useState<"apply" | "merge" | "undo_direct" | null>(null);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_DIFF_VIEW, viewMode);
+    preferences.setItem(STORAGE_DIFF_VIEW, viewMode);
   }, [viewMode]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_DIFF_WRAP, wrapLines ? "1" : "0");
+    preferences.setItem(STORAGE_DIFF_WRAP, wrapLines ? "1" : "0");
   }, [wrapLines]);
 
   const hasTaskContext = Boolean(taskDetail);

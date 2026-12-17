@@ -11,7 +11,7 @@ import {execFileSync} from "node:child_process";
 import * as direct from "./direct.ts";
 import {protectedCheck} from "../router/evidence.ts";
 import {preflight} from "./quality.ts";
-import {manifest,checkout,executeCheck,redact,collectScreenshots} from "./verification.ts";
+import {manifest,checkout,executeCheck,redact,collectScreenshots,checkObservations} from "./verification.ts";
 import { lstatSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import {
@@ -2946,6 +2946,19 @@ export class TaskRuntimeEngine {
     return result;
   }
 
+  hasRestartCheck(task: Task) {
+    if (!task.worktreePath || task.directRoot || task.status !== "ready_for_review") return false;
+    try {
+      const path = join(task.worktreePath, "package.json");
+      const stat = lstatSync(path);
+      if (!stat.isFile() || stat.size > 1024 * 1024) return false;
+      const scripts = JSON.parse(readFileSync(path, "utf8")).scripts;
+      return !!scripts && typeof scripts["test:restart"] === "string";
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * M1-04 (T08 Honest Verification):
    * - Writes FULL untrimmed log to verification_log artifact.
@@ -3275,7 +3288,7 @@ export class TaskRuntimeEngine {
       // commands keep their existing worktree semantics, including mutation detection.
       let copy: ReturnType<typeof checkout> | null = null;
       try {
-        if (source && (!opts.command || opts.automatic)) copy = checkout(source);
+        if (source && (!opts.command || opts.automatic || command === "npm run test:restart")) copy = checkout(source);
       } catch (err) {
         const reason = "准备验证目录失败 · " + redact(String(err));
         const log = writeArtifactAtomic(join(this.artifactsDir, taskId, randomUUID() + ".log"),
@@ -3395,7 +3408,7 @@ export class TaskRuntimeEngine {
         eventType: "verification",
         payload: {
           ...evidence,
-          observations: redact(combinedOutput.split("\n").filter(x=>/^(PASS |FAIL |✔ |✖ |ok |not ok |\{"label":)/.test(x)).slice(-12).join("\n")).slice(0,1200),
+          ...checkObservations(combinedOutput, !!copy),
           status: verificationStatus,
           endedAt: new Date().toISOString(),
           outcome: verificationStatus === "verified_pass" ? "passed" :

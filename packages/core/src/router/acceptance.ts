@@ -29,7 +29,11 @@ const assessment = z.object({
       item: z.number().int().positive(),
       result: z.enum(["有依据", "缺证据", "不符合", "人工判断"]),
       seq: z.number().int().positive().optional(),
-      path: z.string().min(1).optional(),
+      path: z
+        .string()
+        .optional()
+        .transform((value) => (value?.trim() ? value : undefined)),
+      observation: z.string().optional(),
       reason: z.string().min(1),
     }),
   ),
@@ -145,7 +149,7 @@ export async function shadowReview(runtime: TaskRuntimeEngine, id: string, consu
   const review = assessment.parse(
     await consult(
       boundary +
-        '独立复核需求、变更清单与当前检查。有依据必须引用对应的 changes.path 与 runs.seq，行为需 observations 支持。按从 1 开始的 item 序号逐项回答。缺少截图、无有效检查或只有文件名时不得声称对应行为通过。新增偏好单列。格式 {"findings":[{"item":1,"seq":123,"path":"相关文件","result":"有依据|缺证据|不符合|人工判断","reason":"依据"}],"suggestions":[]}',
+        '独立复核需求、变更清单与当前检查。有依据必须引用对应的 changes.path 与 runs.seq，行为需 observations 或 cases 支持。cases 是当前快照实际运行的断言，PASS 表示该标签描述的行为验证通过，FAIL 表示未通过。若该次有 cases，必须在 observation 逐字引用同一 seq 中相关 PASS 后的标签（不含 PASS 前缀）。可用明确的行为断言支持截断片段对应的行为，不得推断未测行为。按从 1 开始的 item 序号逐项回答。缺少截图、无有效检查或只有文件名时不得声称对应行为通过。没有对应文件或检查时省略 path 或 seq。新增偏好单列。格式 {"findings":[{"item":1,"seq":123,"path":"相关文件","observation":"对应的断言标签，无则省略","result":"有依据|缺证据|不符合|人工判断","reason":"依据"}],"suggestions":[]}',
       serialize(data),
       signal,
     ),

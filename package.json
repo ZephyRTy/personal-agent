@@ -14,7 +14,7 @@
     "typecheck": "tsc -b packages/shared packages/core && npm --workspace @personal-agent/desktop run typecheck",
     "test:shared": "npm --workspace @personal-agent/shared run test",
     "test:core": "npm --workspace @personal-agent/core run test",
-    "test": "npm run test:shared && npm run test:core",
+    "test": "npm run test:shared && npm run test:core && npm --workspace @personal-agent/desktop run test --if-present",
     "dev:core": "npm --workspace @personal-agent/core run dev",
     "dev:desktop": "npm --workspace @personal-agent/desktop run dev:electron",
     "dev:candidate": "node scripts/launch-candidate.mjs",
@@ -23,6 +23,7 @@
     "test:ui": "npm run acceptance -- --settings",
     "acceptance:live": "npm run acceptance -- --live",
     "acceptance:all": "node docs/audit/m2-batch.mjs --acceptance",
+    "test:restart": "npm run build:desktop && node evals/delivery/restart.mjs",
     "test:delivery": "npm run build:desktop && node evals/delivery/run.mjs && node evals/delivery/run.mjs panel"
   },
   "devDependencies": {

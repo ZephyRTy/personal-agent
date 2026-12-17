@@ -25,6 +25,18 @@ export function QualityPanel({
     setBusy(true);
     setMessage("");
     try {
+      if (kind === "restart") {
+        const check = await client.verifyTask(task.id, "npm run test:restart");
+        setMessage(
+          check.verificationStatus === "verified_pass"
+            ? "重启回放通过，可重新发起独立复核"
+            : check.verificationStatus === "failed"
+              ? "重启回放失败，请查看检查日志"
+              : "重启回放未验证，请检查环境",
+        );
+        await refresh();
+        return;
+      }
       const result = await client.quality(task.id, { kind, ...params });
       if (kind === "tag" || kind === "batch") setBatch(result.items ? (result as BatchReport) : undefined);
       if (kind === "manual" || kind === "plan") setExtra("");
@@ -104,13 +116,22 @@ export function QualityPanel({
             <button className="btn" onClick={() => run("plan", { extra })}>
               生成验收计划（调用主脑）
             </button>
+            {detail.hasRestartCheck && (
+              <>
+                <button className="btn" onClick={() => run("restart")}>
+                  运行重启回放
+                </button>
+                <small>在临时副本运行项目的 npm run test:restart，使用本机权限，仅对可信项目执行。</small>
+              </>
+            )}
             {evidence && (
               <details>
                 <summary>复核证据 · {evidence.checks}</summary>
                 {evidence.runs.map((r) => (
                   <div key={r.seq}>
                     #{r.seq} {r.command} · {r.status}
-                    <pre>{r.observations}</pre>
+                    {r.cases?.length ? <pre>{r.cases.join("\n")}</pre> : null}
+                    {r.observations && <pre>{r.observations}</pre>}
                   </div>
                 ))}
                 {evidence.changes.map((c) => (

@@ -1,3 +1,4 @@
+import type { AssistantCommand, AssistantSubmission } from "../lib/assistant-recovery.ts";
 import { dispatchParts, partSeparator, runOptionFields, snapshotOptions } from "../lib/run-options.ts";
 import {BasePicker} from "./BasePicker.tsx";
 import type {HarnessApiClient} from "../lib/client.ts";
@@ -6,7 +7,7 @@ import {FileStrip,useFiles} from "./Attachments.tsx";
 import { useEffect, useRef, useState } from "react";
 import { ContextPreview } from "./ContextPreview.tsx";
 import { approvalForDelivery } from "@personal-agent/shared";
-import type { SubmitCommandInput, RunOptions, ApprovalPolicy, CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
+import type { RunOptions, ApprovalPolicy, CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
 import {
   ArrowDown,
   ArrowUp,
@@ -33,15 +34,6 @@ import { ConfirmDialog } from "./AppDialog.tsx";
 import { MarkdownContent } from "./MarkdownContent.tsx";
 import { ModelPickerPopover, type BrainProviderPref } from "./ModelPickerPopover.tsx";
 import { SubtaskReceiptCard } from "./SubtaskReceiptCard.tsx";
-
-type AssistantCommand = Omit<SubmitCommandInput, "idempotencyKey" | "source" | "scopeLabel">;
-
-export type AssistantSubmission = AssistantCommand & {
-  scopeLabel: string;
-  resolvedEntryId?: string;
-  previewKey?: string;
-  remainingDraft?: string;
-};
 
 export interface GlobalFeedEntry {
   fileNames?:string[];
@@ -223,11 +215,11 @@ export function GlobalAssistantView({
           onRunOverrides(options);
           return;
         }
-        const sent = await onSubmitAssistant({ ...payload, ...part, remainingDraft });
-        if (!sent) {
-          onRunOverrides(options);
-          return;
-        }
+        const sent = await onSubmitAssistant({
+          ...payload, ...part, remainingDraft,
+          composerOverrides: canSplit && split ? undefined : runOverrides,
+        });
+        if (!sent) return;
       }
       onRunOverrides({});
       setSplit(false);

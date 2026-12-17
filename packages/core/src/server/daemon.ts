@@ -615,6 +615,7 @@ export class CoreDaemonServer {
           plan:this.runtime.store.meta<Plan>(task.id,"qaPlan"),
           requirementVersion:this.runtime.store.coordination(task.id).requirements,
           repair:publicRepair(this.runtime.store.meta(task.id,"repair")),
+          hasRestartCheck: this.runtime.hasRestartCheck(task),
           independentReview: currentReview(this.runtime, task.id),
           runs: this.runtime.dialogueRuns(task.id),
           idlePrompt: this.runtime.getIdlePrompt(task.id),

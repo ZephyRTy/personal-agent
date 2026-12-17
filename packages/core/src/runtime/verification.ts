@@ -77,6 +77,24 @@ export function redact(s: string) {
     .replace(/\bsk-[a-zA-Z0-9_-]{12,}/g, "***");
 }
 
+// Keep behavior labels separate from arbitrary log text. Never send assertion values or request IDs.
+export function checkObservations(output: string, fromSnapshot: boolean) {
+  const lines = output.split("\n");
+  const cases = new Set<string>();
+  let caseFailure = false;
+  for (const line of lines) {
+    const match = /^(?:# )?CHECK (PASS|FAIL) ([a-z][a-z0-9_.-]{0,79})$/.exec(line.trim());
+    if (match?.[1] === "FAIL") caseFailure = true;
+    if (match && cases.size < 80 && redact(match[2]) === match[2]) cases.add(match[1] + " " + match[2]);
+  }
+  const summary = lines.filter((x) => /^(PASS |FAIL |✔ |✖ |ok |not ok |\{"label":)/.test(x));
+  return {
+    observations: redact(summary.slice(-12).join("\n")).slice(0, 1200),
+    cases: fromSnapshot ? [...cases] : [],
+    caseFailure: fromSnapshot && caseFailure,
+  };
+}
+
 export async function executeCheck(
   cwd: string,
   command: string,
@@ -124,8 +142,11 @@ export async function executeCheck(
         !stop.confirmed ||
         exitCode < 0 ||
         [126, 127].includes(exitCode) ||
-        (exitCode !== 0 && !/ERR_ASSERTION|AssertionError|error TS[0-9]+:/i.test(output) &&
-          /Cannot find module|command not found|ENOENT|Cannot find package|listen EPERM|listen EACCES|Missing built desktop bundle|Missing script:|ERR_MODULE_NOT_FOUND/i.test(output)),
+        (exitCode !== 0 &&
+          !/ERR_ASSERTION|AssertionError|error TS[0-9]+:/i.test(output) &&
+          /Cannot find module|command not found|ENOENT|Cannot find package|listen EPERM|listen EACCES|Missing built desktop bundle|Missing script:|ERR_MODULE_NOT_FOUND/i.test(
+            output,
+          )),
     };
   } catch (err) {
     terminate();

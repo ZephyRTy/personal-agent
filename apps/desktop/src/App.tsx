@@ -1,3 +1,5 @@
+import { createAssistantRecovery, type AssistantSubmission } from "./lib/assistant-recovery.ts";
+import { preferences } from "./lib/preferences.ts";
 import { mergeCodexMessages } from "./lib/codex-messages.ts";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
@@ -21,7 +23,7 @@ import {
 } from "./components/ConfirmDestructiveDialog.tsx";
 import { DiffPanel, type DiffSourceMode } from "./components/DiffPanel.tsx";
 import { readRunDefaults, writeRunDefault } from "./lib/run-options.ts";
-import { GlobalAssistantView, type AssistantSubmission, type GlobalFeedEntry } from "./components/GlobalAssistantView.tsx";
+import { GlobalAssistantView, type GlobalFeedEntry } from "./components/GlobalAssistantView.tsx";
 import { KanbanBoardView } from "./components/KanbanBoardView.tsx";
 import { SettingsSheet, type ThemePreference } from "./components/SettingsSheet.tsx";
 import { Sidebar, type AppView } from "./components/Sidebar.tsx";
@@ -41,7 +43,7 @@ const MAX_RIGHT_PANEL_WIDTH = 1080;
 
 function loadLastTaskMap(): Record<string, string> {
   try {
-    const raw = localStorage.getItem(STORAGE_LAST_TASK_MAP);
+    const raw = preferences.getItem(STORAGE_LAST_TASK_MAP);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? parsed : {};
@@ -55,8 +57,8 @@ async function resolveConnection(): Promise<DaemonConnection> {
     return window.harnessDesktop.getConnection();
   }
   const params = new URLSearchParams(window.location.search);
-  const baseUrl = params.get("baseUrl") ?? localStorage.getItem("harness.baseUrl") ?? "http://127.0.0.1:4789";
-  const authToken = params.get("token") ?? localStorage.getItem("harness.token") ?? "";
+  const baseUrl = params.get("baseUrl") ?? preferences.getItem("harness.baseUrl") ?? "http://127.0.0.1:4789";
+  const authToken = params.get("token") ?? preferences.getItem("harness.token") ?? "";
   return {
     baseUrl,
     wsUrl: baseUrl.replace(/^http/, "ws") + "/ws",
@@ -76,7 +78,7 @@ export function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
 
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
-    return localStorage.getItem(STORAGE_ACTIVE_PROJECT) || null;
+    return preferences.getItem(STORAGE_ACTIVE_PROJECT) || null;
   });
   const [lastTaskByProject, setLastTaskByProject] = useState<Record<string, string>>(loadLastTaskMap);
   const [assistantScope, setAssistantScope] = useState<"project" | "all">("project");
@@ -107,20 +109,20 @@ export function App() {
   const [livePlanByTask, setLivePlanByTask] = useState<Record<string, TaskPlanStep[]>>({});
   const [draftByTask, setDraftByTask] = useState<Record<string, string>>({});
 
-  const [runDefaults, setRunDefaults] = useState(() => readRunDefaults(localStorage));
+  const [runDefaults, setRunDefaults] = useState(() => readRunDefaults(preferences));
   const [runOverrides, setRunOverrides] = useState<Record<string, Partial<RunOptions>>>({});
   const [theme, setTheme] = useState<ThemePreference>(() => {
-    const saved = localStorage.getItem("harness.theme") as ThemePreference | null;
+    const saved = preferences.getItem("harness.theme") as ThemePreference | null;
     return saved ?? "light";
   });
   const [defaultIde, setDefaultIde] = useState<"cursor" | "vscode" | "antigravity" | "zed" | "finder">(() => {
-    return (localStorage.getItem("harness.ide") as any) ?? "cursor";
+    return (preferences.getItem("harness.ide") as any) ?? "cursor";
   });
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    return localStorage.getItem(STORAGE_SIDEBAR_COLLAPSED) === "1";
+    return preferences.getItem(STORAGE_SIDEBAR_COLLAPSED) === "1";
   });
   const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
-    const saved = Number(localStorage.getItem(STORAGE_RIGHT_PANEL_WIDTH));
+    const saved = Number(preferences.getItem(STORAGE_RIGHT_PANEL_WIDTH));
     if (Number.isFinite(saved) && saved >= MIN_RIGHT_PANEL_WIDTH && saved <= MAX_RIGHT_PANEL_WIDTH) {
       return saved;
     }
@@ -143,19 +145,15 @@ export function App() {
   useEffect(() => {
     activeProjectIdRef.current = activeProjectId;
     if (activeProjectId) {
-      localStorage.setItem(STORAGE_ACTIVE_PROJECT, activeProjectId);
+      preferences.setItem(STORAGE_ACTIVE_PROJECT, activeProjectId);
     } else {
-      localStorage.removeItem(STORAGE_ACTIVE_PROJECT);
+      preferences.removeItem(STORAGE_ACTIVE_PROJECT);
     }
   }, [activeProjectId]);
 
   useEffect(() => {
     lastTaskByProjectRef.current = lastTaskByProject;
-    try {
-      localStorage.setItem(STORAGE_LAST_TASK_MAP, JSON.stringify(lastTaskByProject));
-    } catch {
-      // ignore storage quota errors
-    }
+    preferences.setItem(STORAGE_LAST_TASK_MAP, JSON.stringify(lastTaskByProject));
   }, [lastTaskByProject]);
 
   useEffect(() => {
@@ -168,7 +166,7 @@ export function App() {
 
   // Sync light/dark theme preference cleanly onto :root
   useEffect(() => {
-    localStorage.setItem("harness.theme", theme);
+    preferences.setItem("harness.theme", theme);
     const apply = () => {
       const dark =
         theme === "dark" ||
@@ -185,15 +183,15 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    localStorage.setItem("harness.ide", defaultIde);
+    preferences.setItem("harness.ide", defaultIde);
   }, [defaultIde]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_SIDEBAR_COLLAPSED, sidebarCollapsed ? "1" : "0");
+    preferences.setItem(STORAGE_SIDEBAR_COLLAPSED, sidebarCollapsed ? "1" : "0");
   }, [sidebarCollapsed]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_RIGHT_PANEL_WIDTH, String(Math.round(rightPanelWidth)));
+    preferences.setItem(STORAGE_RIGHT_PANEL_WIDTH, String(Math.round(rightPanelWidth)));
   }, [rightPanelWidth]);
 
   // Global keyboard shortcuts (⌘K command palette, ⌘\ sidebar, ⌘. changes panel, ⌘1/2/3 views)
@@ -549,15 +547,18 @@ export function App() {
     };
   }, [client, effectiveAssistantProjectId]);
 
-  // A lost response can leave a committed command behind. Keep its key with
-  // the failed composer request even when navigating between project scopes.
+  const [recovery] = useState(() => createAssistantRecovery());
+  useEffect(() => { void recovery.prune(); }, [recovery]);
+
+  // Batches and non-plain composer requests keep their session-only retry path.
   const failedDrafts = useRef(new Map<string, { key: string; signature: string }>());
   const handleClearAssistantFeed = useCallback(async () => {
     if (!client) return;
     await client.clearAssistantMessages(effectiveAssistantProjectId);
+    await recovery.clear(effectiveAssistantProjectId);
     failedDrafts.current.delete(effectiveAssistantProjectId ?? "__all__");
     setAssistantFeed([]);
-  }, [client, effectiveAssistantProjectId]);
+  }, [client, effectiveAssistantProjectId, recovery]);
 
   const openDestructiveConfirm = useCallback(
     async (mode: "delete" | "discard", taskId: string) => {
@@ -629,21 +630,15 @@ export function App() {
   const handleSubmitAssistant = useCallback(
     async (payload: AssistantSubmission) => {
       if (!client) return false;
-      const runOptions = payload.runOptions ?? runDefaults;
-      const { scopeLabel, resolvedEntryId, previewKey, remainingDraft, text, attachments, ...meta } = payload;
-      const requestMeta = { ...meta, runOptions };
+      const { scopeLabel, resolvedEntryId, previewKey, remainingDraft, text, attachments } = payload;
       const scopeDraftKey = payload.projectId ?? "__all__";
-      const failed = failedDrafts.current.get(scopeDraftKey);
-      // Only composer sends include remainingDraft. The unsent tail of a batch
-      // may change without changing the identity of its first pending item.
-      const signature = remainingDraft === undefined ? undefined
-        : JSON.stringify({ text, attachments, ...requestMeta });
-      const retryKey = previewKey ?? (failed && signature === failed.signature ? failed.key : undefined);
-      const idempotencyKey = retryKey ?? `assistant_${crypto.randomUUID()}`;
+      const { key: idempotencyKey, runOptions, signature, meta, acknowledgeOnSuccess } =
+        await recovery.prepare(payload, runDefaults, failedDrafts.current.get(scopeDraftKey));
+      const requestMeta = { ...meta, runOptions };
 
       // U01: Mark resolved disambiguation card immediately to prevent duplicate submissions
       setAssistantFeed((prev) => {
-        if (retryKey && prev.some(item => item.id === retryKey)) return prev.map(item => item.id === retryKey
+        if (prev.some(item => item.id === idempotencyKey)) return prev.map(item => item.id === idempotencyKey
           ? { ...item, requestMeta, status: "pending", result: undefined, error: undefined } : item);
         const next = resolvedEntryId
           ? prev.map((item) => (item.id === resolvedEntryId ? { ...item, disambiguationResolved: true } : item))
@@ -668,6 +663,7 @@ export function App() {
           scopeLabel,
           text, attachments, ...requestMeta,
         });
+        if (acknowledgeOnSuccess) await recovery.acknowledge(idempotencyKey);
         setAssistantFeed((prev) =>
           prev.map((item) => (item.id === idempotencyKey ? { ...item, status: "done", result } : item))
         );
@@ -685,13 +681,13 @@ export function App() {
         // U07: Restore draft if composer is currently empty so failed input can be edited & retried easily
         if (!resolvedEntryId) {
           if (signature) failedDrafts.current.set(scopeDraftKey, { key: idempotencyKey, signature });
-          if (previewKey) setRunOverrides(prev => ({ ...prev, [scopeDraftKey]: runOptions }));
+          if (previewKey || remainingDraft !== undefined) setRunOverrides(prev => ({ ...prev, [scopeDraftKey]: runOptions }));
           setAssistantDraftByScope((prev) => (prev[scopeDraftKey] ? prev : { ...prev, [scopeDraftKey]: remainingDraft ?? payload.text }));
         }
         return false;
       }
     },
-    [client, refreshAll, runDefaults]
+    [client, refreshAll, runDefaults, recovery]
   );
 
   const handleResolveApproval = useCallback(
@@ -932,7 +928,7 @@ export function App() {
           <SettingsSheet
             runDefaults={runDefaults}
             onChangeRunDefault={(key, enabled) => {
-              writeRunDefault(localStorage, key, enabled);
+              writeRunDefault(preferences, key, enabled);
               setRunDefaults(prev => ({ ...prev, [key]: enabled }));
             }}
             client={client}

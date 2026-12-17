@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { CommandRouter, ExecutorRegistry, HarnessStore, TaskRuntimeEngine } from "../src/index.ts";
 import { AgyAcpAdapter } from "../src/executors/agy-acp.ts";
 import { checkPaths, batchReport } from "../src/runtime/quality.ts";
+import { checkObservations } from "../src/runtime/verification.ts";
 import { makePlan, shadowReview, currentReview } from "../src/router/acceptance.ts";
 import { explicitDispatchRequest } from "../src/router/command-router.ts";
 
@@ -42,10 +43,14 @@ async function fixture(t: test.TestContext, mode: string) {
   mkdirSync(root);
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
   git("init", "-q", "-b", "main");
-  writeFileSync(join(root, "package.json"), JSON.stringify({ scripts: { test: "node check.test.cjs" } }));
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ scripts: { test: "node check.test.cjs", "test:restart": "node check.test.cjs restart" } }),
+  );
   writeFileSync(
     join(root, "check.test.cjs"),
-    "require('node:assert').equal(require('node:fs').readFileSync('result','utf8'),'ok');console.log('PASS result verified')",
+    "if(process.argv[2]==='restart'){const text=require('node:fs').readFileSync('result','utf8'); require('node:assert').equal(text.length,1200);console.log('CHECK PASS lost.retry');console.log('CHECK PASS invalid value');process.exit(0)}" +
+      "require('node:assert').equal(require('node:fs').readFileSync('result','utf8'),'ok');console.log('PASS result verified')",
   );
   git("add", ".");
   git("-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base");
@@ -146,6 +151,14 @@ test("QA-02/03 independent planning, missing proof, stale evidence and batch rep
     return { findings: [{ item: 1, reason: "ok", result: "有依据" }], suggestions: [] };
   });
   assert.equal(result.review.findings[0].result, "缺证据");
+  for (const path of ["", "   "]) {
+    const blank = await shadowReview(rt, id, async () => ({
+      findings: [{ item: 1, reason: "缺失文件引用", result: "有依据", path }],
+      suggestions: [],
+    }));
+    assert.equal(blank.review.findings[0].path, undefined);
+    assert.equal(blank.review.findings[0].result, "缺证据");
+  }
   assert.equal(currentReview(rt, id)?.stale, false);
   writeFileSync(join(store.getTask(id)!.worktreePath!, "result"), "changed");
   assert.equal(currentReview(rt, id)?.stale, true);
@@ -253,4 +266,54 @@ test("BOOT-06/07 missing target stops before model, manual recheck does not rest
   assert.equal(preflight(store, task.id, "手动复查").ok, true);
   assert.equal(store.getTask(task.id)?.status, "failed");
   assert.equal(count(), 1);
+});
+
+test("QA-03 named behavior must match the current run even with a truncated diff", async (t) => {
+  const { rt, id, store } = await fixture(t, "pass");
+  const file = join(store.getTask(id)!.worktreePath!, "result");
+  writeFileSync(file, "x".repeat(1200));
+  assert.equal(rt.hasRestartCheck(store.getTask(id)!), true);
+  await rt.verifyTaskSnapshot(id, { command: "npm run test:restart" });
+  const review = async (observation: string, stale = false) =>
+    shadowReview(rt, id, async (_, s) => {
+      const data = JSON.parse(s);
+      if (!data.checklist) return { items: [{ source: "goal", assertion: "retry", manual: false }] };
+      assert.equal(data.changes[0].omitted, true);
+      assert.equal(data.runs[0].cases.length, Number(data.runs[0].command === "npm run test:restart"));
+      return {
+        findings: [
+          {
+            item: 1,
+            seq: data.runs[0].seq - Number(stale),
+            path: "result",
+            observation,
+            result: "有依据",
+            reason: "retry",
+          },
+        ],
+        suggestions: [],
+      };
+    });
+  assert.equal((await review("lost.retry")).review.findings[0].result, "有依据");
+  assert.equal((await review("lost.retry", true)).review.findings[0].result, "缺证据");
+  assert.equal((await review("other")).review.findings[0].result, "缺证据");
+  await rt.verifyTaskSnapshot(id, { command: "echo CHECK PASS lost.retry" });
+  // An arbitrary shell command cannot manufacture a named snapshot assertion.
+  assert.equal((await review("lost.retry")).review.findings[0].result, "缺证据");
+  writeFileSync(file, "changed");
+  assert.equal(currentReview(rt, id)?.stale, true);
+});
+
+test("QA-03 capped labels retain failure signal and exclude unsafe output", () => {
+  const text = [
+    "CHECK PASS sk-abcdefghijklmnop",
+    "CHECK PASS bad value",
+    ...Array.from({ length: 90 }, (_, i) => "# CHECK PASS valid." + i),
+    "CHECK FAIL late.failure",
+  ].join("\n");
+  const result = checkObservations(text, true);
+  assert.equal(result.cases.length, 80);
+  assert.equal(result.cases[0], "PASS valid.0");
+  assert.equal(result.caseFailure, true);
+  assert.deepEqual(checkObservations(text, false).cases, []);
 });

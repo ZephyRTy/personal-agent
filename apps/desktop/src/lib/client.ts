@@ -81,7 +81,7 @@ export interface ReviewReport {
     checks: string;
     omitted: number;
     changes: { path: string; excerpt?: string; omitted: boolean }[];
-    runs: { seq: number; command: string; status: string; observations?: string }[];
+    runs: { seq: number; command: string; status: string; observations?: string; cases?: string[] }[];
   };
   checklist: { items: { assertion: string; source: string; manual: boolean }[] };
   review: { findings: { item: number; result: string; reason: string }[]; suggestions: string[] };
@@ -89,6 +89,7 @@ export interface ReviewReport {
   evidenceDigest: string;
 }
 export interface TaskDetailPayload {
+  hasRestartCheck?: boolean;
   bootTag?:import("@personal-agent/shared").BootTag
   requirementVersion?:number
   plan?:{version:number;items:{source:string;assertion:string;setup?:string;action?:string;evidence?:string;manual:boolean;risk?:boolean}[]}

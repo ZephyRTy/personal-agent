@@ -58,13 +58,25 @@ export function reviewEvidence(runtime: TaskRuntimeEngine, id: string, hash: str
   const checks = runtime.checkSummary(t);
   const seen = new Set<string>();
   const runs = [];
+  const history = store.verificationHistory(id);
+  let remaining = 4800;
   if (checks !== "已失效")
-    for (const e of store.verificationHistory(id)) {
+    for (const e of history) {
       const p = e.payload;
-      if (p.hash !== hash) break;
+      if (p.hash !== hash || p.binding !== history[0].payload.binding) break;
       if (!p.command || seen.has(String(p.command))) continue;
       seen.add(String(p.command));
+      const cases: string[] = [];
+      if (Array.isArray(p.cases)) {
+        for (const label of p.cases) {
+          if (typeof label !== "string" || label.length + 3 > remaining) break;
+          remaining -= label.length + 3;
+          cases.push(label);
+        }
+      }
       runs.push({
+        cases,
+        caseFailure: p.caseFailure === true,
         seq: e.seq,
         command: p.command,
         status: p.status,
@@ -83,7 +95,7 @@ export function reviewEvidence(runtime: TaskRuntimeEngine, id: string, hash: str
   };
 }
 export function constrainFinding(
-  f: { result: string; reason: string; seq?: number; path?: string },
+  f: { result: string; reason: string; seq?: number; path?: string; observation?: string },
   data: ReturnType<typeof reviewEvidence>,
   manual: boolean,
 ) {
@@ -94,19 +106,23 @@ export function constrainFinding(
   if (f.result !== "有依据") return;
   const run = data.runs.find((r) => r.seq === f.seq);
   const diff = data.changes.find((d) => d.path === f.path);
+  const matched = !!f.observation && run?.cases.includes("PASS " + f.observation);
+  // A named assertion can substantiate behavior even when the cited diff was excerpted.
+  // Never let a generic pass, an unrelated run or a changed test baseline bypass these checks.
   if (
     data.testRisk ||
     !run ||
     run.status !== "verified_pass" ||
-    !run.observations ||
+    (run.cases.length || f.observation ? !matched : !run.observations) ||
+    run.caseFailure ||
     !diff?.excerpt ||
     data.omitted ||
-    data.changes.some((c) => c.omitted) ||
+    data.changes.some((c) => c.omitted && (!matched || !c.excerpt)) ||
     /失败|未执行|验证中|未验证|失效/.test(data.checks)
   ) {
     f.result = "缺证据";
     f.reason = data.testRisk
       ? "检查基准有变化，请人工核对测试是否削弱。"
       : "缺少对应的有效检查与完整变更，或存在冲突结果。";
-  } else f.reason += " · " + f.path + " · 检查 #" + f.seq;
+  } else f.reason += " · " + f.path + " · 检查 #" + f.seq + (matched ? " · " + f.observation : "");
 }
