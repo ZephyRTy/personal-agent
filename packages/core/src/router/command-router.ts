@@ -237,6 +237,10 @@ export class CommandRouter {
     this.runtime = runtime;
     this.directLlm = directLlm;
     this.brain = brain;
+    if (brain?.consult) {
+      runtime.shadow.consult = (instruction, data, signal) =>
+        brain.consult!(instruction, data, this.getBrainPreference(), signal);
+    }
     if (brain?.review) {
       runtime.reviewAnswer = (goal, answer, signal) =>
         brain.review!(goal, answer, this.getBrainPreference(), signal);

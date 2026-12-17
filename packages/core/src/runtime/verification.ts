@@ -104,7 +104,7 @@ export async function executeCheck(
       interrupted = true;
       resolve(-1);
     });
-    child.once("exit", (code) => resolve(code ?? -1));
+    child.once("close", (code) => resolve(code ?? -1));
   });
   try {
     if (child.pid) onStart(child.pid);
@@ -124,7 +124,8 @@ export async function executeCheck(
         !stop.confirmed ||
         exitCode < 0 ||
         [126, 127].includes(exitCode) ||
-        /Cannot find module|command not found|ENOENT|Cannot find package/i.test(output),
+        (exitCode !== 0 && !/ERR_ASSERTION|AssertionError|error TS[0-9]+:/i.test(output) &&
+          /Cannot find module|command not found|ENOENT|Cannot find package|listen EPERM|listen EACCES|Missing built desktop bundle|Missing script:|ERR_MODULE_NOT_FOUND/i.test(output)),
     };
   } catch (err) {
     terminate();

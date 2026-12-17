@@ -628,10 +628,19 @@ async function run() {
       e.payload.approvalId===paused.approvals[0].id)?.payload.reason;
     check(!!reason, "missing approval reason");
     await page.locator(".approval-box").getByText(reason,{exact:true}).waitFor();
+    const shadowSwitch = name => page.getByRole("button", { name, exact:true });
+    await shadowSwitch("开启影子监督").click();
+    await shadowSwitch("关闭影子监督").waitFor();
+    check((await detail()).task.progress.shadow?.calls === 0, "approval triggered a background call");
+    await page.locator(".doc-title").evaluate(el => el.scrollIntoView({block:"start"}));
     await shot("02-pending");
     await closeWindow();
     await launch();
     await openTask();
+    await shadowSwitch("关闭影子监督").click();
+    await shadowSwitch("开启影子监督").waitFor();
+    check(!(await detail()).task.progress.shadow, "shadow switch still enabled");
+    record("M2.4 opt-in survived window restart, idle approval incurred zero calls, switched off");
     const resumed = await detail();
     check(
       resumed.runs.length === 1 &&

@@ -3,6 +3,7 @@ import type { Project, Task } from "@personal-agent/shared";
 import { Search, Sparkles, Trash2, X } from "lucide-react";
 import { friendlyStatusLabel, statusTone, TASK_GROUPS } from "../lib/labels.ts";
 import { matchesTaskTitleSearch } from "../lib/task-search.ts";
+import { formatTaskConsumption } from "../lib/task-consumption.ts";
 import "./kanban-board.css";
 
 interface KanbanBoardViewProps {
@@ -30,7 +31,7 @@ function nextStepHint(status: Task["status"]): string | null {
     case "rate_limited":
       return "可切换助理继续";
     case "paused":
-      return "未消耗资源";
+      return "可继续执行";
     case "ready_for_review":
       return "进入验收";
     default:
@@ -217,6 +218,7 @@ export function KanbanBoardView({
                         const isRunning = t.status === "running" || t.status === "needs_input";
                         const tone = statusTone(t.status);
                         const hint = nextStepHint(t.status);
+                        const usage = formatTaskConsumption(t.consumption);
                         return (
                           <div key={t.id} className="kanban-card-wrap">
                             <button
@@ -247,6 +249,14 @@ export function KanbanBoardView({
                                 </span>
                                 {hint && <span>· {hint}</span>}
                                 {t.targetBranch && <span className="kanban-card-meta-branch">· {t.targetBranch}</span>}
+                                <span
+                                  className="kanban-card-usage"
+                                  data-tone={usage.tone}
+                                  title={usage.title}
+                                  aria-label={usage.title}
+                                >
+                                  {usage.label}
+                                </span>
                               </div>
                             </button>
                             {!isRunning && (

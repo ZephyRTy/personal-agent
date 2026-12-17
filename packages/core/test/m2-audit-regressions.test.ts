@@ -599,7 +599,10 @@ test("M2-06: CLI port conflict and same-dataDir lock refusal perform zero DB mut
   mkdirSync(plainDir, { recursive: true });
 
   const cliPath = resolve(process.cwd(), "src/cli.ts");
-  const launcherPath = resolve(process.cwd(), "../../scripts/launch-candidate.mjs");
+  // Run from a clean snapshot even when the developer has already built the desktop.
+  mkdirSync(join(base, "scripts"));
+  const launcherPath = join(base, "scripts/launch-candidate.mjs");
+  writeFileSync(launcherPath, readFileSync(resolve(process.cwd(), "../../scripts/launch-candidate.mjs")));
   const store = new HarnessStore(join(dataDir, "harness.db"));
   const calls: RecordedDispatch[] = [];
   const registry = new ExecutorRegistry();
@@ -690,7 +693,13 @@ test("M2-06: CLI port conflict and same-dataDir lock refusal perform zero DB mut
       timeout: 5000,
     });
     assert.equal(candStablePort.status, 1);
-    assert.match(candStablePort.stderr, /4789/);
+    assert.match(candStablePort.stderr, /Refusing to start: HARNESS_PORT=4789/);
+    assert.equal(existsSync(join(base, "cand-ok")), false);
+    const missing = spawnSync(process.execPath, [launcherPath], {
+      env: { ...process.env, HARNESS_DATA_DIR: join(base, "cand-ok"), HARNESS_PORT: "4795" },
+      encoding: "utf8",
+    });
+    assert.match(missing.stderr, /Missing built desktop bundle/);
   } finally {
     daemonChild?.kill("SIGTERM");
     listener.close();

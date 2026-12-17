@@ -65,7 +65,7 @@ export interface TaskDetailPayload {
   hasPreviousBase?:boolean;
   parent?:string;children?:string[];
   acceptances?:{at:string;runId:string;files?:string[];verification:string}[];
-  cost?:{rows:{id:string;role:string;model:string;usage:Run["usage"]}[];total:number;known:number;budget:number;duplicates:number;notices:string[];project?:{total:number;known:number;calls:number;budget:number}};
+  cost?:{supervisionRatio?:number|null;rows:{id:string;role:string;model:string;usage:Run["usage"]}[];total:number;known:number;budget:number;duplicates:number;notices:string[];project?:{total:number;known:number;calls:number;budget:number}};
   initialRouteDecision?: HarnessEvent | null;
   unknownReceipts?:{id:string;text:string}[];
   queuedSupplements?: QueuedSupplementItem[];
@@ -374,6 +374,9 @@ export class HarnessApiClient {
   reviewDelivery(id:string) {
     return this.request<{checklist:{items:{assertion:string;source:string;manual:boolean}[]},
       review:{findings:{item:number;result:string;reason:string}[];suggestions:string[]}}>("POST",`/api/tasks/${id}/shadow-review`);
+  }
+  switchShadow(id:string,enabled:boolean) {
+    return this.request("PATCH",`/api/tasks/${id}/shadow`,{enabled});
   }
   switchKernel(id:string,enabled:boolean) {
     return this.request("PATCH",`/api/tasks/${id}/kernel`,{enabled});

@@ -38,6 +38,9 @@ export interface ExecutorRunRequest {
   permLevel: PermissionLevel;
   approvalPolicy?: ApprovalPolicy;
   resumeSessionId?: string | null;
+  /** Full brief only if the upstream session cannot be loaded before sending. */
+  freshPrompt?: string;
+  canSend?: () => boolean;
   logFilePath: string;
   images?:import("@personal-agent/shared").Attachment[];
   directProposal?: boolean;

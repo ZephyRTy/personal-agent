@@ -107,6 +107,17 @@ export function setBudget(store: HarnessStore, task: string, limit: number, proj
     )
     .run(target.projectId, limit);
 }
+export function supervisionRatio(rows: {role: string; usage?: RunUsage | null}[]) {
+  let execution = 0, supervision = 0;
+  for (const {role, usage} of rows) {
+    if (role !== "执行" && role !== "监督") continue;
+    if (usage?.totalTokens == null) return null;
+    if (role === "执行") execution += usage.totalTokens;
+    else supervision += usage.totalTokens;
+  }
+  return execution ? supervision / execution : null;
+}
+
 export function costReport(store: HarnessStore, task: string) {
   const db = store.database.db;
   const rows = store
@@ -147,5 +158,5 @@ export function costReport(store: HarnessStore, task: string) {
   }
   warn("task/" + task, "任务", budget, total);
   if (project) warn("project/" + projectId, "项目", Number(project.budget), Number(project.total));
-  return { rows, total, known: known.length, budget, duplicates, project, notices };
+  return { rows, supervisionRatio: supervisionRatio(rows), total, known: known.length, budget, duplicates, project, notices };
 }

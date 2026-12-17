@@ -917,6 +917,29 @@ export function TaskWorkspace({
                   <div>
                     需求 v{task.progress.requirements} · {task.progress.summary}
                   </div>
+                  {!(["archived", "cancelled"].includes(task.status)) && (
+                    <div>
+                      <button
+                        className="btn btn-ghost"
+                        type="button"
+                        aria-pressed={!!task.progress.shadow}
+                        onClick={async () => {
+                          try {
+                            await client.switchShadow(task.id, !task.progress?.shadow);
+                            await onRefresh();
+                          } catch (err) {
+                            setNotice({ tone: "rose", text: String(err) });
+                          }
+                        }}
+                      >
+                        {task.progress.shadow ? "关闭影子监督" : "开启影子监督"}
+                      </button>
+                      <span>将任务要求和异常进度摘要交给主脑，仅记录建议。每轮最多 3 次，每任务最多 6 次。</span>
+                      {task.progress.shadow && (
+                        <div>已调用 {task.progress.shadow.calls} 次 · {task.progress.shadow.summary ?? "暂无有效建议"}</div>
+                      )}
+                    </div>
+                  )}
                   {["paused", "ready_for_review", "failed"].includes(task.status) && !task.activeRunId && (
                     <button
                       className="btn btn-ghost"
@@ -977,6 +1000,7 @@ export function TaskWorkspace({
                     <summary>查看进度与校验依据</summary>
                     {events
                       .filter((e) =>
+                        (e.eventType === "upstream_diagnostic" && e.payload.kind === "shadow_result") ||
                         [
                           "verification",
                           "run_progress",
@@ -991,7 +1015,9 @@ export function TaskWorkspace({
                       .map((e) => (
                         <div key={e.seq}>
                           #{e.seq} · {e.createdAt} ·{" "}
-                          {e.eventType === "verification"
+                          {e.payload.kind === "shadow_result"
+                            ? `历史监督 · ${e.payload.triggers} · 依据 #${e.payload.sources} · ${e.payload.durationMs}ms · ${e.payload.summary}`
+                            : e.eventType === "verification"
                             ? [e.payload.command, e.payload.status, e.payload.reason, e.payload.artifactId]
                                 .filter(Boolean)
                                 .join(" · ")
@@ -1009,6 +1035,11 @@ export function TaskWorkspace({
                   {detail.cost.budget>0 && (detail.cost.total>=detail.cost.budget?" · 已达预算":" · 预算 "+detail.cost.budget)}
                 </summary>
                 <p>统计执行轮次和主脑调用，未上报的用量不计入。重复查询或读取 {detail.cost.duplicates} 次。工具级 Token 未单独上报，无法拆分。</p>
+                {(task.progress?.shadow || detail.cost.rows.some(r => r.role === "监督")) && (
+                  <p>监督用量占执行用量 {detail.cost.supervisionRatio == null
+                    ? "未知（用量缺失或执行用量为零）"
+                    : (detail.cost.supervisionRatio * 100).toFixed(1) + "%"}</p>
+                )}
                 {detail.cost.rows.map(r=><div key={r.id}>{r.role} · {r.model} · 输入 {r.usage?.inputTokens??"未知"} · 缓存读 {r.usage?.cachedReadTokens??"未知"} · 缓存写 {r.usage?.cachedWriteTokens??"未知"} · 输出 {r.usage?.outputTokens??"未知"} · 其中推理 {r.usage?.thoughtTokens??"未知"} · 合计 {r.usage?.totalTokens??"未知"}</div>)}
                 {[detail.cost, detail.cost.project].map((scope,i)=>scope && <form key={task.id+"/"+i+"/"+scope.budget} onSubmit={event=>{
                   event.preventDefault();

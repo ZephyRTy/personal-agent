@@ -18,27 +18,6 @@ function canonicalPath(p) {
   }
 }
 
-if (!existsSync(DESKTOP_DIST_INDEX)) {
-  console.error(
-    "[candidate] Missing built desktop bundle at apps/desktop/dist/index.html.\n" +
-      "Please run `npm run build:desktop` first so the candidate instance loads its own local build."
-  );
-  process.exit(1);
-}
-
-let commitSha = process.env.HARNESS_COMMIT_SHA?.trim() || "";
-if (!commitSha) {
-  try {
-    commitSha = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-  } catch {
-    commitSha = "unknown";
-  }
-}
-
 const dataDir = resolve(process.env.HARNESS_DATA_DIR || join(REPO_ROOT, ".candidate-data"));
 const userDataDir = resolve(process.env.HARNESS_USER_DATA_DIR || join(dataDir, "electron-user-data"));
 const port = String(process.env.HARNESS_PORT || "4790").trim();
@@ -58,6 +37,27 @@ if (port === STABLE_DEFAULT_PORT) {
       `Unset HARNESS_PORT or choose a dedicated port such as 4790.`
   );
   process.exit(1);
+}
+
+if (!existsSync(DESKTOP_DIST_INDEX)) {
+  console.error(
+    "[candidate] Missing built desktop bundle at apps/desktop/dist/index.html.\n" +
+      "Please run `npm run build:desktop` first so the candidate instance loads its own local build."
+  );
+  process.exit(1);
+}
+
+let commitSha = process.env.HARNESS_COMMIT_SHA?.trim() || "";
+if (!commitSha) {
+  try {
+    commitSha = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    commitSha = "unknown";
+  }
 }
 
 mkdirSync(dataDir, { recursive: true });

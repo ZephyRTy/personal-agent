@@ -196,9 +196,15 @@ export class AgyAcpAdapter implements ExecutorAdapter {
         await transport.authenticate("oauth-personal");
 
         if (req.resumeSessionId) {
-          await transport.loadSession(req.resumeSessionId, req.cwd);
-          activeSessionId = req.resumeSessionId;
-        } else {
+          try {
+            await transport.loadSession(req.resumeSessionId, req.cwd);
+            activeSessionId = req.resumeSessionId;
+          } catch (err) {
+            // Never retry a prompt. Only recover a rejected session load before sending.
+            if (!req.freshPrompt || transport.cancelSent || !/not found|unknown session|invalid session|expired|unsupported|method not supported|does not exist/i.test(String(err))) throw err;
+          }
+        }
+        if (!activeSessionId) {
           const sess = await transport.newSession(req.cwd);
           activeSessionId = sess.sessionId;
         }
@@ -214,10 +220,13 @@ export class AgyAcpAdapter implements ExecutorAdapter {
         else await transport.setMode(activeSessionId, modeId).catch(() => undefined);
         }
 
+        if (transport.cancelSent || (req.canSend && !req.canSend())) throw Error("任务已停止或授权已变化");
+        const turnPrompt = req.resumeSessionId && activeSessionId !== req.resumeSessionId
+          ? req.freshPrompt ?? req.prompt : req.prompt;
         prompting = true;
         const prompt = req.permLevel === "read_only" && !req.directProposal
-          ? "你是本轮已派发的只读执行者，请自行回答，不要再派发子代理。\n" + req.prompt + "\n请在最后一条消息用单独一行 [FINAL] 标记最终答复，直接回答原问题并附证据和限制。报告正文请在回复内交付，勿只给私有路径。"
-          : req.prompt;
+          ? "你是本轮已派发的只读执行者，请自行回答，不要再派发子代理。\n" + turnPrompt + "\n请在最后一条消息用单独一行 [FINAL] 标记最终答复，直接回答原问题并附证据和限制。报告正文请在回复内交付，勿只给私有路径。"
+          : turnPrompt;
         const promptRes = await transport.prompt(activeSessionId!, prompt, req.timeoutMs ?? 180_000,req.images);
         const upstreamReason = String(promptRes?.stopReason ?? "unknown");
         const stopReason = transport.cancelSent ? "cancelled" : rateLimited ? "rate_limited"

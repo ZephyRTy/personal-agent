@@ -809,7 +809,8 @@ test("COST-01 resumed cumulative notifications count only the new turn",()=>{
 test("DIR preflight invalidates old receipt, checkpoint preserves accepted round on undo",async t=>{
  const {root,page,file}=fixture(t);
  direct.baseline(file,direct.identity(root));
- const channel=await deliveryChannel(file,"one",()=>true);
+ let authorized=true;
+ const channel=await deliveryChannel(file,"one",()=>authorized);
  t.after(channel.close);
  const tool=channel.prompt.match(/node "([^"]+)"/)![1];
  const ask=(s:string)=>new Promise<string>((resolve,reject)=>{
@@ -819,12 +820,24 @@ test("DIR preflight invalidates old receipt, checkpoint preserves accepted round
    child.on("error",reject).on("close",code=>code?reject(Error(String(code))):resolve(result));
    child.stdin.end(s);
  });
+ const invocation = 'node "' + tool + '" << \'EOF\'\n' + batch(part) + '\nEOF';
+ assert.ok(channel.isPreflight("run_command",invocation));
+ assert.ok(!channel.isPreflight("run_command",invocation+"\nls"));
+ assert.ok(!channel.isPreflight("write_file",invocation));
  const receipt=await ask(batch(part));
  assert.ok(JSON.parse(receipt).receipt);
  assert.ok(JSON.parse(await ask(batch({...part,before:"missing"}))).error);
  assert.throws(()=>channel.resolve(receipt));
  assert.equal(readFileSync(page,"utf8"),"user");
+ const expired=await ask(batch(part));
+ authorized=false;
+ assert.throws(()=>channel.resolve(expired));
+ authorized=true;
  const final=await ask(batch(part));
+ const other=await deliveryChannel(file,"two",()=>true);
+ t.after(other.close);
+ assert.throws(()=>other.resolve(final));
+ channel.close(); // Executor exit seals the socket before the host consumes the receipt.
  direct.deliverWithEvidence(file,channel.resolve(final),"one");
  assert.throws(()=>channel.resolve(final));
  direct.checkpoint(file,"one");
@@ -869,4 +882,163 @@ test("ISO-01 update migrates only task delta, rollback retains old version, reje
  assert.ok(rt.applyTaskSnapshot(id,migrated.id).applied);
  assert.equal(readFileSync(page,"utf8"),"agent");
  assert.equal(git("show",":page"),"staged");
+});
+
+for (const executor of ["agy-acp", "codex-exec"]) {
+  test("CTX-03 / DIR-03 " + executor + " pause, resume, fresh model, revoked lease", async t => {
+    const {root,temp,page} = fixture(t);
+    const store = new HarnessStore(join(temp,"db"));
+    const registry = new ExecutorRegistry();
+    const mock = executor === "agy-acp" ? new AgyAcpAdapter() :
+      new (await import("../src/executors/codex-exec.ts")).CodexExecAdapter();
+    const requests: import("../src/executors/types.ts").ExecutorRunRequest[] = [];
+    mock.startRun = async req => {
+      requests.push(req);
+      req.onRuntimeInfo?.({externalSessionId:req.resumeSessionId ?? "session-" + requests.length});
+      return {done:new Promise<never>(()=>{}), requestCancel(){},
+        confirmStop:async()=>({confirmed:true, method:"already_exited" as const,
+          cancelSent:true, confirmedAt:new Date().toISOString()})};
+    };
+    registry.register(mock);
+    const rt = new TaskRuntimeEngine({dataDir:temp,store,registry});
+    t.after(async()=>{await rt.shutdownAll(); store.close();});
+    const project = rt.registerProject({name:"trial",rootPath:root,scopePartition:"personal",
+      defaultExecutorId:mock.id,directAuthorized:true});
+    const {task} = await rt.createAndStartTask({projectId:project.id,title:"FEAT-02",goal:"修改页面",
+      modelId:"original",deliveryMode:"direct"});
+    const id = task.id;
+    const consult: string[] = [];
+    rt.shadow.consult = async (_,data) => {
+      consult.push(data);
+      return {action:"查询证据",reason:"请核对要求"};
+    };
+    rt.shadow.toggle(id,true);
+    const signal = {channel:"progress" as const,data:{text:"修改计划与要求冲突"}};
+    requests[0].onStream(signal);
+    await wait(5);
+    assert.match(rt.progress(store.getTask(id)!).shadow!.summary!,/查询证据/);
+    await rt.pauseTask(id);
+    assert.equal(requests[0].canSend!(),false);
+    assert.equal(rt.progress(store.getTask(id)!).shadow!.summary,undefined);
+    await rt.handoffOrResumeTask(id,{additionalInstruction:"保留颜色"});
+    assert.equal(requests[1].resumeSessionId,"session-1");
+    assert.equal(requests[1].prompt.match(/保留颜色/g)?.length,1);
+    assert.match(requests[1].freshPrompt!,/修改页面/);
+    const tool = (n:number) => requests[n].prompt.match(/node "([^"]+)"/)?.[1];
+    assert.ok(tool(0) && tool(1) && tool(0)!==tool(1));
+    await rt.pauseTask(id);
+    await rt.handoffOrResumeTask(id,{modelId:"other",additionalInstruction:"调整文字"});
+    assert.equal(requests[2].resumeSessionId,null);
+    assert.ok(store.listEventsByTask(id).some(e=>String(e.payload.text).includes("模型变化")));
+    rt.updateProject(project.id,{directAuthorized:false});
+    rt.updateProject(project.id,{directAuthorized:true});
+    assert.equal(requests[2].canSend!(),false);
+    requests[2].onStream(signal);
+    assert.equal(consult.length,1);
+    assert.equal(requests.length,3);
+    assert.equal(readFileSync(page,"utf8"),"user");
+  });
+}
+
+for (const mode of ["direct","isolated"] as const) {
+  test("V-03 " + mode + " clean snapshot rejects stable launch and separates blocked checks", async t => {
+    const {root,temp,git} = fixture(t);
+    mkdirSync(join(root,"scripts"));
+    writeFileSync(join(root,"scripts/launch-candidate.mjs"),
+      readFileSync(new URL("../../../scripts/launch-candidate.mjs",import.meta.url)));
+    writeFileSync(join(root,"guard.cjs"),`
+      const {spawnSync}=require("node:child_process"), assert=require("node:assert/strict");
+      const fs=require("node:fs"), path=require("node:path");
+      assert(!fs.existsSync("apps/desktop/dist"));
+      const stable=path.join(process.cwd(),"Library","Application Support","personal-agent-harness");
+      fs.mkdirSync(stable,{recursive:true});
+      const db=path.join(stable,"harness.db");
+      fs.writeFileSync(db,"unchanged");
+      for(const [dir,port,reason] of [[stable,"4790",/Stable default directory/],["candidate","4789",/Stable default port/]]){
+        const r=spawnSync(process.execPath,["scripts/launch-candidate.mjs"],{
+          env:{...process.env,HOME:process.cwd(),HARNESS_DATA_DIR:dir,HARNESS_PORT:port},encoding:"utf8"});
+        assert.equal(r.status,1); assert.match(r.stderr,reason);
+        assert.equal(fs.readFileSync(db,"utf8"),"unchanged");
+      }`);
+    writeFileSync(join(root,"package.json"),JSON.stringify({scripts:{
+      typecheck:"node guard.cjs",test:"node -e 'require(\"node:assert\").fail(\"real regression\")'",
+      "test:ui":"echo must-not-run"
+    }}));
+    git("add","scripts","package.json","guard.cjs");
+    git("-c","user.email=t@example.com","-c","user.name=T","commit","-qm","fixture");
+    const store=new HarnessStore(join(temp,"db"));
+    const registry=new ExecutorRegistry();
+    const mock=new AgyAcpAdapter();
+    mock.startRun=async req=>{
+      if(mode==="isolated") writeFileSync(join(req.cwd,"page"),"edited");
+      return {done:Promise.resolve({stopReason:"completed" as const,summary:mode==="direct"?change("edited"):"ok"}),
+        requestCancel(){},confirmStop:async()=>({confirmed:true,method:"already_exited" as const,
+          cancelSent:false,confirmedAt:new Date().toISOString()})};
+    };
+    registry.register(mock);
+    const rt=new TaskRuntimeEngine({dataDir:temp,store,registry});
+    t.after(async()=>{await rt.shutdownAll();store.close();});
+    const project=rt.registerProject({name:"check",rootPath:root,scopePartition:"personal",defaultExecutorId:mock.id});
+    rt.updateProject(project.id,{directAuthorized:true,postVerify:true});
+    const {task}=await rt.createAndStartTask({projectId:project.id,title:"edit",goal:"edit",deliveryMode:mode});
+    const checks=()=>store.verificationHistory(task.id).filter(e=>e.payload.outcome);
+    for(let i=0;i<200 && checks().length<2;i++) await wait(50);
+    assert.deepEqual(checks().map(e=>e.payload.outcome),["failed","passed"]);
+    assert.match(rt.checkSummary(store.getTask(task.id)!),/test · 失败.*test:ui · 未执行/);
+    const again=await rt.verifyTaskSnapshot(task.id,{command:"npm run typecheck",automatic:true});
+    assert.equal(again.verificationStatus,"verified_pass");
+    assert.match(rt.checkSummary(store.getTask(task.id)!),/test · 失败/);
+    await rt.verifyTaskSnapshot(task.id,{command:"node __missing__.cjs",automatic:true});
+    assert.equal(checks()[0].payload.outcome,"environment");
+    assert.equal(new Set(checks().map(e=>e.payload.hash)).size,1);
+    assert.ok(!existsSync(join(root,"Library")));
+  });
+}
+
+test("DIR-03 denied preflight keeps fragments but cannot commit until explicit resume", async t => {
+  const {root,temp,page}=fixture(t);
+  const store=new HarnessStore(join(temp,"db"));
+  const registry=new ExecutorRegistry();
+  const mock=new AgyAcpAdapter();
+  registry.register(mock);
+  const rt=new TaskRuntimeEngine({dataDir:temp,store,registry});
+  t.after(async()=>{await rt.shutdownAll();store.close();});
+  const project=rt.registerProject({name:"trial",rootPath:root,scopePartition:"personal",
+    defaultExecutorId:mock.id,directAuthorized:true});
+  let turns=0;
+  mock.startRun=async req=>{
+    req.onRuntimeInfo?.({externalSessionId:"agt"});
+    const first = ++turns===1;
+    if(first) {
+      const tool=req.prompt.match(/node "([^"]+)"/)![1];
+      const payload={externalRequestId:"one",toolName:"run_command",
+        toolSummary:'node "'+tool+'" <<\'EOF\'\n'+batch(part)+'\nEOF',toolArgs:{},
+        options:[{optionId:"deny",name:"拒绝",kind:"reject_once" as const}]};
+      const pending=req.onPermissionRequest(payload);
+      const approval=store.listApprovals(req.taskId)[0];
+      rt.resolveApproval(approval.id,{runId:req.runId,decision:"reject_once"});
+      await pending;
+      const retry=await req.onPermissionRequest({...payload,externalRequestId:"two"});
+      assert.equal(retry.outcome,"cancelled");
+      assert.equal(store.listApprovals(req.taskId).length,1);
+    } else {
+      assert.doesNotMatch(req.prompt,/check\.cjs/);
+      assert.equal(req.resumeSessionId,"agt");
+    }
+    return {done:Promise.resolve({stopReason:"completed" as const,summary:first?"":batch(part)}),
+      requestCancel(){},confirmStop:async()=>({confirmed:true,method:"already_exited" as const,
+        cancelSent:false,confirmedAt:new Date().toISOString()})};
+  };
+  const {task}=await rt.createAndStartTask({projectId:project.id,title:"edit",goal:"修改页面",deliveryMode:"direct"});
+  const stopped=async()=>{
+    for(let i=0;i<100 && store.getTask(task.id)?.activeRunId;i++) await wait(20);
+    return store.getTask(task.id)?.status;
+  };
+  assert.equal(await stopped(),"paused");
+  assert.equal(rt.directChanges(task.id)?.draftCount,1);
+  assert.equal(readFileSync(page,"utf8"),"user");
+  await rt.handoffOrResumeTask(task.id,{additionalInstruction:"继续交付"});
+  assert.equal(await stopped(),"ready_for_review");
+  assert.equal(readFileSync(page,"utf8"),"agent");
+  assert.equal(turns,2);
 });

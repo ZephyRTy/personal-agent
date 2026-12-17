@@ -7,7 +7,7 @@ import { createDraftStream, deliverWithEvidence, loadJournal } from "./direct.ts
 
 // The executor may stage and preflight, never apply. The active lease must still
 // return a terminal receipt and pass the normal stop, approval and disk guards.
-export async function deliveryChannel(file: string, runId: string, authorized: () => boolean) {
+export async function deliveryChannel(file: string, runId: string, authorized: () => boolean, report?: (text: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), "sa-"));
   const socketPath = join(dir, "host.sock");
   const tool = join(dir, "check.cjs");
@@ -43,6 +43,7 @@ export async function deliveryChannel(file: string, runId: string, authorized: (
         if (!result.changed) throw Error("尚无有效修改");
         proposal = raw;
         receipt = randomUUID();
+        report?.("子任务预检通过，等待最终交付");
         socket.end(JSON.stringify({ receipt }));
       } catch (err) {
         let ids;
@@ -52,6 +53,7 @@ export async function deliveryChannel(file: string, runId: string, authorized: (
           socket.destroy();
           return;
         }
+        report?.("子任务预检失败，保留草稿供局部重交");
         socket.end(JSON.stringify({ error: err instanceof Error ? err.message : "预检失败", drafts: ids }));
       } finally {
         stream?.close();
@@ -90,10 +92,21 @@ export async function deliveryChannel(file: string, runId: string, authorized: (
   }
   return {
     close,
+    // Only identify a denied invocation of this run's optional helper. Never execute it.
+    isPreflight(name: string, summary: string) {
+      if (name !== "run_command") return false;
+      const [head, ...lines] = summary.trim().split("\n");
+      if (!head.startsWith('node "' + tool + '"')) return false;
+      const marker = head.slice(tool.length + 7).match(/^\s*<<\s*'([A-Za-z_]+)'$/)?.[1];
+      if (!marker || lines.pop() !== marker || !lines.length) return false;
+      return lines.every(line => {
+        try { return line.trim().startsWith("{") && !!JSON.parse(line); } catch { return false; }
+      });
+    },
     prompt:
       '\n可选分批预检：如有命令权限，使用 node "' +
       tool +
-      '" 的标准输入传入上述 JSON Lines。每批可暂存，错误时按返回的草稿编号逐行 reuse 并局部修正。最后一次预检必须包含全部要交付的片段。成功后最终答复只返回该次完整的 {"receipt":"返回的编号"}。预检不会写入项目，不能执行脚本时直接返回上述 JSON Lines。',
+      '" 的标准输入传入上述 JSON Lines。每批可暂存，错误时按返回的草稿编号逐行 reuse 并局部修正。最后一次预检必须包含全部要交付的片段。成功后最终答复只返回该次完整的 {"receipt":"返回的编号"}。预检不会写入项目，如受沙箱限制或审批被拒，不要重试或扩大权限，直接返回上述 JSON Lines。',
     resolve(raw: string) {
       if (!raw.trim().startsWith("{")) return raw;
       let parsed;
@@ -103,7 +116,7 @@ export async function deliveryChannel(file: string, runId: string, authorized: (
         return raw;
       }
       if (!parsed || !Object.hasOwn(parsed, "receipt")) return raw;
-      if (!proposal || parsed.receipt !== receipt || Object.keys(parsed).length !== 1)
+      if (!authorized() || !proposal || parsed.receipt !== receipt || Object.keys(parsed).length !== 1)
         throw Error("交付回执无效或已失效，请重新预检");
       const body = proposal;
       proposal = receipt = "";

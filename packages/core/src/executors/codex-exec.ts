@@ -233,7 +233,7 @@ export class CodexExecAdapter implements ExecutorAdapter {
     let activeThreadId: string | null = null;
     let activeTurnId: string | null = null;
     let deltaText = "";
-    const usageUpdate=codexMeter(!!req.resumeSessionId);
+    let usageUpdate=codexMeter(!!req.resumeSessionId);
     let tokens:import("@personal-agent/shared").RunUsage|undefined;
     let finalAnswer = "";
     let sawProgress = false;
@@ -618,11 +618,14 @@ export class CodexExecAdapter implements ExecutorAdapter {
         if (!activeThreadId) {
           throw new Error("Codex app-server did not return a thread id");
         }
+        const fresh = req.resumeSessionId && activeThreadId !== req.resumeSessionId;
+        if (fresh) usageUpdate = codexMeter(false);
         req.onRuntimeInfo?.({ pid: child.pid, externalSessionId: activeThreadId });
+        if (req.canSend && !req.canSend()) throw Error("任务授权已变化");
 
         const turnParams: Record<string, unknown> = {
           threadId: activeThreadId,
-          input: [{ type: "text", text: req.prompt, text_elements: [] },...(req.images??[]).map(f=>({type:"image",url:"data:"+f.mime+";base64,"+f.data}))],
+          input: [{ type: "text", text: fresh ? req.freshPrompt ?? req.prompt : req.prompt, text_elements: [] },...(req.images??[]).map(f=>({type:"image",url:"data:"+f.mime+";base64,"+f.data}))],
           cwd: req.cwd,
           approvalPolicy,
         };

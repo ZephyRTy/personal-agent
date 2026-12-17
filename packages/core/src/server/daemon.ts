@@ -523,6 +523,14 @@ export class CoreDaemonServer {
         sendJson(res, 200, await this.router.reviewDelivery(review[1]));
         return;
       }
+      const shadow = path.match(/^\/api\/tasks\/([^/]+)\/shadow$/);
+      if (method === "PATCH" && shadow) {
+        const body = (await readJsonBody(req)) as { enabled?: boolean };
+        if (typeof body.enabled !== "boolean") throw Error("缺少监督开关");
+        this.runtime.shadow.toggle(shadow[1], body.enabled);
+        sendJson(res, 200, { enabled: body.enabled });
+        return;
+      }
       const kernel = path.match(/^\/api\/tasks\/([^/]+)\/kernel$/);
       if (method === "PATCH" && kernel) {
         const body = (await readJsonBody(req)) as { enabled?: boolean };

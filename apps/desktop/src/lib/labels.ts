@@ -200,6 +200,9 @@ export function friendlyEventSummary(eventType: string, payload: Record<string, 
     case "run_progress":
       return String(payload.text ?? "");
     case "upstream_diagnostic":
+      if (payload.kind === "shadow_switch") return payload.enabled ? "已开启影子监督" : "已关闭影子监督";
+      if (payload.kind === "shadow_result") return "影子监督记录 · " + payload.summary;
+      if (payload.kind === "shadow_evidence") return "监督线索 · " + payload.trigger;
       if (payload.kind === "report_unavailable") return "未能归档原始报告，已保留回答";
       if (payload.kind === "write_denied") return "只读模式已拒绝文件写入";
       if (payload.kind === "upstream_error") return "执行器报告错误";

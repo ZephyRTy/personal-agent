@@ -117,6 +117,7 @@ export type Delivery = z.infer<typeof DeliverySchema>;
 export const TaskSchema = z.object({
   directRoot: z.string().optional(),
   progress:z.object({summary:z.string(),needsAction:z.boolean(),seq:z.number().optional(),
+    shadow: z.object({ calls: z.number(), summary: z.string().optional() }).optional(),
     verification:z.string(),kernel:z.boolean(),requirements:z.number()}).optional(),
   consumption: z.object({known:z.number(),calls:z.number(),total:z.number()}).optional(),
   latestResult: z.object({ delivery: DeliverySchema.optional(), runId: z.string(), summary: z.string(), error: z.string().nullable(), files: z.array(z.string()) }).optional(),
