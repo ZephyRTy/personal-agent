@@ -629,16 +629,21 @@ async function run() {
     check(!!reason, "missing approval reason");
     await page.locator(".approval-box").getByText(reason,{exact:true}).waitFor();
     const shadowSwitch = name => page.getByRole("button", { name, exact:true });
+    const openOptions = () => page.getByRole("button", { name: "运行选项", exact: true }).click();
+    await openOptions();
     await shadowSwitch("开启影子监督").click();
     await shadowSwitch("关闭影子监督").waitFor();
+    await page.keyboard.press("Escape");
     check((await detail()).task.progress.shadow?.calls === 0, "approval triggered a background call");
     await page.locator(".doc-title").evaluate(el => el.scrollIntoView({block:"start"}));
     await shot("02-pending");
     await closeWindow();
     await launch();
     await openTask();
+    await openOptions();
     await shadowSwitch("关闭影子监督").click();
     await shadowSwitch("开启影子监督").waitFor();
+    await page.keyboard.press("Escape");
     check(!(await detail()).task.progress.shadow, "shadow switch still enabled");
     record("M2.4 opt-in survived window restart, idle approval incurred zero calls, switched off");
     const resumed = await detail();
@@ -714,20 +719,18 @@ async function run() {
     const alpha = join(work, "alpha.txt");
     const original = readFileSync(alpha);
     writeFileSync(alpha, "WRONG\n");
-    await bar.getByRole("button", { name: "运行校验" }).click();
+    await page.getByRole("button", { name: "运行校验" }).first().click();
     await until("failed verification", async () => (await detail()).snapshots[0]?.verificationStatus === "failed");
     await bar.getByText(/未通过|失败/).first().waitFor();
-    const dismissed = page.waitForEvent("dialog").then(async dialog => {
-      const message = dialog.message();
-      await dialog.dismiss();
-      check(message.includes("校验失败"), "missing verification warning");
-    });
-    await Promise.all([dismissed, bar.getByRole("button", { name: "应用改动（不提交）" }).click()]);
+    await page.getByRole("button", { name: "应用改动（不提交）" }).first().click();
+    const confirmDialog = page.locator("dialog[open]");
+    await confirmDialog.getByText(/校验/).first().waitFor();
+    await confirmDialog.getByRole("button", { name: "取消" }).click();
     verifyFiles(repo, 0);
     writeFileSync(alpha, original);
     record("failed verification warned and apply cancelled");
   }
-  await bar.getByRole("button", { name: "运行校验" }).click();
+  await page.getByRole("button", { name: "运行校验" }).first().click();
   const checked = await until(
     "verified snapshot",
     async () => {
@@ -748,7 +751,7 @@ async function run() {
   step = "apply";
   verifyFiles(work, count);
   verifyFiles(repo, 0);
-  await bar.getByRole("button", { name: "应用改动（不提交）" }).click();
+  await page.getByRole("button", { name: "应用改动（不提交）" }).first().click();
   await until(
     "archived",
     async () => (await detail()).task.status === "archived",
@@ -771,8 +774,8 @@ async function run() {
     const target = "/api/tasks/" + created.task.id;
     await until("pending cancel", async () => (await api(target)).task.status === "needs_input");
     await page.locator(".sidebar-task-btn").filter({ hasText: "CANCELCHECK" }).first().click();
-    const confirmation = page.waitForEvent("dialog").then(dialog => dialog.accept());
-    await Promise.all([confirmation, page.getByRole("button", { name: "终止任务", exact: true }).click()]);
+    await page.getByRole("button", { name: "终止任务", exact: true }).click();
+    await page.locator("dialog[open]").getByRole("button", { name: "确认终止" }).click();
     await until("confirmed cancellation", async () => {
       const d = await api(target);
       return d.task.status === "cancelled" && !d.task.activeRunId && d.runs[0].stopState === "stop_confirmed" &&
@@ -792,7 +795,8 @@ async function run() {
     const reject = async dialog => { dialogs.push(dialog.message()); await dialog.dismiss(); };
     page.on("dialog", reject);
     try {
-      await bar.getByRole("button", { name: "应用改动（不提交）" }).click();
+      await bar.waitFor();
+      await page.getByRole("button", { name: "应用改动（不提交）" }).first().click();
       await until("direct apply", async () => dialogs.length || (await api(docPath)).task.status === "archived");
       check(!dialogs.length && read(join(repo, "analysis.md")) === expected, "unverified apply interrupted");
       check(git(repo, "rev-parse", "HEAD") === report.baseline, "unexpected commit");
@@ -843,15 +847,15 @@ async function run() {
     check(await activePolicy.inputValue() === "auto_workspace" &&
       await activePolicy.locator('option[value="full_auto"]').isDisabled(), "direct policy changed after dispatch");
     await shot("05-direct");
-    page.once("dialog", dialog=>dialog.accept());
     await page.getByRole("button",{name:"撤销本次改动"}).click();
+    await page.locator("dialog[open]").getByRole("button",{name:"确认撤销"}).click();
     await until("undo direct",async()=>read(join(repo,"guard.txt"))===seed["guard.txt"]);
     const statusIs=async status=>(await api("/api/tasks/"+directTask.id)).task.status===status;
     await page.getByRole("button",{name:"验收通过，保留会话"}).click();
     await until("accept direct",()=>statusIs("accepted"));
     const archive=async()=>{
-      page.once("dialog",dialog=>dialog.accept());
       await page.getByRole("button",{name:"归档任务",exact:true}).click();
+      await page.locator("dialog[open]").getByRole("button",{name:"确认归档"}).click();
       await until("archive direct",()=>statusIs("archived"));
     };
     await archive();

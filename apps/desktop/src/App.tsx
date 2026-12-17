@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   createLatestRequestGuard,
   type ApprovalPolicy,
@@ -8,7 +8,9 @@ import {
   type Project,
   type Task,
 } from "@personal-agent/shared";
+import { PanelLeftOpen } from "lucide-react";
 import { ChangesPanel } from "./components/ChangesPanel.tsx";
+import { CommandPalette } from "./components/CommandPalette.tsx";
 import {
   ConfirmDestructiveDialog,
   type DestructiveDialogRequest,
@@ -23,6 +25,11 @@ import { createWorkspaceRefresh } from "./lib/workspace-refresh.ts";
 
 const STORAGE_ACTIVE_PROJECT = "harness.activeProjectId";
 const STORAGE_LAST_TASK_MAP = "harness.lastTaskByProject";
+const STORAGE_SIDEBAR_COLLAPSED = "harness.sidebarCollapsed";
+const STORAGE_RIGHT_PANEL_WIDTH = "harness.rightPanelWidth";
+const DEFAULT_RIGHT_PANEL_WIDTH = 400;
+const MIN_RIGHT_PANEL_WIDTH = 340;
+const MAX_RIGHT_PANEL_WIDTH = 620;
 
 function loadLastTaskMap(): Record<string, string> {
   try {
@@ -95,6 +102,17 @@ export function App() {
   const [defaultIde, setDefaultIde] = useState<"cursor" | "vscode" | "antigravity" | "zed" | "finder">(() => {
     return (localStorage.getItem("harness.ide") as any) ?? "cursor";
   });
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    return localStorage.getItem(STORAGE_SIDEBAR_COLLAPSED) === "1";
+  });
+  const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem(STORAGE_RIGHT_PANEL_WIDTH));
+    if (Number.isFinite(saved) && saved >= MIN_RIGHT_PANEL_WIDTH && saved <= MAX_RIGHT_PANEL_WIDTH) {
+      return saved;
+    }
+    return DEFAULT_RIGHT_PANEL_WIDTH;
+  });
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
   const initializedBoot = useRef(false);
   const taskDetailGuard = useRef(createLatestRequestGuard<string>());
@@ -155,6 +173,58 @@ export function App() {
   useEffect(() => {
     localStorage.setItem("harness.ide", defaultIde);
   }, [defaultIde]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_SIDEBAR_COLLAPSED, sidebarCollapsed ? "1" : "0");
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_RIGHT_PANEL_WIDTH, String(Math.round(rightPanelWidth)));
+  }, [rightPanelWidth]);
+
+  // Global keyboard shortcuts (⌘K command palette, ⌘\ sidebar, ⌘. changes panel, ⌘1/2/3 views)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      if (e.key === "\\") {
+        e.preventDefault();
+        setSidebarCollapsed((v) => !v);
+        return;
+      }
+      if (e.key === "." && activeView === "task" && taskDetail !== null) {
+        e.preventDefault();
+        setRightPanelOpen((v) => !v);
+        return;
+      }
+      if (e.key === "1") {
+        e.preventDefault();
+        setActiveView("assistant");
+        setRightPanelOpen(false);
+        return;
+      }
+      if (e.key === "2" && activeProjectIdRef.current) {
+        e.preventDefault();
+        setActiveView("board");
+        setRightPanelOpen(false);
+        return;
+      }
+      if (e.key === "3") {
+        e.preventDefault();
+        setActiveView("settings");
+        setRightPanelOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeView, taskDetail]);
 
   useEffect(() => {
     resolveConnection()
@@ -656,8 +726,10 @@ export function App() {
 
   if (!client) {
     return (
-      <main style={{ padding: 48, color: "var(--ink-muted)" }}>
-        正在连接工作台…
+      <main className="skeleton-canvas" aria-label="正在连接工作台">
+        <div className="skeleton-line skeleton-line--title" />
+        <div className="skeleton-line skeleton-line--meta" />
+        <div className="skeleton-card" />
       </main>
     );
   }
@@ -667,27 +739,49 @@ export function App() {
     ? projects.find((p) => p.id === taskDetail.task.projectId) ?? activeProject
     : activeProject;
 
+  const shellStyle = {
+    "--right-panel-width": `${rightPanelWidth}px`,
+  } as CSSProperties;
+
   return (
-    <div className={`app-shell ${showRightPanel ? "with-right-panel" : ""}`}>
-      <Sidebar
-        online={online}
-        connection={client.connection}
-        projects={projects}
-        activeProject={activeProject}
-        allTasks={tasks}
-        projectTasks={projectTasks}
-        activeView={activeView}
-        selectedTaskId={selectedTaskId}
-        onSelectProject={(pid) => void handleSelectProject(pid)}
-        onAddProjectFolder={handleAddProjectFolder}
-        onSelectView={(v) => {
-          setActiveView(v);
-          if (v !== "task") setRightPanelOpen(false);
-        }}
-        onSelectTask={(id) => void handleSelectTask(id)}
-      />
+    <div
+      className={`app-shell ${showRightPanel ? "with-right-panel" : ""} ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}
+      style={shellStyle}
+    >
+      {!sidebarCollapsed && (
+        <Sidebar
+          online={online}
+          connection={client.connection}
+          projects={projects}
+          activeProject={activeProject}
+          allTasks={tasks}
+          projectTasks={projectTasks}
+          activeView={activeView}
+          selectedTaskId={selectedTaskId}
+          onSelectProject={(pid) => void handleSelectProject(pid)}
+          onAddProjectFolder={handleAddProjectFolder}
+          onSelectView={(v) => {
+            setActiveView(v);
+            if (v !== "task") setRightPanelOpen(false);
+          }}
+          onSelectTask={(id) => void handleSelectTask(id)}
+          onCollapseSidebar={() => setSidebarCollapsed(true)}
+          onOpenPalette={() => setPaletteOpen(true)}
+        />
+      )}
 
       <main className="main-canvas">
+        {sidebarCollapsed && (
+          <button
+            type="button"
+            className="icon-btn sidebar-expand-fab"
+            title="展开左侧栏 (⌘\)"
+            aria-label="展开左侧栏"
+            onClick={() => setSidebarCollapsed(false)}
+          >
+            <PanelLeftOpen size={15} aria-hidden="true" />
+          </button>
+        )}
         {loadError && <div className="delivery-bar rose" role="alert">
           {loadError}
           <button type="button" className="btn" onClick={() => void refreshAll(client)}>重新加载</button>
@@ -740,8 +834,12 @@ export function App() {
         )}
 
         {activeView === "task" && selectedTaskId && (!taskDetail || taskDetail.task.id !== selectedTaskId) && (
-          <div style={{ padding: 48, color: "var(--ink-muted)", fontSize: "13.5px" }}>
-            正在加载子代理空间…
+          <div className="skeleton-canvas" aria-label="正在加载子代理空间">
+            <div className="skeleton-line skeleton-line--title" />
+            <div className="skeleton-line skeleton-line--meta" />
+            <div className="skeleton-card" />
+            <div className="skeleton-line skeleton-line--body" />
+            <div className="skeleton-line skeleton-line--body-short" />
           </div>
         )}
 
@@ -821,8 +919,33 @@ export function App() {
           defaultIde={defaultIde}
           onClose={() => setRightPanelOpen(false)}
           onRefresh={() => refreshAll(client, taskDetail.task.id)}
+          onResize={(nextWidth) =>
+            setRightPanelWidth(Math.min(MAX_RIGHT_PANEL_WIDTH, Math.max(MIN_RIGHT_PANEL_WIDTH, nextWidth)))
+          }
+          onResetWidth={() => setRightPanelWidth(DEFAULT_RIGHT_PANEL_WIDTH)}
         />
       )}
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        projects={projects}
+        activeProject={activeProject}
+        tasks={tasks}
+        activeView={activeView}
+        canToggleRightPanel={activeView === "task" && taskDetail !== null}
+        sidebarCollapsed={sidebarCollapsed}
+        theme={theme}
+        onSelectProject={(pid) => void handleSelectProject(pid)}
+        onSelectTask={(id) => void handleSelectTask(id)}
+        onSelectView={(v) => {
+          setActiveView(v);
+          if (v !== "task") setRightPanelOpen(false);
+        }}
+        onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+        onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
+        onChangeTheme={setTheme}
+      />
 
       <ConfirmDestructiveDialog
         request={destructiveDialog}

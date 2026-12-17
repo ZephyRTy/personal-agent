@@ -12,7 +12,7 @@ import {
   type Project,
 } from "@personal-agent/shared";
 import {
-  AlertTriangle,
+  ArrowDown,
   ArrowLeftRight,
   ArrowUp,
   Check,
@@ -20,6 +20,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   ExternalLink,
   FileDiff,
   FlaskConical,
@@ -45,8 +46,15 @@ import {
   friendlyVerificationLabel,
   statusTone,
 } from "../lib/labels.ts";
+import { useStickToBottom } from "../lib/useStickToBottom.ts";
+import { AppDialog, ConfirmDialog } from "./AppDialog.tsx";
+import { DirectDeliveryCard } from "./DirectDeliveryCard.tsx";
+import { FollowupFormCard } from "./FollowupFormCard.tsx";
 import { MarkdownContent } from "./MarkdownContent.tsx";
 import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
+import { TaskApprovalCard } from "./TaskApprovalCard.tsx";
+import { TaskCostPopover } from "./TaskCostPopover.tsx";
+import { TaskOptionsPopover } from "./TaskOptionsPopover.tsx";
 
 interface TaskWorkspaceProps {
   onOpenTask:(id:string)=>void;
@@ -127,14 +135,44 @@ export function TaskWorkspace({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const handoffKeyRef = useRef<{ sig: string; key: string } | null>(null);
   const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
-  const [rejectReasonByApproval, setRejectReasonByApproval] = useState<Record<string, string>>({});
   const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; badge: string } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const [reportCopied, setReportCopied] = useState(false);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    description: string;
+    confirmLabel: string;
+    tone: "primary" | "amber" | "danger";
+    action: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  const { scrollRef, bottomRef, showJumpButton, handleScroll, scrollToBottom } = useStickToBottom(
+    `${task.id}:${optimisticMsg ? 1 : 0}:${runs.length}:${events.length}:${liveAssistantText.length > 0 ? 1 : 0}`
+  );
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [optimisticMsg, runs.length, events.length]);
+    if (!menuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuWrapRef.current && !menuWrapRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [menuOpen]);
   const [showProcess, setShowProcess] = useState(false);
   const [showMiniTerminal, setShowMiniTerminal] = useState(false);
   const [termCmd, setTermCmd] = useState("");
@@ -315,11 +353,13 @@ export function TaskWorkspace({
 
     for (const r of runs.slice().reverse()) {
       const isActiveRun = !r.endedAt && r.id === task.activeRunId;
-      const activeText = task.directRoot
-        ? detail.directChanges?.draftCount
-          ? `已保存 ${detail.directChanges.draftCount} 个草稿片段，等待完整交付…`
-          : "正在准备交付，等待完整结果…"
-        : liveAssistantText || "正在处理你的请求…";
+      const activeText = isWaitingApproval
+        ? "等待你确认以下操作后继续…"
+        : task.directRoot
+          ? detail.directChanges?.draftCount
+            ? `已保存 ${detail.directChanges.draftCount} 个草稿片段，等待完整交付…`
+            : "正在准备交付，等待完整结果…"
+          : liveAssistantText || "正在处理你的请求…";
       const text = r.resultSummary || (isActiveRun ? activeText : "");
       if (text || r.errorMessage) {
         items.push({
@@ -335,7 +375,7 @@ export function TaskWorkspace({
 
     items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     return items;
-  }, [task, events, runs, liveAssistantText, detail.directChanges?.draftCount]);
+  }, [task, events, runs, liveAssistantText, detail.directChanges?.draftCount, isWaitingApproval]);
 
   const processSummaries = useMemo(() => {
     return events
@@ -359,6 +399,7 @@ export function TaskWorkspace({
       text: trimmed,
       badge: effectiveMode === "queue" ? "排队补充" : "追加补充",
     });
+    scrollToBottom();
     setSending(true);
     setNotice(null);
     try {
@@ -438,8 +479,7 @@ export function TaskWorkspace({
     finally{setBusy(false);}
   };
   const accept=()=>latestRun && perform(()=>client.changeTask(task.id,"accept-round",{runId:latestRun.id}));
-  const handleComplete = async () => {
-    if(!window.confirm("归档将关闭补充入口。历史记录和原目录中的文件会保留，空闲且无改动的隔离目录可能被清理。"))return;
+  const executeComplete = async () => {
     setMerging(true);
     setNotice(null);
     try {
@@ -454,7 +494,17 @@ export function TaskWorkspace({
     }
   };
 
-  const handleQuickApply = async () => {
+  const handleComplete = () => {
+    setConfirmState({
+      title: "确认归档此任务？",
+      description: "归档将关闭补充入口。历史记录和原目录中的文件会保留，空闲且无改动的隔离目录可能被清理。",
+      confirmLabel: "确认归档",
+      tone: "primary",
+      action: executeComplete,
+    });
+  };
+
+  const executeQuickApply = async () => {
     setMerging(true);
     setNotice(null);
     try {
@@ -463,8 +513,6 @@ export function TaskWorkspace({
         const captured = await client.captureSnapshot(task.id);
         snap = captured.snapshot;
       }
-      if (latestSnapshot?.verificationStatus === "failed" &&
-          !window.confirm("最近一次校验失败。仍要应用到本地工作区吗？")) return;
       await client.applySnapshot(task.id, snap.id);
       setNotice({ tone: "sage", text: "已将改动应用到本地工作区（未自动 commit），你可以在 IDE 中继续微调或提交。" });
       onToggleRightPanel(false);
@@ -485,7 +533,21 @@ export function TaskWorkspace({
     }
   };
 
-  const handleQuickMerge = async () => {
+  const handleQuickApply = () => {
+    if (latestSnapshot?.verificationStatus === "failed") {
+      setConfirmState({
+        title: "校验未通过，仍要应用吗？",
+        description: "最近一次项目校验失败，确定仍要将改动应用到本地工作区吗？",
+        confirmLabel: "仍然应用改动",
+        tone: "amber",
+        action: executeQuickApply,
+      });
+      return;
+    }
+    void executeQuickApply();
+  };
+
+  const executeQuickMerge = async () => {
     setMerging(true);
     setNotice(null);
     try {
@@ -494,8 +556,6 @@ export function TaskWorkspace({
         const captured = await client.captureSnapshot(task.id);
         snap = captured.snapshot;
       }
-      if (latestSnapshot?.verificationStatus === "failed" &&
-          !window.confirm("最近一次校验失败。仍要合并到目标分支吗？")) return;
       await client.mergeSnapshot(task.id, snap.id);
       setNotice({ tone: "sage", text: `已将改动合并回 ${task.targetBranch ?? "目标分支"}，任务已完成。` });
       onToggleRightPanel(false);
@@ -514,6 +574,20 @@ export function TaskWorkspace({
     } finally {
       setMerging(false);
     }
+  };
+
+  const handleQuickMerge = () => {
+    if (latestSnapshot?.verificationStatus === "failed") {
+      setConfirmState({
+        title: "校验未通过，仍要合并吗？",
+        description: `最近一次项目校验失败，确定仍要合并到 ${task.targetBranch ?? "目标分支"} 并生成提交吗？`,
+        confirmLabel: "仍然合并提交",
+        tone: "amber",
+        action: executeQuickMerge,
+      });
+      return;
+    }
+    void executeQuickMerge();
   };
 
   const handleOpenIde = async () => {
@@ -667,6 +741,37 @@ export function TaskWorkspace({
     }
   };
 
+  const handleReviewDelivery = async () => {
+    setReviewing(true);
+    try {
+      const { checklist, review } = await client.reviewDelivery(task.id);
+      const lines = review.findings.map((f) => {
+        const i = checklist.items[f.item - 1];
+        return (
+          i.source +
+          " · " +
+          i.assertion +
+          " · " +
+          (i.manual ? "人工判断" : f.result) +
+          " · " +
+          f.reason
+        );
+      });
+      setNotice({
+        tone: "amber",
+        text: [
+          "旁路复核意见（仅供参考）",
+          ...lines,
+          ...review.suggestions.map((s) => "建议 · " + s),
+        ].join("\n"),
+      });
+    } catch (err) {
+      setNotice({ tone: "rose", text: String(err) });
+    } finally {
+      setReviewing(false);
+    }
+  };
+
   const changedCount = latestSnapshot?.changedFiles.length ?? 0;
   const hasFileChanges = changedCount > 0;
   const hasWorkspacePanel = Boolean(task.worktreePath) || hasFileChanges;
@@ -689,32 +794,74 @@ export function TaskWorkspace({
             查看原始报告
           </button>
         )}
-        {report && report.id === latestRun?.delivery?.artifactId && (
-          <dialog open style={{ zIndex: 10, maxWidth: "80%", maxHeight: "70vh", overflow: "auto" }}>
-            <button className="btn" onClick={() => setReport(null)}>
-              关闭报告
-            </button>
-            <pre style={{ whiteSpace: "pre-wrap" }}>{report.text}</pre>
-          </dialog>
-        )}
+        <AppDialog
+          open={Boolean(report && report.id === latestRun?.delivery?.artifactId)}
+          onClose={() => {
+            setReport(null);
+            setReportCopied(false);
+          }}
+          title="原始报告"
+          size="lg"
+          footer={
+            <div className="app-dialog-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={async () => {
+                  if (!report) return;
+                  try {
+                    await navigator.clipboard.writeText(report.text);
+                    setReportCopied(true);
+                    window.setTimeout(() => setReportCopied(false), 1600);
+                  } catch {
+                    // ignore clipboard errors
+                  }
+                }}
+              >
+                {reportCopied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                <span>{reportCopied ? "已复制" : "复制全文"}</span>
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => setReport(null)}>
+                关闭报告
+              </button>
+            </div>
+          }
+        >
+          <pre className="app-dialog-pre">{report?.text ?? ""}</pre>
+        </AppDialog>
         <div className="canvas-top-actions">
           {(isRunning || ["paused", "queued", "rate_limited"].includes(task.status)) && (
-            <button type="button" className="btn" disabled={stopping || isStopUnconfirmed}
-              onClick={async () => {
-                if (!window.confirm("终止当前任务？待审批请求将失效，排队的补充将取消。保留已有文件和记录。")) return;
-                setStopping(true);
-                try {
-                  const result = await client.cancelTask(task.id);
-                  setNotice(result.task.activeRunId
-                    ? { tone: "amber", text: "尚未确认进程退出，请重新检查停止状态。" }
-                    : { tone: "sage", text: "任务已终止，文件和记录已保留。" });
-                } catch (err) {
-                  setNotice({ tone: "rose", text: String(err) });
-                } finally {
-                  setStopping(false);
-                  await onRefresh();
-                }
-              }}>{stopping ? "终止中…" : "终止任务"}</button>
+            <button
+              type="button"
+              className="btn"
+              disabled={stopping || isStopUnconfirmed}
+              onClick={() => {
+                setConfirmState({
+                  title: "终止当前任务？",
+                  description: "待审批请求将失效，排队的补充将取消。已修改的文件与历史记录会保留。",
+                  confirmLabel: "确认终止",
+                  tone: "danger",
+                  action: async () => {
+                    setStopping(true);
+                    try {
+                      const result = await client.cancelTask(task.id);
+                      setNotice(
+                        result.task.activeRunId
+                          ? { tone: "amber", text: "尚未确认进程退出，请重新检查停止状态。" }
+                          : { tone: "sage", text: "任务已终止，文件和记录已保留。" }
+                      );
+                    } catch (err) {
+                      setNotice({ tone: "rose", text: String(err) });
+                    } finally {
+                      setStopping(false);
+                      await onRefresh();
+                    }
+                  },
+                });
+              }}
+            >
+              {stopping ? "终止中…" : "终止任务"}
+            </button>
           )}
           {hasWorkspacePanel && (
             <button
@@ -726,7 +873,17 @@ export function TaskWorkspace({
               <span>{rightPanelOpen ? "收起改动" : hasFileChanges ? `查看改动 (${changedCount})` : "查看改动"}</span>
             </button>
           )}
-          <div className="menu-wrap">
+          <TaskOptionsPopover
+            client={client}
+            detail={detail}
+            initialExecutor={initialExecutor}
+            initialRoute={initialRoute}
+            reviewing={reviewing}
+            onReviewDelivery={handleReviewDelivery}
+            onNotice={setNotice}
+            onRefresh={onRefresh}
+          />
+          <div className="menu-wrap" ref={menuWrapRef}>
             <button
               type="button"
               className="icon-btn"
@@ -882,195 +1039,34 @@ export function TaskWorkspace({
         </div>
       </div>
 
-      <div className="canvas-scroll">
+      <div className="canvas-body-wrap">
+      <div className="canvas-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="reading-column">
-          {/* Notion-style clean Document Header */}
+          {/* Slim Document Header (advanced toggles moved to top-right TaskOptionsPopover) */}
           <header className="doc-header">
-            <FileStrip files={detail.attachments}/>
+            <FileStrip files={detail.attachments} />
             <div className="doc-title-row">
               <h1 className="doc-title">{task.title}</h1>
-              {task.progress && (
-                <div className="task-progress">
-                  {task.status === "paused" &&
-                    !task.activeRunId &&
-                    detail.unknownReceipts?.map((item) => (
-                      <div key={item.id}>
-                        请核对「{item.text}」是否已送达
-                        {[false, true].map((requeue) => (
-                          <button
-                            className="btn"
-                            key={String(requeue)}
-                            onClick={async () => {
-                              try {
-                                await client.reconcile(task.id, item.id, requeue);
-                                await onRefresh();
-                              } catch (err) {
-                                setNotice({ tone: "rose", text: String(err) });
-                              }
-                            }}
-                          >
-                            {requeue ? "未送达，重新排队" : "已送达，不重发"}
-                          </button>
-                        ))}
-                      </div>
-                    ))}
-                  <div>
-                    需求 v{task.progress.requirements} · {task.progress.summary}
-                  </div>
-                  {!(["archived", "cancelled"].includes(task.status)) && (
-                    <div>
-                      <button
-                        className="btn btn-ghost"
-                        type="button"
-                        aria-pressed={!!task.progress.shadow}
-                        onClick={async () => {
-                          try {
-                            await client.switchShadow(task.id, !task.progress?.shadow);
-                            await onRefresh();
-                          } catch (err) {
-                            setNotice({ tone: "rose", text: String(err) });
-                          }
-                        }}
-                      >
-                        {task.progress.shadow ? "关闭影子监督" : "开启影子监督"}
-                      </button>
-                      <span>将任务要求和异常进度摘要交给主脑，仅记录建议。每轮最多 3 次，每任务最多 6 次。</span>
-                      {task.progress.shadow && (
-                        <div>已调用 {task.progress.shadow.calls} 次 · {task.progress.shadow.summary ?? "暂无有效建议"}</div>
-                      )}
-                    </div>
-                  )}
-                  {["paused", "ready_for_review", "failed"].includes(task.status) && !task.activeRunId && (
-                    <button
-                      className="btn btn-ghost"
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          await client.switchKernel(task.id, !task.progress?.kernel);
-                          await onRefresh();
-                        } catch (err) {
-                          setNotice({ tone: "rose", text: String(err) });
-                        }
-                      }}
-                    >
-                      {task.progress.kernel ? "切回默认调度" : "试用 TaskKernel 调度"}
-                    </button>
-                  )}
-                  {task.status === "ready_for_review" && (task.directRoot || task.worktreePath) && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost"
-                      disabled={reviewing}
-                      title="将需求、文本附件、AGENTS.md、变更清单和检查摘要交给已配置的主脑。仅供参考，不改变验收结果。"
-                      onClick={async () => {
-                        setReviewing(true);
-                        try {
-                          const { checklist, review } = await client.reviewDelivery(task.id);
-                          const lines = review.findings.map((f) => {
-                            const i = checklist.items[f.item - 1];
-                            return (
-                              i.source +
-                              " · " +
-                              i.assertion +
-                              " · " +
-                              (i.manual ? "人工判断" : f.result) +
-                              " · " +
-                              f.reason
-                            );
-                          });
-                          setNotice({
-                            tone: "amber",
-                            text: [
-                              "旁路复核意见（仅供参考）",
-                              ...lines,
-                              ...review.suggestions.map((s) => "建议 · " + s),
-                            ].join("\n"),
-                          });
-                        } catch (err) {
-                          setNotice({ tone: "rose", text: String(err) });
-                        } finally {
-                          setReviewing(false);
-                        }
-                      }}
-                    >
-                      {reviewing ? "复核中…" : "请主脑独立复核"}
-                    </button>
-                  )}
-                  <details>
-                    <summary>查看进度与校验依据</summary>
-                    {events
-                      .filter((e) =>
-                        (e.eventType === "upstream_diagnostic" && e.payload.kind === "shadow_result") ||
-                        [
-                          "verification",
-                          "run_progress",
-                          "approval_requested",
-                          "run_started",
-                          "run_finished",
-                          "task_supplemented",
-                        ].includes(e.eventType),
-                      )
-                      .slice(-30)
-                      .reverse()
-                      .map((e) => (
-                        <div key={e.seq}>
-                          #{e.seq} · {e.createdAt} ·{" "}
-                          {e.payload.kind === "shadow_result"
-                            ? `历史监督 · ${e.payload.triggers} · 依据 #${e.payload.sources} · ${e.payload.durationMs}ms · ${e.payload.summary}`
-                            : e.eventType === "verification"
-                            ? [e.payload.command, e.payload.status, e.payload.reason, e.payload.artifactId]
-                                .filter(Boolean)
-                                .join(" · ")
-                            : friendlyEventSummary(e.eventType, e.payload)}
-                        </div>
-                      ))}
-                  </details>
-                </div>
-              )}
             </div>
+
             <div className="doc-meta-line">
-              {detail.cost?.notices?.map(msg=><span role="alert" key={msg}>{msg}</span>)}
-              {detail.cost && <details className="context-receipt">
-                <summary>已知 {detail.cost.total.toLocaleString()} Token · 覆盖 {detail.cost.known}/{detail.cost.rows.length}
-                  {detail.cost.budget>0 && (detail.cost.total>=detail.cost.budget?" · 已达预算":" · 预算 "+detail.cost.budget)}
-                </summary>
-                <p>统计执行轮次和主脑调用，未上报的用量不计入。重复查询或读取 {detail.cost.duplicates} 次。工具级 Token 未单独上报，无法拆分。</p>
-                {(task.progress?.shadow || detail.cost.rows.some(r => r.role === "监督")) && (
-                  <p>监督用量占执行用量 {detail.cost.supervisionRatio == null
-                    ? "未知（用量缺失或执行用量为零）"
-                    : (detail.cost.supervisionRatio * 100).toFixed(1) + "%"}</p>
-                )}
-                {detail.cost.rows.map(r=><div key={r.id}>{r.role} · {r.model} · 输入 {r.usage?.inputTokens??"未知"} · 缓存读 {r.usage?.cachedReadTokens??"未知"} · 缓存写 {r.usage?.cachedWriteTokens??"未知"} · 输出 {r.usage?.outputTokens??"未知"} · 其中推理 {r.usage?.thoughtTokens??"未知"} · 合计 {r.usage?.totalTokens??"未知"}</div>)}
-                {[detail.cost, detail.cost.project].map((scope,i)=>scope && <form key={task.id+"/"+i+"/"+scope.budget} onSubmit={event=>{
-                  event.preventDefault();
-                  const limit=Number(new FormData(event.currentTarget).get("limit"));
-                  if(Number.isSafeInteger(limit)&&limit>=0)void perform(()=>client.changeTask(task.id,"budget",{limit,project:i===1}));
-                }}>
-                  <label>{i?"项目":"任务"}已用 {scope.total.toLocaleString()} Token {scope.budget>0 && scope.total>=scope.budget?" · 已达预算":""} · 提醒阈值
-                    <input type="number" name="limit" required min="0" step="1" defaultValue={scope.budget}/>
-                  </label>
-                  <button type="submit" disabled={busy} className="btn">保存提醒</button>
-                </form>)}
-                <small>设为 0 可关闭提醒。超出阈值不会中止执行或更换模型。</small>
-              </details>}
-              {detail.parent && <button className="btn" onClick={()=>onOpenTask(detail.parent!)}>来源任务</button>}
-              {detail.children?.map((id,i)=><button key={id} className="btn" onClick={()=>onOpenTask(id)}>后续任务 {i+1}</button>)}
-              {detail.acceptances?.map((a,i)=><details key={a.runId} className="context-receipt"><summary>第 {i+1} 轮已验收 · {a.verification}</summary>{a.at} · {a.files?.join("、")} · {runs.find(r=>r.id===a.runId)?.resultSummary}</details>)}
-              <span>项目 {project?.name ?? "全局"}</span>
+              <span className={`pill ${statusTone(task.status)}`}>{friendlyStatusLabel(task.status, latestRun?.delivery)}</span>
+              {task.progress?.shadow && (
+                <span className="pill blue" title={task.progress.shadow.summary ?? "影子监督已开启"}>
+                  影子监督 · {task.progress.shadow.calls}次
+                </span>
+              )}
+              {task.progress?.kernel && <span className="pill blue">TaskKernel</span>}
+              <span className="meta-sep">·</span>
+              <span>{project?.name ?? "全局"}</span>
               {task.targetBranch && (
                 <>
                   <span className="meta-sep">·</span>
-                  <span>分支 {task.targetBranch}</span>
+                  <span className="mono">{task.targetBranch}</span>
                 </>
               )}
               <span className="meta-sep">·</span>
-              <span>协作助理 {collaborators}</span>
-              {initialExecutor && typeof initialRoute?.reason === "string" && (
-                <details className="context-receipt">
-                  <summary>首次派发 · {friendlyExecutorName(initialExecutor)}{typeof initialRoute.modelId === "string" ? ` · ${initialRoute.modelId}` : ""}</summary>
-                  <div>分流说明：{initialRoute.reason}</div>
-                </details>
-              )}
+              <span>{collaborators}</span>
               {latestRun?.modelId && (
                 <>
                   <span className="meta-sep">·</span>
@@ -1080,40 +1076,118 @@ export function TaskWorkspace({
                   </span>
                 </>
               )}
-              <span className="meta-sep">·</span>
-              <span className={`pill ${statusTone(task.status)}`}>{friendlyStatusLabel(task.status, latestRun?.delivery)}</span>
-                <select
-                  aria-label="本任务审批方式"
-                  className="agent-select"
-                  style={{
-                    fontSize: "11.5px",
-                    padding: "2px 6px",
-                    color:
-                      approvalPolicyTone(displayPolicy) === "rose"
-                        ? "var(--rose)"
-                        : approvalPolicyTone(displayPolicy) === "amber"
-                          ? "var(--amber)"
-                          : undefined,
-                  }}
-                  disabled={isClosed}
-                  value={displayPolicy}
-                  onChange={(e) => void handleChangeApprovalPolicy(e.target.value as ApprovalPolicy)}
-                >
-                  {APPROVAL_POLICY_OPTIONS.map((opt) => {
-                    const isolatedOnly = !!task.directRoot && opt.value === "full_auto";
-                    const disabled = isolatedOnly || (opt.requiresGitIsolation && !project?.isGitRepo);
-                    return (
-                      <option key={opt.value} value={opt.value} disabled={disabled}>
-                        审批：{opt.shortLabel}
-                        {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git）" : ""}
-                      </option>
-                    );
-                  })}
-                </select>
+              <select
+                aria-label="本任务审批方式"
+                className="agent-select"
+                style={{
+                  minBlockSize: 26,
+                  fontSize: "11.5px",
+                  padding: "2px 7px",
+                  color:
+                    approvalPolicyTone(displayPolicy) === "rose"
+                      ? "var(--rose)"
+                      : approvalPolicyTone(displayPolicy) === "amber"
+                        ? "var(--amber)"
+                        : undefined,
+                }}
+                disabled={isClosed}
+                value={displayPolicy}
+                onChange={(e) => void handleChangeApprovalPolicy(e.target.value as ApprovalPolicy)}
+              >
+                {APPROVAL_POLICY_OPTIONS.map((opt) => {
+                  const isolatedOnly = !!task.directRoot && opt.value === "full_auto";
+                  const disabled = isolatedOnly || (opt.requiresGitIsolation && !project?.isGitRepo);
+                  return (
+                    <option key={opt.value} value={opt.value} disabled={disabled}>
+                      审批：{opt.shortLabel}
+                      {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git）" : ""}
+                    </option>
+                  );
+                })}
+              </select>
+              {detail.cost && (
+                <TaskCostPopover
+                  taskId={task.id}
+                  cost={detail.cost}
+                  hasShadow={Boolean(task.progress?.shadow)}
+                  busy={busy}
+                  onSaveBudget={(limit, isProject) =>
+                    void perform(() => client.changeTask(task.id, "budget", { limit, project: isProject }))
+                  }
+                />
+              )}
             </div>
 
+            {detail.cost?.notices?.map((msg) => (
+              <div key={msg} className="delivery-bar amber" style={{ padding: "8px 12px", fontSize: "12.5px" }} role="alert">
+                {msg}
+              </div>
+            ))}
+
+            {task.progress && (
+              <div className="task-progress-strip">
+                <span>
+                  需求 v{task.progress.requirements} · {task.progress.summary}
+                </span>
+                {task.progress.shadow?.summary && (
+                  <span style={{ color: "var(--blue)" }}>· 监督建议：{task.progress.shadow.summary}</span>
+                )}
+              </div>
+            )}
+
+            {task.status === "paused" &&
+              !task.activeRunId &&
+              !!detail.unknownReceipts?.length &&
+              detail.unknownReceipts.map((item) => (
+                <div key={item.id} className="delivery-bar amber" style={{ padding: "9px 12px" }}>
+                  <span style={{ fontSize: "13px" }}>请核对「{item.text}」是否已送达</span>
+                  <div className="delivery-bar-actions">
+                    {[false, true].map((requeue) => (
+                      <button
+                        type="button"
+                        className={`btn ${requeue ? "btn-primary" : ""}`}
+                        key={String(requeue)}
+                        onClick={async () => {
+                          try {
+                            await client.reconcile(task.id, item.id, requeue);
+                            await onRefresh();
+                          } catch (err) {
+                            setNotice({ tone: "rose", text: String(err) });
+                          }
+                        }}
+                      >
+                        {requeue ? "未送达，重新排队" : "已送达，不重发"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+
+            {(detail.parent || Boolean(detail.children?.length) || Boolean(detail.acceptances?.length)) && (
+              <div className="task-links-row">
+                {detail.parent && (
+                  <button type="button" className="btn btn-ghost" style={{ minBlockSize: 26, padding: "2px 8px", fontSize: "12px" }} onClick={() => onOpenTask(detail.parent!)}>
+                    来源任务
+                  </button>
+                )}
+                {detail.children?.map((id, i) => (
+                  <button key={id} type="button" className="btn btn-ghost" style={{ minBlockSize: 26, padding: "2px 8px", fontSize: "12px" }} onClick={() => onOpenTask(id)}>
+                    后续任务 {i + 1}
+                  </button>
+                ))}
+                {detail.acceptances?.map((a, i) => (
+                  <details key={a.runId} className="context-receipt" style={{ fontSize: "12px" }}>
+                    <summary>
+                      第 {i + 1} 轮已验收 · {a.verification}
+                    </summary>
+                    {a.at} · {a.files?.join("、")} · {runs.find((r) => r.id === a.runId)?.resultSummary}
+                  </details>
+                ))}
+              </div>
+            )}
+
             {task.constraints.length > 0 && (
-              <div className="constraints-strip" style={{ marginBlockStart: 4 }}>
+              <div className="constraints-strip">
                 {task.constraints.map((c, idx) => (
                   <span key={`${idx}_${c}`} className="pill amber">
                     约束：{c}
@@ -1124,7 +1198,7 @@ export function TaskWorkspace({
 
             {/* M2-P04: Visible & revocable task-scoped allow_for_task patterns */}
             {taskAllowPatterns.length > 0 && (
-              <div className="constraints-strip" style={{ marginBlockStart: 4 }}>
+              <div className="constraints-strip">
                 <span style={{ fontSize: "12px", color: "var(--ink-muted)" }}>本任务已放行同类：</span>
                 {taskAllowPatterns.map((pat) => (
                   <button
@@ -1369,9 +1443,12 @@ export function TaskWorkspace({
             </section>
           )}
 
-          {/* Calm Delivery Summary Bar when actual file changes exist */}
-          {["ready_for_review","accepted"].includes(task.status) && hasFileChanges && (
-            <section className="delivery-bar" aria-label="交付验收摘要">
+          {/* Calm Delivery Summary Bar (deduplicates actions when right ChangesPanel is already open) */}
+          {["ready_for_review", "accepted"].includes(task.status) && hasFileChanges && (
+            <section
+              className={`delivery-bar ${rightPanelOpen ? "compact" : ""}`}
+              aria-label="交付验收摘要"
+            >
               <div className="delivery-bar-text" style={{ flexWrap: "wrap" }}>
                 <Check size={16} style={{ color: "var(--sage)", flexShrink: 0 }} aria-hidden="true" />
                 <span>改动了 {changedCount} 个文件</span>
@@ -1402,136 +1479,161 @@ export function TaskWorkspace({
                 </span>
               </div>
               <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  disabled={verifying}
-                  onClick={() => void handleVerify()}
-                >
-                  <FlaskConical size={13} aria-hidden="true" />
-                  <span>{verifying ? "校验中…" : "运行校验"}</span>
-                </button>
-                <button type="button" className="btn" onClick={() => onToggleRightPanel(true)}>
-                  查看改动
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={merging || verifying}
-                  title="将改动直接应用到本地工作区，不自动生成 Git Commit"
-                  onClick={() => void handleQuickApply()}
-                >
-                  {merging ? "应用中…" : "应用改动（不提交）"}
-                </button>
-              </div>
-            </section>
-          )}
-
-          {!isRunning && !isStopUnconfirmed && !task.activeRunId && <div className="delivery-bar-actions" style={{flexWrap:"wrap"}}>
-            {task.status==="ready_for_review" && (task.directRoot||hasFileChanges) && <button className="btn btn-primary" disabled={busy} onClick={()=>void accept()}>验收通过，保留会话</button>}
-            {task.status==="accepted" && <button className="btn" onClick={()=>void handleComplete()}>归档任务</button>}
-            {task.status==="archived" && <button className="btn" disabled={busy} onClick={()=>void perform(()=>client.changeTask(task.id,"restore"))}>恢复归档</button>}
-            {["accepted","archived"].includes(task.status) && project &&
-              <button className="btn" onClick={()=>setFollow({goal:"",round:detail.acceptances?.at(-1)?.runId,note:referenceFor(detail.acceptances?.at(-1)?.runId)})}>创建后续任务</button>}
-            {!task.directRoot && project?.isGitRepo && !isClosed && task.status!=="queued" &&
-              <BasePicker projectId={project.id} client={client} update onSelect={v=>v&&perform(()=>client.changeTask(task.id,"baseline",v))}/>}
-            {detail.hasPreviousBase && !isClosed && <button className="btn" onClick={()=>void perform(()=>client.changeTask(task.id,"baseline","rollback"))}>切回上一工作区</button>}
-          </div>}
-          {follow && <section style={{padding:12}}>
-            <p>来源任务 · {task.title} · {project?.name}</p>
-            {!!detail.acceptances?.length && <label>引用轮次<select value={follow.round} onChange={e=>setFollow({...follow,round:e.target.value,note:referenceFor(e.target.value)})}>
-              {detail.acceptances.map((a,i)=><option key={a.runId} value={a.runId}>第 {i+1} 轮 · {a.at}</option>)}
-            </select></label>}
-            <label>引用材料 · 可删减<textarea className="composer-input" rows={4} value={follow.note} maxLength={6000} onChange={e=>setFollow({...follow,note:e.target.value})}/></label>
-            <label>新任务要求<textarea className="composer-input" rows={2} value={follow.goal} onChange={e=>setFollow({...follow,goal:e.target.value})}/></label>
-            <button className="btn" onClick={()=>setFollow(undefined)}>取消</button>
-            <button className="btn btn-primary" disabled={busy||!follow.goal.trim()} onClick={async()=>{setBusy(true);try{await onFollow(follow.goal,follow.note)}finally{setBusy(false)}}}>通过主脑派发 · {task.directRoot?"直接开发":"隔离开发"}</button>
-          </section>}
-          {task.directRoot && (
-            <section aria-label="直接开发交付" style={{ padding: 12, maxHeight: "35vh", overflow: "auto" }}>
-              <div>
-                直接开发 · {task.directRoot} · {task.targetBranch}
-              </div>
-              {detail.directChanges?.interrupted && <strong>写入中断，请人工核对文件和恢复记录</strong>}
-              {!detail.directChanges?.interrupted && (
-                <div>
-                  {detail.directChanges?.edits.length ? `本轮已写入 ${detail.directChanges.edits.length} 个文件` : task.status==="accepted"?"本轮已验收，文件保留在项目中":"本轮暂无未验收的改动"}
-                  {task.status === "paused" && !detail.directChanges?.draftCount && " · 暂无可恢复的草稿"}
-                  {!!detail.directChanges?.draftCount && (
-                    <details>
-                      <summary>{detail.directChanges.draftCount} 个未写入片段 · {detail.directChanges.draftPaths?.length} 个文件</summary>
-                      {!isClosed && <div>继续时将提供全部片段索引，子代理可按需读取并复用。</div>}
-                      {lastBlocked && (
-                        <div className="delivery-bar amber">
-                          最近一次受阻的交付消耗了 {lastBlocked.usage?.totalTokens?.toLocaleString()} Token（含缓存读取），重试会产生额外用量。
-                        </div>
-                      )}
-                      {detail.directChanges.draftPaths?.map(path => <div key={path}>{path}</div>)}
-                      {canClearDrafts && (
-                        <button className="btn" onClick={async () => {
-                          if (!window.confirm("清除当前任务全部未写入的草稿？此操作无法撤销，已写入的文件和任务历史将保留。")) return;
-                          try {
-                            await client.discardDirectDrafts(task.id, draftVersion);
-                            await onRefresh();
-                            setNotice({ tone: "sage", text: "未写入的草稿已清除。" });
-                          } catch (err) {
-                            setNotice({ tone: "amber", text: String(err) });
-                          }
-                        }}>清除草稿</button>
-                      )}
-                    </details>
-                  )}
-                </div>
-              )}
-              {detail.directChanges?.edits.map((e) => (
-                <details key={e.path}>
-                  <summary>{e.path} · 查看本次差异</summary>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-                    <pre style={{ overflow: "auto" }}>
-                      修改前{"\n"}
-                      {e.before ?? "（新文件）"}
-                    </pre>
-                    <pre style={{ overflow: "auto" }}>
-                      修改后{"\n"}
-                      {e.after}
-                    </pre>
-                  </div>
-                </details>
-              ))}
-              <div className="delivery-bar-actions">
-                <span>
-                  {detail.directChanges?.verification === "stale"
-                    ? "校验已失效"
-                    : detail.directChanges?.verification === "verified_pass"
-                      ? "校验通过"
-                      : detail.directChanges?.verification === "failed"
-                        ? "校验失败"
-                        : "未校验"}
-                </span>
-                {!isRunning && !isStopUnconfirmed && task.status !== "archived" && (
+                {rightPanelOpen ? (
+                  <span style={{ fontSize: "12px", color: "var(--ink-secondary)" }}>
+                    已在右侧审阅栏中操作校验与交付
+                  </span>
+                ) : (
                   <>
-                    <button className="btn" disabled={verifying} onClick={() => void handleVerify()}>
-                      运行校验
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      disabled={verifying}
+                      onClick={() => void handleVerify()}
+                    >
+                      <FlaskConical size={13} aria-hidden="true" />
+                      <span>{verifying ? "校验中…" : "运行校验"}</span>
+                    </button>
+                    <button type="button" className="btn" onClick={() => onToggleRightPanel(true)}>
+                      查看改动
                     </button>
                     <button
-                      className="btn"
-                      disabled={verifying || !detail.directChanges?.edits.length}
-                      onClick={async () => {
-                        if (!window.confirm("撤销本轮未验收的改动？已验收的成果会保留。如有外部修改将停止。")) return;
-                        try {
-                          await client.undoDirect(task.id);
-                          await onRefresh();
-                        } catch (err) {
-                          setNotice({ tone: "amber", text: String(err) });
-                        }
-                      }}
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={merging || verifying}
+                      title="将改动直接应用到本地工作区，不自动生成 Git Commit"
+                      onClick={() => void handleQuickApply()}
                     >
-                      撤销本次改动
+                      {merging ? "应用中…" : "应用改动（不提交）"}
                     </button>
                   </>
                 )}
               </div>
             </section>
+          )}
+
+          {!isRunning && !isStopUnconfirmed && !task.activeRunId && (
+            <div className="delivery-bar-actions" style={{ flexWrap: "wrap" }}>
+              {task.status === "ready_for_review" && (task.directRoot || hasFileChanges) && (
+                <button
+                  type="button"
+                  className={`btn ${hasFileChanges && !task.directRoot ? "" : "btn-primary"}`}
+                  disabled={busy}
+                  onClick={() => void accept()}
+                >
+                  验收通过，保留会话
+                </button>
+              )}
+              {task.status === "accepted" && (
+                <button type="button" className="btn" onClick={handleComplete}>
+                  归档任务
+                </button>
+              )}
+              {task.status === "archived" && (
+                <button type="button" className="btn" disabled={busy} onClick={() => void perform(() => client.changeTask(task.id, "restore"))}>
+                  恢复归档
+                </button>
+              )}
+              {["accepted", "archived"].includes(task.status) && project && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() =>
+                    setFollow({
+                      goal: "",
+                      round: detail.acceptances?.at(-1)?.runId,
+                      note: referenceFor(detail.acceptances?.at(-1)?.runId),
+                    })
+                  }
+                >
+                  创建后续任务
+                </button>
+              )}
+              {!task.directRoot && project?.isGitRepo && !isClosed && task.status !== "queued" && (
+                <BasePicker
+                  projectId={project.id}
+                  client={client}
+                  update
+                  placement="down"
+                  onSelect={(v) => v && void perform(() => client.changeTask(task.id, "baseline", v))}
+                />
+              )}
+              {detail.hasPreviousBase && !isClosed && (
+                <button type="button" className="btn" onClick={() => void perform(() => client.changeTask(task.id, "baseline", "rollback"))}>
+                  切回上一工作区
+                </button>
+              )}
+            </div>
+          )}
+
+          {follow && (
+            <FollowupFormCard
+              task={task}
+              project={project}
+              acceptances={detail.acceptances}
+              value={follow}
+              busy={busy}
+              onChangeRound={(roundId) => setFollow({ ...follow, round: roundId, note: referenceFor(roundId) })}
+              onChangeNote={(note) => setFollow({ ...follow, note })}
+              onChangeGoal={(goal) => setFollow({ ...follow, goal })}
+              onCancel={() => setFollow(undefined)}
+              onSubmit={async () => {
+                setBusy(true);
+                try {
+                  await onFollow(follow.goal, follow.note);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            />
+          )}
+
+          {task.directRoot && (
+            <DirectDeliveryCard
+              task={task}
+              directChanges={detail.directChanges}
+              lastBlocked={lastBlocked}
+              isRunning={isRunning}
+              isClosed={isClosed}
+              isStopUnconfirmed={isStopUnconfirmed}
+              verifying={verifying}
+              canClearDrafts={Boolean(canClearDrafts)}
+              onVerify={() => void handleVerify()}
+              onRequestClearDrafts={() => {
+                setConfirmState({
+                  title: "清除未写入的草稿？",
+                  description: "将清除当前任务全部未写入的草稿片段且无法撤销；已写入的文件和任务历史会保留。",
+                  confirmLabel: "确认清除",
+                  tone: "danger",
+                  action: async () => {
+                    try {
+                      if (!draftVersion) return;
+                      await client.discardDirectDrafts(task.id, draftVersion);
+                      await onRefresh();
+                      setNotice({ tone: "sage", text: "未写入的草稿已清除。" });
+                    } catch (err) {
+                      setNotice({ tone: "amber", text: String(err) });
+                    }
+                  },
+                });
+              }}
+              onRequestUndo={() => {
+                setConfirmState({
+                  title: "撤销本轮未验收的改动？",
+                  description: "已验收的成果会保留。若文件期间有外部修改，撤销将自动停止以保护本地内容。",
+                  confirmLabel: "确认撤销",
+                  tone: "amber",
+                  action: async () => {
+                    try {
+                      await client.undoDirect(task.id);
+                      await onRefresh();
+                    } catch (err) {
+                      setNotice({ tone: "amber", text: String(err) });
+                    }
+                  },
+                });
+              }}
+            />
           )}
           {/* Zero-file-diff completion bar (read-only tasks OR writable tasks that produced no code edits) */}
           {(task.status === "ready_for_review" || task.status === "answered") &&
@@ -1656,89 +1758,26 @@ export function TaskWorkspace({
               </section>
             )}
 
-            {/* Inline Calm Approval Card when assistant needs user confirmation */}
+            {/* Inline Calm Approval Card (decision buttons prioritized above raw JSON) */}
             {pendingApprovals.map((apr) => (
-              <section key={apr.id} className="approval-box" aria-live="polite">
-                <div className="approval-title">
-                  <span>需要你的确认：{apr.toolSummary}</span>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    style={{ fontSize: "12.5px" }}
-                    onClick={() => {
-                      setShowProcess(true);
-                      setShowMiniTerminal(true);
-                    }}
-                  >
-                    在终端查看
-                  </button>
-                </div>
-                {approvalReasons.has(apr.id) && <p>{approvalReasons.get(apr.id)}</p>}
-                {Object.keys(apr.toolArgs).length > 0 && (
-                  <pre className="approval-code">{JSON.stringify(apr.toolArgs, null, 2)}</pre>
-                )}
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <input
-                    type="text"
-                    className="field-input"
-                    style={{ fontSize: "12.5px" }}
-                    placeholder="可选：拒绝时填写修正意见（例如：别跑全量测试，只跑单元测试）"
-                    value={rejectReasonByApproval[apr.id] ?? ""}
-                    onChange={(e) =>
-                      setRejectReasonByApproval((prev) => ({ ...prev, [apr.id]: e.target.value }))
-                    }
-                  />
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={resolvingApprovalId === apr.id}
-                      onClick={async () => {
-                        setResolvingApprovalId(apr.id);
-                        try {
-                          await onResolveApproval(apr.id, apr.runId, "allow_once");
-                        } finally {
-                          setResolvingApprovalId(null);
-                        }
-                      }}
-                    >
-                      允许这次
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={resolvingApprovalId === apr.id}
-                      title="仅在当前任务内自动放行同类安全操作，换任务或重启后自动失效"
-                      onClick={async () => {
-                        setResolvingApprovalId(apr.id);
-                        try {
-                          await onResolveApproval(apr.id, apr.runId, "allow_for_task");
-                        } finally {
-                          setResolvingApprovalId(null);
-                        }
-                      }}
-                    >
-                      本任务放行同类
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={resolvingApprovalId === apr.id}
-                      onClick={async () => {
-                        setResolvingApprovalId(apr.id);
-                        try {
-                          const reason = rejectReasonByApproval[apr.id]?.trim() || undefined;
-                          await onResolveApproval(apr.id, apr.runId, "reject_once", reason);
-                        } finally {
-                          setResolvingApprovalId(null);
-                        }
-                      }}
-                    >
-                      拒绝这次
-                    </button>
-                  </div>
-                </div>
-              </section>
+              <TaskApprovalCard
+                key={apr.id}
+                approval={apr}
+                reason={approvalReasons.get(apr.id)}
+                resolving={resolvingApprovalId === apr.id}
+                onOpenTerminal={() => {
+                  setShowProcess(true);
+                  setShowMiniTerminal(true);
+                }}
+                onResolve={async (approvalId, runId, decision, reason) => {
+                  setResolvingApprovalId(approvalId);
+                  try {
+                    await onResolveApproval(approvalId, runId, decision, reason);
+                  } finally {
+                    setResolvingApprovalId(null);
+                  }
+                }}
+              />
             ))}
 
             {/* Quiet Progressive Disclosure for Execution Process & Optional Terminal */}
@@ -1829,6 +1868,13 @@ export function TaskWorkspace({
             <div ref={bottomRef} />
           </section>
         </div>
+      </div>
+      {showJumpButton && (
+        <button type="button" className="scroll-bottom-fab" onClick={() => scrollToBottom()}>
+          <ArrowDown size={13} aria-hidden="true" />
+          <span>回到底部</span>
+        </button>
+      )}
       </div>
 
       {/* Subagent-Level Append / Supplement Composer */}
@@ -1939,124 +1985,75 @@ export function TaskWorkspace({
         </div>
       </footer>
 
+      {/* Unified generic ConfirmDialog for archive / cancel / undo / failed-verify actions */}
+      <ConfirmDialog
+        open={confirmState !== null}
+        title={confirmState?.title ?? ""}
+        description={<p>{confirmState?.description ?? ""}</p>}
+        confirmLabel={confirmState?.confirmLabel}
+        tone={confirmState?.tone ?? "primary"}
+        busy={confirmBusy}
+        onCancel={() => setConfirmState(null)}
+        onConfirm={async () => {
+          if (!confirmState || confirmBusy) return;
+          const run = confirmState.action;
+          setConfirmBusy(true);
+          try {
+            setConfirmState(null);
+            await run();
+          } finally {
+            setConfirmBusy(false);
+          }
+        }}
+      />
+
       {/* M2-07: Explicit pause-and-apply confirmation when active run locks native approval policy */}
-      {pendingPolicyPauseConfirm && (
-        <div
-          className="modal-backdrop"
-          role="presentation"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setPendingPolicyPauseConfirm(null);
-          }}
-        >
-          <div className="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="policy-pause-title">
-            <div className="modal-header">
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <AlertTriangle size={17} style={{ color: "var(--amber)", flexShrink: 0 }} aria-hidden="true" />
-                <h2 id="policy-pause-title" className="modal-title">
-                  需先暂停当前轮次才能切换审批方式
-                </h2>
-              </div>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="关闭"
-                onClick={() => setPendingPolicyPauseConfirm(null)}
-              >
-                <X size={15} aria-hidden="true" />
-              </button>
-            </div>
-            <div className="modal-body" style={{ fontSize: "13.5px", color: "var(--ink-secondary)", lineHeight: 1.65 }}>
-              <p style={{ margin: 0 }}>
-                当前运行中的轮次在启动时已锁定底层执行器的原生审批级别，无法在中途热切换至
-                <strong>「{friendlyApprovalPolicyLabel(pendingPolicyPauseConfirm)}」</strong>。
-              </p>
-              <p style={{ margin: 0 }}>
-                点击确认后，系统将立即暂停当前轮次、确认进程安全退出，旧审批将失效。切换后需手动点击继续，系统不会自动重试。
-              </p>
-            </div>
-            <div className="modal-footer" style={{ justifyContent: "flex-end" }}>
-              <button
-                type="button"
-                className="btn"
-                autoFocus
-                onClick={() => setPendingPolicyPauseConfirm(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => {
-                  const target = pendingPolicyPauseConfirm;
-                  setPendingPolicyPauseConfirm(null);
-                  void applyApprovalPolicy(target, "pause_and_apply");
-                }}
-              >
-                暂停并应用新策略
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={pendingPolicyPauseConfirm !== null}
+        title="需先暂停当前轮次才能切换审批方式"
+        tone="amber"
+        confirmLabel="暂停并应用新策略"
+        onCancel={() => setPendingPolicyPauseConfirm(null)}
+        onConfirm={() => {
+          const target = pendingPolicyPauseConfirm;
+          setPendingPolicyPauseConfirm(null);
+          if (target) void applyApprovalPolicy(target, "pause_and_apply");
+        }}
+        description={
+          <>
+            <p>
+              当前运行中的轮次在启动时已锁定底层执行器的原生审批级别，无法在中途热切换至
+              <strong>「{pendingPolicyPauseConfirm ? friendlyApprovalPolicyLabel(pendingPolicyPauseConfirm) : ""}」</strong>。
+            </p>
+            <p>
+              点击确认后，系统将立即暂停当前轮次、确认进程安全退出，旧审批将失效。切换后需手动点击继续，系统不会自动重试。
+            </p>
+          </>
+        }
+      />
 
       {/* M2-P04: Explicit secondary confirmation before enabling full_auto */}
-      {pendingFullAutoConfirm && (
-        <div
-          className="modal-backdrop"
-          role="presentation"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setPendingFullAutoConfirm(false);
-          }}
-        >
-          <div className="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="full-auto-title">
-            <div className="modal-header">
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <AlertTriangle size={17} style={{ color: "var(--rose)", flexShrink: 0 }} aria-hidden="true" />
-                <h2 id="full-auto-title" className="modal-title">
-                  确认切换为「完全跳过审批」？
-                </h2>
-              </div>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="关闭"
-                onClick={() => setPendingFullAutoConfirm(false)}
-              >
-                <X size={15} aria-hidden="true" />
-              </button>
-            </div>
-            <div className="modal-body" style={{ fontSize: "13.5px", color: "var(--ink-secondary)", lineHeight: 1.65 }}>
-              <p style={{ margin: 0 }}>
-                开启后，后续运行将直接透传 CLI 在 <strong>Git 独立分支沙箱</strong>{" "}
-                内跳过工具审批，不再逐条弹窗确认。
-              </p>
-              <p style={{ margin: 0 }}>
-                仅影响后续新发起的运行与审批，待处理审批仍需手动处理。日常开发建议优先使用「工作区自动审批」。
-              </p>
-            </div>
-            <div className="modal-footer" style={{ justifyContent: "flex-end" }}>
-              <button
-                type="button"
-                className="btn"
-                autoFocus
-                onClick={() => setPendingFullAutoConfirm(false)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="btn btn-danger"
-                onClick={() => {
-                  setPendingFullAutoConfirm(false);
-                  void applyApprovalPolicy("full_auto");
-                }}
-              >
-                确认切换为跳过审批
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={pendingFullAutoConfirm}
+        title="确认切换为「完全跳过审批」？"
+        tone="danger"
+        confirmLabel="确认切换为跳过审批"
+        onCancel={() => setPendingFullAutoConfirm(false)}
+        onConfirm={() => {
+          setPendingFullAutoConfirm(false);
+          void applyApprovalPolicy("full_auto");
+        }}
+        description={
+          <>
+            <p>
+              开启后，后续运行将直接透传 CLI 在 <strong>Git 独立分支沙箱</strong> 内跳过工具审批，不再逐条弹窗确认。
+            </p>
+            <p>
+              仅影响后续新发起的运行与审批，待处理审批仍需手动处理。日常开发建议优先使用「工作区自动审批」。
+            </p>
+          </>
+        }
+      />
     </>
   );
 }

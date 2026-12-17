@@ -7,6 +7,7 @@ import { ContextPreview } from "./ContextPreview.tsx";
 import { approvalForDelivery } from "@personal-agent/shared";
 import type { ContextSelection, ApprovalPolicy, CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
 import {
+  ArrowDown,
   ArrowUp,
   ArrowUpRight,
   CornerDownRight,
@@ -23,6 +24,8 @@ import {
   friendlyStatusLabel,
   statusTone,
 } from "../lib/labels.ts";
+import { useStickToBottom } from "../lib/useStickToBottom.ts";
+import { ConfirmDialog } from "./AppDialog.tsx";
 import { MarkdownContent } from "./MarkdownContent.tsx";
 import { ModelPickerPopover } from "./ModelPickerPopover.tsx";
 
@@ -146,6 +149,8 @@ export function GlobalAssistantView({
 }: GlobalAssistantViewProps) {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [clearingFeed, setClearingFeed] = useState(false);
   const pendingKey = feed.findLast(item => item.status === "pending")?.id;
   const stop = async () => {
     if (!pendingKey) return;
@@ -161,11 +166,10 @@ export function GlobalAssistantView({
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
   }, [pendingKey, onStopAssistant]);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [feed]);
+  const lastFeedItem = feed[feed.length - 1];
+  const { scrollRef, bottomRef, showJumpButton, handleScroll, scrollToBottom } = useStickToBottom(
+    `${feed.length}:${lastFeedItem?.id ?? ""}:${lastFeedItem?.status ?? ""}`
+  );
 
   const effectiveScope = activeProject && scope === "project" ? "project" : "all";
   const scopeLabel = effectiveScope === "project" && activeProject ? projectLabel(activeProject,projects) : "全部项目";
@@ -198,6 +202,7 @@ export function GlobalAssistantView({
     onChangeDraft("");
     setSending(true);
     setError(null);
+    scrollToBottom();
     try {
       await onSubmitAssistant({
         attachments:uploads.files.length?uploads.files:undefined,
@@ -280,7 +285,8 @@ export function GlobalAssistantView({
   return (
     <>
       <div className="canvas-top-strip" />
-      <div className="canvas-scroll">
+      <div className="canvas-body-wrap">
+      <div className="canvas-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="reading-column">
           <header className="doc-header">
             <div className="doc-title-row">
@@ -290,7 +296,7 @@ export function GlobalAssistantView({
                   type="button"
                   className="btn btn-ghost"
                   style={{ fontSize: "12.5px" }}
-                  onClick={() => void onClearFeed()}
+                  onClick={() => setClearConfirmOpen(true)}
                 >
                   <Trash2 size={13} aria-hidden="true" />
                   <span>
@@ -335,11 +341,16 @@ export function GlobalAssistantView({
           </header>
 
           {projectBanner && (
-            <div className={`delivery-bar ${projectBanner.tone === "sage" ? "" : "amber"}`} role="status">
-              <span style={{ fontSize: "13px" }}>{projectBanner.text}</span>
+            <div
+              className={`delivery-bar ${projectBanner.tone === "sage" ? "" : "amber"}`}
+              style={{ flexWrap: "nowrap", alignItems: "flex-start" }}
+              role="status"
+            >
+              <span style={{ flex: 1, minInlineSize: 0, fontSize: "13px" }}>{projectBanner.text}</span>
               <button
                 type="button"
                 className="icon-btn"
+                style={{ flexShrink: 0, marginBlockStart: -2 }}
                 aria-label="关闭提示"
                 onClick={onDismissBanner}
               >
@@ -639,6 +650,40 @@ export function GlobalAssistantView({
           </section>
         </div>
       </div>
+      {showJumpButton && (
+        <button type="button" className="scroll-bottom-fab" onClick={() => scrollToBottom()}>
+          <ArrowDown size={13} aria-hidden="true" />
+          <span>回到底部</span>
+        </button>
+      )}
+      </div>
+
+      <ConfirmDialog
+        open={clearConfirmOpen}
+        title={
+          effectiveScope === "project" && activeProject
+            ? `清空「${activeProject.name}」的助理对话？`
+            : "清空全部项目的助理对话？"
+        }
+        tone="danger"
+        confirmLabel="确认清空"
+        busy={clearingFeed}
+        onCancel={() => setClearConfirmOpen(false)}
+        onConfirm={async () => {
+          setClearingFeed(true);
+          try {
+            await onClearFeed();
+            setClearConfirmOpen(false);
+          } finally {
+            setClearingFeed(false);
+          }
+        }}
+        description={
+          <p>
+            仅清除当前范围的主对话历史记录，不会删除已派发的子代理任务或本地代码文件。
+          </p>
+        }
+      />
 
       <footer className="composer-dock">
         <div className="composer-box" {...uploads.handlers}>
@@ -696,27 +741,16 @@ export function GlobalAssistantView({
             />
           </div>
 
-          {/(只分析|不改代码|只读|不要修改)/.test(draft) && <div className="composer-context-bar">项目任务仍有写权限。“只分析”由执行器按指令遵守。</div>}
-          {projectSupportsIsolation && activeProject && !attachedTask && (
-            <div className="composer-context-bar">
-              <select className="agent-select" aria-label="本次开发模式" value={deliveryMode}
-                onChange={e=>setOverride({id:activeProject.id,mode:e.target.value as "direct"|"isolated"})}>
-                <option value="isolated">隔离开发</option>
-                {activeProject.directAuthorized && <option value="direct">直接开发</option>}
-              </select>
-              <span>{activeProject.rootPath} · {activeProject.directAuthorized ? activeProject.currentBranch ?? "未绑定分支" : activeProject.defaultBranch} {deliveryMode==="isolated"?"· 新建独立工作树":"· 写入原目录"}</span>
-            </div>
+          {/(只分析|不改代码|只读|不要修改)/.test(draft) && (
+            <div className="composer-context-bar">项目任务仍有写权限，“只分析”由执行器按指令遵守。</div>
           )}
           {direct && effectiveApprovalPolicy === "full_auto" && (
-            <div className="composer-context-bar">直接开发使用工作区自动审批。完全跳过审批仅适用于隔离开发。</div>
+            <div className="composer-context-bar">直接开发使用工作区自动审批，完全跳过审批仅适用于隔离开发。</div>
           )}
-          {!direct && projectSupportsIsolation && activeProject && !attachedTask &&
-            <BasePicker key={activeProject.id} client={client} projectId={activeProject.id}
-              selected={base?.projectId===activeProject.id?base:undefined} onSelect={setBase}/>}
-          {deliveryMode!=="direct" && effectiveApprovalPolicy === "full_auto" && (
+          {deliveryMode !== "direct" && effectiveApprovalPolicy === "full_auto" && (
             <div
               className="composer-context-bar"
-              style={{ background: "var(--rose-bg, #fff1f2)", borderColor: "var(--rose)", color: "var(--rose)" }}
+              style={{ background: "var(--rose-bg)", borderColor: "var(--rose-border)", color: "var(--rose)" }}
             >
               <span>高危提示：当前已选择「完全跳过审批」，仅限 Git 独立分支沙箱内执行，不会逐条弹窗确认。</span>
             </div>
@@ -724,27 +758,49 @@ export function GlobalAssistantView({
 
           <div className="composer-subbar">
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              {projectSupportsIsolation && activeProject && !attachedTask && (
                 <select
-                  aria-label="权限审批方式"
                   className="agent-select"
-                  title="选择工具调用与命令执行的权限审批方式"
-                  value={selectedPolicy}
-                  onChange={(e) => onChangeApprovalPolicy(e.target.value as ApprovalPolicy | "")}
+                  aria-label="本次开发模式"
+                  title={`${activeProject.rootPath} · ${activeProject.directAuthorized ? activeProject.currentBranch ?? "未绑定分支" : activeProject.defaultBranch}（${deliveryMode === "isolated" ? "新建独立工作树" : "写入原目录"}）`}
+                  value={deliveryMode}
+                  onChange={(e) => setOverride({ id: activeProject.id, mode: e.target.value as "direct" | "isolated" })}
                 >
-                  <option value="">
-                    审批：{friendlyApprovalPolicyLabel(approvalForDelivery(effectiveScope === "project" && activeProject ? activeProject.defaultApprovalPolicy : "on_request", direct))}（默认）
-                  </option>
-                  {APPROVAL_POLICY_OPTIONS.map((opt) => {
-                    const isolatedOnly = direct && opt.value === "full_auto";
-                    const disabled = isolatedOnly || (opt.requiresGitIsolation && !projectSupportsIsolation);
-                    return (
-                      <option key={opt.value} value={opt.value} disabled={disabled}>
-                        {opt.shortLabel}
-                        {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git 仓库）" : ""}
-                      </option>
-                    );
-                  })}
+                  <option value="isolated">隔离开发</option>
+                  {activeProject.directAuthorized && <option value="direct">直接开发</option>}
                 </select>
+              )}
+              {!direct && projectSupportsIsolation && activeProject && !attachedTask && (
+                <BasePicker
+                  key={activeProject.id}
+                  client={client}
+                  projectId={activeProject.id}
+                  placement="up"
+                  selected={base?.projectId === activeProject.id ? base : undefined}
+                  onSelect={setBase}
+                />
+              )}
+              <select
+                aria-label="权限审批方式"
+                className="agent-select"
+                title="选择工具调用与命令执行的权限审批方式"
+                value={selectedPolicy}
+                onChange={(e) => onChangeApprovalPolicy(e.target.value as ApprovalPolicy | "")}
+              >
+                <option value="">
+                  审批：{friendlyApprovalPolicyLabel(approvalForDelivery(effectiveScope === "project" && activeProject ? activeProject.defaultApprovalPolicy : "on_request", direct))}（默认）
+                </option>
+                {APPROVAL_POLICY_OPTIONS.map((opt) => {
+                  const isolatedOnly = direct && opt.value === "full_auto";
+                  const disabled = isolatedOnly || (opt.requiresGitIsolation && !projectSupportsIsolation);
+                  return (
+                    <option key={opt.value} value={opt.value} disabled={disabled}>
+                      {opt.shortLabel}
+                      {isolatedOnly ? "（仅隔离开发）" : disabled ? "（仅 Git 仓库）" : ""}
+                    </option>
+                  );
+                })}
+              </select>
             </div>
 
             <div className="composer-tools">

@@ -9,6 +9,8 @@ import {
   FolderGit2,
   FolderPlus,
   LayoutGrid,
+  PanelLeftClose,
+  Search,
   Settings,
   Sparkles,
 } from "lucide-react";
@@ -36,6 +38,8 @@ interface SidebarProps {
   onAddProjectFolder: () => Promise<void>;
   onSelectView: (view: AppView) => void;
   onSelectTask: (taskId: string) => void;
+  onCollapseSidebar: () => void;
+  onOpenPalette: () => void;
 }
 
 export function Sidebar({
@@ -51,6 +55,8 @@ export function Sidebar({
   onAddProjectFolder,
   onSelectView,
   onSelectTask,
+  onCollapseSidebar,
+  onOpenPalette,
 }: SidebarProps) {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [pickerError, setPickerError] = useState("");
@@ -95,6 +101,16 @@ export function Sidebar({
             <span>重连中</span>
           </span>
         )}
+        <button
+          type="button"
+          className="icon-btn"
+          style={{ inlineSize: 26, blockSize: 26 }}
+          title="收起侧栏 (⌘\)"
+          aria-label="收起侧栏"
+          onClick={onCollapseSidebar}
+        >
+          <PanelLeftClose size={14} aria-hidden="true" />
+        </button>
       </div>
 
       {/* S0: Explicit Instance Identity Banner for Candidate / Isolated Builds */}
@@ -331,6 +347,19 @@ export function Sidebar({
       </div>
 
       <div className="sidebar-footer">
+        <button
+          type="button"
+          className="sidebar-action-btn"
+          style={{ justifyContent: "space-between", color: "var(--ink-secondary)" }}
+          title="快速搜索项目、任务与命令 (⌘K)"
+          onClick={onOpenPalette}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 9 }}>
+            <Search size={14} aria-hidden="true" />
+            <span>快速跳转</span>
+          </span>
+          <kbd className="kbd-chip">⌘K</kbd>
+        </button>
         <button
           type="button"
           className={`sidebar-action-btn ${activeView === "settings" ? "active" : ""}`}

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, FlaskConical, RefreshCw, X } from "lucide-react";
 import type { HarnessApiClient, TaskDetailPayload } from "../lib/client.ts";
 import { friendlyMergeAdvice, friendlyVerificationLabel } from "../lib/labels.ts";
+import { ConfirmDialog } from "./AppDialog.tsx";
 
 interface ChangesPanelProps {
   client: HarnessApiClient;
@@ -9,6 +10,8 @@ interface ChangesPanelProps {
   defaultIde: "cursor" | "vscode" | "antigravity" | "zed" | "finder";
   onClose: () => void;
   onRefresh: () => Promise<void>;
+  onResize?: (width: number) => void;
+  onResetWidth?: () => void;
 }
 
 interface ParsedFileDiff {
@@ -41,7 +44,15 @@ function splitDiffByFile(rawDiff: string): ParsedFileDiff[] {
   });
 }
 
-export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }: ChangesPanelProps) {
+export function ChangesPanel({
+  client,
+  detail,
+  defaultIde,
+  onClose,
+  onRefresh,
+  onResize,
+  onResetWidth,
+}: ChangesPanelProps) {
   const { task, snapshots } = detail;
   const latestSnapshot = snapshots[0] ?? null;
 
@@ -52,6 +63,7 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
   const [verifying, setVerifying] = useState(false);
   const [verifyOutput, setVerifyOutput] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [failedVerifyConfirm, setFailedVerifyConfirm] = useState<"apply" | "merge" | null>(null);
 
   const handleVerify = async () => {
     setVerifying(true);
@@ -101,7 +113,11 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
     return parsedFiles.find((f) => f.filename === selectedFile) ?? parsedFiles[0];
   }, [parsedFiles, selectedFile]);
 
-  const handleApply = async () => {
+  const needsFailedVerifyConfirm =
+    !detail.snapshotStale &&
+    (latestSnapshot?.verificationStatus === "failed" || Boolean(task.progress?.verification.includes("失败")));
+
+  const executeApply = async () => {
     setMerging(true);
     setStatusMsg(null);
     try {
@@ -110,8 +126,6 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
         const captured = await client.captureSnapshot(task.id);
         snapId = captured.snapshot.id;
       }
-      if (!detail.snapshotStale && (latestSnapshot?.verificationStatus === "failed" || task.progress?.verification.includes("失败")) &&
-          !window.confirm("最近一次校验失败。仍要应用到本地工作区吗？")) return;
       await client.applySnapshot(task.id, snapId);
       await onRefresh();
       onClose();
@@ -126,7 +140,15 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
     }
   };
 
-  const handleMerge = async () => {
+  const handleApply = () => {
+    if (needsFailedVerifyConfirm) {
+      setFailedVerifyConfirm("apply");
+      return;
+    }
+    void executeApply();
+  };
+
+  const executeMerge = async () => {
     setMerging(true);
     setStatusMsg(null);
     try {
@@ -135,8 +157,6 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
         const captured = await client.captureSnapshot(task.id);
         snapId = captured.snapshot.id;
       }
-      if (!detail.snapshotStale && (latestSnapshot?.verificationStatus === "failed" || task.progress?.verification.includes("失败")) &&
-          !window.confirm("最近一次校验失败。仍要合并到目标分支吗？")) return;
       await client.mergeSnapshot(task.id, snapId);
       await onRefresh();
       onClose();
@@ -151,10 +171,49 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
     }
   };
 
+  const handleMerge = () => {
+    if (needsFailedVerifyConfirm) {
+      setFailedVerifyConfirm("merge");
+      return;
+    }
+    void executeMerge();
+  };
+
   const isRunning = task.status === "running" || task.status === "needs_input";
+
+  const handleStartResize = (e: React.MouseEvent) => {
+    if (!onResize) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const panelEl = (e.currentTarget.parentElement as HTMLElement | null);
+    const startWidth = panelEl?.getBoundingClientRect().width ?? 400;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMouseMove = (ev: MouseEvent) => {
+      const delta = startX - ev.clientX;
+      onResize(startWidth + delta);
+    };
+    const onMouseUp = () => {
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+  };
 
   return (
     <aside className="right-panel" aria-label="本次改动预览">
+      {onResize && (
+        <div
+          className="right-panel-resizer"
+          title="拖动调整宽度，双击恢复默认"
+          onMouseDown={handleStartResize}
+          onDoubleClick={onResetWidth}
+        />
+      )}
       <div className="right-panel-header">
         <h2 className="right-panel-title">
           本次改动 · {parsedFiles.length} 个文件
@@ -293,37 +352,64 @@ export function ChangesPanel({ client, detail, defaultIde, onClose, onRefresh }:
       </div>
 
       <div className="right-panel-footer">
-        <button
-          type="button"
-          className="btn btn-primary"
-          style={{ flex: 1 }}
-          disabled={merging || isRunning || parsedFiles.length === 0 || task.status === "archived"}
-          title="将改动直接应用到本地工作区，不自动生成 Git Commit"
-          onClick={() => void handleApply()}
-        >
-          {merging ? "应用中…" : "应用改动（不提交）"}
-        </button>
-        <button
-          type="button"
-          className="btn"
-          disabled={merging || isRunning || parsedFiles.length === 0 || task.status === "archived"}
-          title={`安全合并到 ${task.targetBranch ?? "目标分支"} 并生成一次本地 Commit`}
-          onClick={() => void handleMerge()}
-        >
-          合并提交到 {task.targetBranch ?? "分支"}
-        </button>
-        {task.worktreePath && (
+        <div className="right-panel-footer-meta">
+          <span className="right-panel-branch" title={task.targetBranch ?? "目标分支"}>
+            目标分支：<code className="md-inline-code">{task.targetBranch ?? "未指定"}</code>
+          </span>
+          {task.worktreePath && (
+            <button
+              type="button"
+              className="btn btn-ghost right-panel-ide-btn"
+              title="在 IDE 打开任务工作区"
+              onClick={() => void client.openInIde(task.id, defaultIde)}
+            >
+              <ExternalLink size={13} aria-hidden="true" />
+              <span>IDE 打开</span>
+            </button>
+          )}
+        </div>
+        <div className="right-panel-footer-actions">
           <button
             type="button"
-            className="btn btn-ghost"
-            style={{ paddingInline: 8 }}
-            title="在 IDE 打开"
-            onClick={() => void client.openInIde(task.id, defaultIde)}
+            className="btn btn-primary"
+            disabled={merging || isRunning || parsedFiles.length === 0 || task.status === "archived"}
+            title="将改动直接应用到本地工作区，不自动生成 Git Commit"
+            onClick={handleApply}
           >
-            <ExternalLink size={14} aria-hidden="true" />
+            {merging ? "应用中…" : "应用改动（不提交）"}
           </button>
-        )}
+          <button
+            type="button"
+            className="btn"
+            disabled={merging || isRunning || parsedFiles.length === 0 || task.status === "archived"}
+            title={`安全合并到 ${task.targetBranch ?? "目标分支"} 并生成一次本地 Commit`}
+            onClick={handleMerge}
+          >
+            合并并提交
+          </button>
+        </div>
       </div>
+      <ConfirmDialog
+        open={failedVerifyConfirm !== null}
+        title={failedVerifyConfirm === "merge" ? "校验未通过，仍要合并吗？" : "校验未通过，仍要应用吗？"}
+        tone="amber"
+        confirmLabel={failedVerifyConfirm === "merge" ? "仍然合并提交" : "仍然应用改动"}
+        busy={merging}
+        onCancel={() => setFailedVerifyConfirm(null)}
+        onConfirm={() => {
+          const action = failedVerifyConfirm;
+          setFailedVerifyConfirm(null);
+          if (action === "merge") void executeMerge();
+          else if (action === "apply") void executeApply();
+        }}
+        description={
+          <p>
+            {failedVerifyConfirm === "merge"
+              ? `最近一次项目校验失败，确定仍要合并到 ${task.targetBranch ?? "目标分支"} 并生成提交吗？`
+              : "最近一次项目校验失败，确定仍要将改动应用到本地工作区吗？"}
+          </p>
+        }
+      />
     </aside>
   );
 }

@@ -12,10 +12,10 @@
   --bg-bubble: oklch(95.2% 0.018 238);
   --bg-elevated: oklch(100% 0 0);
 
-  /* Cool slate ink hierarchy */
+  /* Cool slate ink hierarchy (WCAG AA compliant on canvas & sidebar) */
   --ink-primary: oklch(24% 0.024 245);
-  --ink-secondary: oklch(46% 0.024 242);
-  --ink-muted: oklch(60% 0.018 240);
+  --ink-secondary: oklch(42% 0.024 242);
+  --ink-muted: oklch(49% 0.018 240);
 
   /* Delicate ice-blue hairline borders */
   --border: oklch(90.8% 0.015 238);
@@ -27,19 +27,24 @@
   --btn-primary-hover: oklch(49% 0.095 240);
   --btn-primary-ink: oklch(99.5% 0.002 240);
 
+  /* Destructive solid button tokens (decoupled from semantic text ink) */
+  --btn-danger-bg: oklch(53% 0.145 18);
+  --btn-danger-hover: oklch(47% 0.155 18);
+  --btn-danger-ink: oklch(99.5% 0.002 240);
+
   /* Semantic soft tints (harmonized with white + mist-blue base) */
-  --blue: oklch(53% 0.095 240);
+  --blue: oklch(50% 0.1 240);
   --blue-bg: oklch(95.4% 0.018 238);
 
-  --sage: oklch(47% 0.095 162);
+  --sage: oklch(44% 0.095 162);
   --sage-bg: oklch(96.4% 0.016 162);
   --sage-border: oklch(88% 0.032 162);
 
-  --amber: oklch(57% 0.115 68);
+  --amber: oklch(50% 0.12 65);
   --amber-bg: oklch(97.2% 0.02 78);
   --amber-border: oklch(89% 0.045 75);
 
-  --rose: oklch(54% 0.125 18);
+  --rose: oklch(52% 0.135 18);
   --rose-bg: oklch(96.8% 0.018 18);
   --rose-border: oklch(88.5% 0.038 18);
 
@@ -68,8 +73,8 @@
   --bg-elevated: oklch(21% 0.018 242);
 
   --ink-primary: oklch(94% 0.008 240);
-  --ink-secondary: oklch(74% 0.014 240);
-  --ink-muted: oklch(58% 0.014 240);
+  --ink-secondary: oklch(76% 0.014 240);
+  --ink-muted: oklch(64% 0.014 240);
 
   --border: oklch(28% 0.018 242);
   --border-strong: oklch(35% 0.025 240);
@@ -78,6 +83,10 @@
   --btn-primary-bg: oklch(72% 0.085 238);
   --btn-primary-hover: oklch(77% 0.09 238);
   --btn-primary-ink: oklch(16% 0.02 242);
+
+  --btn-danger-bg: oklch(54% 0.155 18);
+  --btn-danger-hover: oklch(59% 0.16 18);
+  --btn-danger-ink: oklch(98.5% 0.004 240);
 
   --blue: oklch(74% 0.095 238);
   --blue-bg: oklch(24% 0.032 240);

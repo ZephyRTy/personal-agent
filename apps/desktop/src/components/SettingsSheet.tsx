@@ -1,9 +1,10 @@
-import { useRef,useState } from "react";
+import { useState } from "react";
 import { DEFAULT_DEEPSEEK_MODEL, resolveModelEffort } from "@personal-agent/shared";
 import type { ApprovalPolicy, ExecutorConfig, ExecutorModelCatalog, Project } from "@personal-agent/shared";
 import { FolderOpen, FolderPlus, RefreshCw, Trash2 } from "lucide-react";
 import type { HarnessApiClient } from "../lib/client.ts";
 import { APPROVAL_POLICY_OPTIONS, friendlyExecutorName } from "../lib/labels.ts";
+import { ConfirmDialog } from "./AppDialog.tsx";
 
 export type ThemePreference = "light" | "dark" | "system";
 
@@ -513,7 +514,7 @@ function ProjectRow({
   isCurrent: boolean;
   setProjectError: (message: string | null) => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const [removing, setRemoving] = useState(false);
   return (
     <div key={p.id} className="clean-row project-row">
@@ -592,38 +593,40 @@ function ProjectRow({
             type="button"
             className="btn btn-danger-text"
             style={{ whiteSpace: "nowrap", flexShrink: 0 }}
-            onClick={() => dialog.current?.showModal()}
+            onClick={() => setConfirmOpen(true)}
           >
             <Trash2 size={14} aria-hidden="true" />
             <span>移除</span>
           </button>
-          <dialog ref={dialog} className="project-dialog" aria-label="确认移除项目">
-            <h3>移除「{p.name}」？</h3>
-            <p className="mono">{p.rootPath}</p>
-            <p>将解除项目绑定，保留本地目录和文件。</p>
-            <button className="btn" onClick={() => dialog.current?.close()}>
-              取消
-            </button>
-            <button
-              className="btn btn-danger-text"
-              disabled={removing}
-              onClick={async () => {
-                if (removing) return;
-                setRemoving(true);
-                setProjectError(null);
-                try {
-                  await onDeleteProject(p.id);
-                } catch (err) {
-                  setProjectError(String(err));
-                } finally {
-                  dialog.current?.close();
-                  setRemoving(false);
-                }
-              }}
-            >
-              确认移除
-            </button>
-          </dialog>
+          <ConfirmDialog
+            open={confirmOpen}
+            title={`移除「${p.name}」？`}
+            tone="danger"
+            confirmLabel="确认移除"
+            busy={removing}
+            onCancel={() => setConfirmOpen(false)}
+            onConfirm={async () => {
+              if (removing) return;
+              setRemoving(true);
+              setProjectError(null);
+              try {
+                await onDeleteProject(p.id);
+              } catch (err) {
+                setProjectError(String(err));
+              } finally {
+                setConfirmOpen(false);
+                setRemoving(false);
+              }
+            }}
+            description={
+              <>
+                <div className="modal-meta-box">
+                  <span className="mono" style={{ overflowWrap: "anywhere" }}>{p.rootPath}</span>
+                </div>
+                <p>将解除项目绑定，本地目录与代码文件会被完整保留。</p>
+              </>
+            }
+          />
         </div>
       </div>
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", inlineSize: "100%" }}>
