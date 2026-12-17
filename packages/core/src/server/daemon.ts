@@ -1,3 +1,4 @@
+import { currentReview } from "../router/acceptance.ts";
 import {preview} from "../worktree/baseline.ts";
 import {costReport,setBudget} from "../runtime/cost.ts";
 import { execFile, spawn } from "node:child_process";
@@ -579,6 +580,7 @@ export class CoreDaemonServer {
         }
         sendJson(res, 200, {
           task:{...task,progress:this.runtime.progress(task)},
+          independentReview: currentReview(this.runtime, task.id),
           runs: this.runtime.store.listRunsByTask(task.id),
           idlePrompt: this.runtime.getIdlePrompt(task.id),
           approvals: this.runtime.store.listApprovals(task.id),

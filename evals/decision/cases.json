@@ -13,7 +13,7 @@
     "focused": {"focus":"T2","tasks":[{"id":"T1","title":"登录页面","status":"running"},{"id":"T2","title":"用户中心页面","status":"running"}]},
     "recent": {"tasks":[{"id":"T1","title":"登录页面","status":"running"},{"id":"T2","title":"用户中心页面","status":"running"}],"history":["用户：登录页面先按原计划做。","用户：现在只说用户中心。","助理：我们正在讨论用户中心的个人资料表单。"]},
     "paused": {"tasks":[{"id":"T1","title":"登录页面","status":"paused"},{"id":"T2","title":"用户中心页面","status":"paused"}]},
-    "report": {"history":["用户：只讨论这份登录报告。","助理：发现三个问题。1 错误文案缺失。2 重复提交。3 移动端溢出。"],"source":"S1"},
+    "report": {"history":["用户：只讨论这份登录报告。","助理：发现三个问题。1 错误文案缺失。2 重复提交。3 桌面窗口缩放后溢出。"],"source":"S1"},
     "pinned": {"tasks":[{"id":"T1","title":"登录页面","status":"running","permission":"read_only"}],"focus":"T1","history":["用户：这次只分析，不改文件。"]},
     "archived": {"tasks":[{"id":"T1","title":"登录页面","status":"archived","result":"已完成账号密码登录，首版暂不支持 Google。"}]},
     "other": {"project":"admin","tasks":[{"id":"T9","title":"支付页面","status":"running"}],"history":["用户：另一个项目里的登录任务编号是 T1。"]},

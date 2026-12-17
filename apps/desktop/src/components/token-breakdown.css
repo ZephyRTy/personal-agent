@@ -1,0 +1,18 @@
+.token-breakdown { padding: 12px; border-radius: 8px; min-width: 0; color: var(--ink-primary); background: var(--bg-panel); font-size: 12px; font-variant-numeric: tabular-nums; }
+.token-breakdown h4 { margin: 0 0 10px; font-size: 13px; font-weight: 600; }
+.token-breakdown small { color: var(--ink-secondary); font-size: 11px; font-weight: 400; }
+.token-breakdown .tb-role { margin-bottom: 9px; }
+.token-breakdown .tb-line { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.token-breakdown .tb-line span { overflow-wrap: anywhere; }
+.token-breakdown .tb-line strong { margin-left: auto; font-weight: 600; }
+.token-breakdown .tb-track { height: 5px; margin-top: 5px; border-radius: 4px; background: var(--blue-bg); overflow: hidden; }
+.token-breakdown i { display: block; background: var(--blue); }
+.token-breakdown .tb-track i { height: 100%; border-radius: inherit; }
+.token-breakdown .tb-trend { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.token-breakdown .tb-trend h4 { display: flex; justify-content: space-between; align-items: baseline; }
+.token-breakdown .tb-chart { display: flex; gap: 4px; }
+.token-breakdown .tb-column { flex: 1; min-width: 0; text-align: center; }
+.token-breakdown .tb-bar { height: 52px; display: flex; align-items: flex-end; justify-content: center; border-bottom: 1px solid var(--border); margin-bottom: 4px; }
+.token-breakdown .tb-bar i { width: 65%; max-width: 22px; min-height: 2px; border-radius: 3px 3px 0 0; }
+.token-breakdown .tb-bar span { color: var(--ink-secondary); font-size: 11px; padding-bottom: 2px; }
+.token-breakdown .tb-column small { display: block; overflow-wrap: anywhere; }

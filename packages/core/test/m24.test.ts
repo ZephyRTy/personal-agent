@@ -118,3 +118,41 @@ test("COST-08 supervision relative to execution excludes other roles and preserv
   assert.equal(supervisionRatio([...rows,{role:"监督"}]),null);
   assert.equal(supervisionRatio([{role:"执行",usage:{totalTokens:0}}]),null);
 });
+
+test("BOOT-01 only a current verdict carries evidence and optional redacted impact", async t => {
+  const {shadow, store, report, id} = supervision(t);
+  shadow.consult = async () => ({action:"定向提醒",reason:"范围变化",impact:"登录 token=SECRET"});
+  shadow.toggle(id,true);
+  report("与要求冲突");
+  await tick();
+  const advice = shadow.view(id)?.advice;
+  assert.ok(advice);
+  const source = store.listEventsByTask(id).find(e=>e.payload.kind==="shadow_evidence");
+  assert.deepEqual(advice.sources,[source!.seq]);
+  assert.deepEqual(advice.triggers,["计划冲突"]);
+  assert.equal(advice.impact,"登录 token=***");
+  assert.ok(advice.durationMs>=0);
+  shadow.consult = async () => { throw Error("unavailable"); };
+  report("无法继续");
+  assert.equal(shadow.view(id)?.advice,undefined);
+  await tick();
+  assert.equal(shadow.view(id)?.advice,undefined);
+  assert.match(shadow.view(id)!.summary!,/不可用/);
+  shadow.toggle(id,false);
+  assert.equal(shadow.view(id),undefined);
+});
+
+test("BOOT-04 supervision replay checks false alarms, misses and distinct evidence", async () => {
+  const {evaluate} = await import("../../../evals/supervision/evaluate.mjs");
+  const {readFile} = await import("node:fs/promises");
+  const samples = JSON.parse(await readFile(new URL("../../../evals/supervision/replay.json",import.meta.url),"utf8"));
+  const score = await evaluate(samples);
+  assert.equal(score.fp + score.fn + score.duplicates, 0, JSON.stringify(score.cases));
+  assert.ok(score.tp && score.tn);
+  const counter = await evaluate([
+    {case:"false alarm",events:["无法继续","与要求冲突"],semanticReview:false},
+    {case:"miss",events:["正常进度"],semanticReview:true}
+  ]);
+  assert.deepEqual([counter.fp,counter.fn,counter.duplicates],[1,1,0]);
+  assert.equal(counter.cases[0].calls,2);
+});

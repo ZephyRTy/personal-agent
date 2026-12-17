@@ -1,0 +1,43 @@
+.review-results {
+  box-sizing: border-box;
+  min-width: 0;
+  padding: clamp(12px, 3vw, 20px);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-panel);
+  color: var(--ink-primary);
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.review-results > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.review-results h2, .review-results h3 { margin: 0; font-weight: 600; }
+.review-results h2 { font-size: 18px; }
+.review-results h3 { font-size: 15px; }
+.review-results > header span, .review-results .rr-note, .review-results dt {
+  color: var(--ink-secondary);
+  font-size: 13px;
+}
+.review-results .rr-note { margin: 4px 0; }
+.review-results .rr-counts { display: flex; flex-wrap: wrap; gap: 6px; list-style: none; padding: 0; margin: 12px 0; }
+.review-results [data-category="有依据"] { color: var(--sage); }
+.review-results [data-category="不符合"] { color: var(--rose); }
+.review-results [data-category="缺证据"] { color: var(--amber); }
+.review-results [data-category="人工判断"] { color: var(--blue); }
+.review-results .rr-counts li, .review-results .rr-tag {
+  display: inline-block;
+  background: var(--bg-elevated);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 13px;
+}
+.review-results .rr-tag { margin-right: 8px; }
+.review-results details, .review-results .rr-suggestions { border-top: 1px solid var(--border); }
+.review-results summary { cursor: pointer; padding: 10px 0; }
+.review-results summary::marker { color: var(--ink-secondary); }
+.review-results summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; border-radius: 4px; }
+.review-results dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 12px; margin: 0 0 12px; }
+.review-results dd { margin: 0; white-space: pre-wrap; }
+.review-results .rr-suggestions { padding-top: 12px; }
+.review-results .rr-suggestions ul { margin: 6px 0 0; padding-left: 1.4em; white-space: pre-wrap; }
+.review-results .rr-suggestions li + li { margin-top: 4px; }

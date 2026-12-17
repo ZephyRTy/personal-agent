@@ -67,15 +67,8 @@ export async function shadowReview(runtime: TaskRuntimeEngine, id: string, consu
     if (json.length > 32000) throw Error("复核材料过长，请人工核对");
     return redact(json);
   };
-  const version = () =>
-    JSON.stringify([
-      store.coordination(id),
-      store.getTask(id)?.leaseVersion,
-      store.getProject(task.projectId!)?.updatedAt,
-      store.verificationHistory(id)[0]?.seq,
-      manifest(root).hash,
-    ]);
-  const before = version();
+  const version = () => reviewVersion(runtime, id, task.projectId, root);
+  const before = reviewVersion(runtime, id, task.projectId, root, source.hash);
   const signal = AbortSignal.timeout(90000);
   const ensureCurrent = () => {
     signal.throwIfAborted();
@@ -108,6 +101,7 @@ export async function shadowReview(runtime: TaskRuntimeEngine, id: string, consu
   )
     throw Error("审阅项不完整");
   const report = {
+    binding: before,
     requirementVersion: c.requirements,
     hash: source.hash,
     checklist,
@@ -121,4 +115,34 @@ export async function shadowReview(runtime: TaskRuntimeEngine, id: string, consu
     payload: { kind: "shadow_review", ...report },
   });
   return report;
+}
+
+function reviewVersion(runtime: TaskRuntimeEngine, id: string, project: string | null | undefined,
+  root: string, hash = manifest(root).hash) {
+  const { store } = runtime;
+  return JSON.stringify([
+    store.coordination(id), store.getTask(id)?.leaseVersion,
+    project ? store.getProject(project)?.updatedAt : null,
+    store.verificationHistory(id)[0]?.seq, hash,
+  ]);
+}
+
+// The event log outlives the visible activity window. Never present an older
+// report as current when its task, verification or on-disk input changed.
+export function currentReview(runtime: TaskRuntimeEngine, id: string) {
+  const task = runtime.store.getTask(id);
+  const root = task?.directRoot ?? task?.worktreePath;
+  if (!task || task.activeRunId || task.status !== "ready_for_review" || !root) return;
+  const row = runtime.store.database.db.prepare(`
+    SELECT payload_json FROM events WHERE task_id=? AND event_type='upstream_diagnostic'
+    AND json_extract(payload_json, '$.kind')='shadow_review' ORDER BY seq DESC LIMIT 1
+  `).get(id);
+  if (!row) return;
+  try {
+    const report = JSON.parse(String(row.payload_json)) as Awaited<ReturnType<typeof shadowReview>>;
+    if (report.binding !== reviewVersion(runtime, id, task.projectId, root)) return { stale: true };
+    return { stale: false, report };
+  } catch {
+    return { stale: true };
+  }
 }

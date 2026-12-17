@@ -415,7 +415,7 @@ for (const mode of ["direct", "isolated"] as const)
     assert.equal(store.getTask(task.id)?.status, "ready_for_review");
     assert.equal(git("ls-files", "--stage"), index);
     assert.equal(existsSync(join(cwd, "generated")), false);
-    const { shadowReview } = await import("../src/router/acceptance.ts");
+    const { shadowReview, currentReview } = await import("../src/router/acceptance.ts");
     let turns = 0;
     await shadowReview(rt, task.id, async (_, data) => {
       assert.ok(!data.includes("SELF_SCORE_PASS"));
@@ -424,7 +424,9 @@ for (const mode of ["direct", "isolated"] as const)
         : { findings: [{ item: 1, result: "缺证据", reason: "没有截图" }], suggestions: [] };
     });
     assert.equal(turns, 2);
+    assert.equal(currentReview(rt, task.id)?.report?.review.findings[0].reason, "没有截图");
     writeFileSync(join(cwd, "drift.txt"), "same HEAD");
+    assert.deepEqual(currentReview(rt, task.id), {stale:true});
     assert.equal(rt.checkSummary(store.getTask(task.id)!), "已失效");
     assert.equal(store.getTask(task.id)?.status, "ready_for_review");
   });

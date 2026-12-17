@@ -133,7 +133,7 @@ test("TK-01 restart retains cancellation and lease until safe exit", async (t) =
 test("CTX-01 partial receipt, no inferred adoption, late events fenced", async (t) => {
   const { rt, store, id, gate, requests } = await fixture(t, "kernel");
   await rt.appendInstruction(id, queue);
-  await rt.appendInstruction(id, { ...queue, supplementId: "two", text: "移动端" });
+  await rt.appendInstruction(id, { ...queue, supplementId: "two", text: "导出" });
   gate.resolve();
   await rt.handoffOrResumeTask(id, { executorId: "codex-exec" });
   const [old, current] = requests;
@@ -152,7 +152,7 @@ test("CTX-01 partial receipt, no inferred adoption, late events fenced", async (
       throw Error("brain must stay idle");
     },
   });
-  for (const text of ["进度如何？", "移动端要求采用了吗", "哪个任务需要我处理"]) {
+  for (const text of ["进度如何？", "导出要求采用了吗", "哪个任务需要我处理"]) {
     const out = await router.handleCommand({ text, source: "assistant", idempotencyKey: text });
     assert.equal(out.action, "direct_reply");
     if (!text.startsWith("哪个")) {

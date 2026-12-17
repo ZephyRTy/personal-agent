@@ -54,7 +54,14 @@ function displayTask(task: Task, delivery = task.latestResult?.delivery): Task {
 export interface BasePreview {
   branch:string;head:string;ref:string;digest:string;base:string;files:string[];status:string[];excluded:string[];
 }
+export interface ReviewReport {
+  checklist: {items: {assertion: string; source: string; manual: boolean}[]};
+  review: {findings: {item: number; result: string; reason: string}[]; suggestions: string[]};
+  requirementVersion: number;
+  evidenceDigest: string;
+}
 export interface TaskDetailPayload {
+  independentReview?: {stale:boolean; report?:ReviewReport};
   idlePrompt?: { id: string; runId: string } | null;
   task: Task;
   runs: Run[];
@@ -372,8 +379,7 @@ export class HarnessApiClient {
     return this.request("POST",`/api/tasks/${id}/receipt`,{item,requeue});
   }
   reviewDelivery(id:string) {
-    return this.request<{checklist:{items:{assertion:string;source:string;manual:boolean}[]},
-      review:{findings:{item:number;result:string;reason:string}[];suggestions:string[]}}>("POST",`/api/tasks/${id}/shadow-review`);
+    return this.request<ReviewReport>("POST",`/api/tasks/${id}/shadow-review`);
   }
   switchShadow(id:string,enabled:boolean) {
     return this.request("PATCH",`/api/tasks/${id}/shadow`,{enabled});

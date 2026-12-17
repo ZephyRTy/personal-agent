@@ -1,3 +1,5 @@
+import { ReviewResults } from "./ReviewResults.tsx";
+import { ShadowAdviceCard } from "./ShadowAdviceCard.tsx";
 import {BasePicker} from "./BasePicker.tsx";
 import {FileStrip,useFiles} from "./Attachments.tsx";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -744,27 +746,9 @@ export function TaskWorkspace({
   const handleReviewDelivery = async () => {
     setReviewing(true);
     try {
-      const { checklist, review } = await client.reviewDelivery(task.id);
-      const lines = review.findings.map((f) => {
-        const i = checklist.items[f.item - 1];
-        return (
-          i.source +
-          " · " +
-          i.assertion +
-          " · " +
-          (i.manual ? "人工判断" : f.result) +
-          " · " +
-          f.reason
-        );
-      });
-      setNotice({
-        tone: "amber",
-        text: [
-          "旁路复核意见（仅供参考）",
-          ...lines,
-          ...review.suggestions.map((s) => "建议 · " + s),
-        ].join("\n"),
-      });
+      await client.reviewDelivery(task.id);
+      await onRefresh();
+      scrollRef.current?.scrollTo({top:0});
     } catch (err) {
       setNotice({ tone: "rose", text: String(err) });
     } finally {
@@ -1129,10 +1113,23 @@ export function TaskWorkspace({
                 <span>
                   需求 v{task.progress.requirements} · {task.progress.summary}
                 </span>
-                {task.progress.shadow?.summary && (
-                  <span style={{ color: "var(--blue)" }}>· 监督建议：{task.progress.shadow.summary}</span>
+                {task.progress.shadow?.summary && !task.progress.shadow.advice && (
+                  <span>· {task.progress.shadow.summary}</span>
                 )}
               </div>
+            )}
+            {task.progress?.shadow?.advice && task.progress.shadow.summary && (
+              <ShadowAdviceCard
+                key={task.progress.shadow.advice.sources.join(",")}
+                summary={task.progress.shadow.summary}
+                {...task.progress.shadow.advice}
+              />
+            )}
+
+            {detail.independentReview?.stale ? (
+              <div className="delivery-bar amber">复核材料已变化或无法核实，请重新复核。</div>
+            ) : detail.independentReview?.report && (
+              <ReviewResults key={detail.independentReview.report.evidenceDigest} {...detail.independentReview.report} />
             )}
 
             {task.status === "paused" &&

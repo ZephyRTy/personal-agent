@@ -1,3 +1,4 @@
+import { TokenBreakdown } from "./TokenBreakdown.tsx";
 import { useEffect, useRef, useState } from "react";
 import { Coins } from "lucide-react";
 import type { TaskDetailPayload } from "../lib/client.ts";
@@ -89,6 +90,8 @@ export function TaskCostPopover({
               </div>
             ))}
           </div>
+
+          <TokenBreakdown rows={cost.rows} />
 
           {cost.rows.length > 0 && (
             <div className="popover-section">

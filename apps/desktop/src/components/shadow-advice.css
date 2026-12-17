@@ -1,0 +1,45 @@
+.shadow-advice {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  color: var(--ink-primary);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.shadow-advice > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.shadow-advice h3 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 14px; }
+.shadow-advice h3 svg { color: var(--blue); flex-shrink: 0; }
+.shadow-advice > header span {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--blue-bg);
+  color: var(--blue);
+  font-size: 12px;
+}
+.shadow-advice__body { margin: 12px 0; white-space: pre-wrap; }
+.shadow-advice__body strong { font-size: 14px; }
+.shadow-advice__body p { margin: 4px 0 0; }
+.shadow-advice__body b { color: var(--ink-secondary); font-weight: 500; }
+.shadow-advice details { border-top: 1px solid var(--border); color: var(--ink-secondary); font-size: 12px; }
+.shadow-advice summary { padding-top: 9px; cursor: pointer; }
+.shadow-advice summary:hover { color: var(--blue); }
+.shadow-advice summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+.shadow-advice dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 12px;
+  margin: 8px 0 0;
+  padding: 10px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+}
+.shadow-advice dd { margin: 0; color: var(--ink-primary); white-space: pre-wrap; }
