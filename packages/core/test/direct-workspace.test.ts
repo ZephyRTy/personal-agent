@@ -143,7 +143,15 @@ test("direct: authorization, queue, pinning, undo conflict and archive", async (
   const cfg=store.getExecutorConfig(mock.id)!;
   store.upsertExecutorConfig({...cfg,defaultModel:"model-a",config:{defaultEffort:"high"}});
   const first = await rt.createAndStartTask(request);
-  const second = await rt.createAndStartTask(request);
+  rt.shadow.consult = async () => ({action:"继续观察", reason:"本地夹具"});
+  const defaults = { shadow: true, kernel: true };
+  const second = await rt.createAndStartTask({ ...request, runOptions: defaults });
+  defaults.shadow = defaults.kernel = false;
+  assert.equal(rt.progress(second.task).kernel, true);
+  assert.equal(rt.progress(second.task).shadow?.calls, 0);
+  assert.equal(rt.dashboardTasks().find(t => t.id === second.task.id)?.progress.shadow?.calls, 0);
+  assert.equal(rt.progress(first.task).kernel, false);
+  assert.equal(rt.progress(first.task).shadow, undefined);
   assert.equal(second.task.status, "queued");
   assert.equal(calls, 1);
   store.upsertExecutorConfig({...cfg,defaultModel:"model-b",config:{defaultEffort:"medium"}});
@@ -157,6 +165,8 @@ test("direct: authorization, queue, pinning, undo conflict and archive", async (
     await wait(50);
   assert.deepEqual(wire,[["model-a","high"],["model-a","high"]]);
   const id=second.task.id;
+  assert.equal(rt.progress(store.getTask(id)!).kernel, true);
+  assert.equal(rt.progress(store.getTask(id)!).shadow?.calls, 0);
   metering.run({store,task:id,role:"主脑"},()=>{
     const finish=beginCall("brain");
     finish({totalTokens:15});finish({totalTokens:15});

@@ -44,6 +44,8 @@ function excludesRequirement(plan: string, requirements: string[]) {
 export class ShadowSupervisor {
   private readonly store: HarnessStore;
   consult?: Consult;
+  available?: () => boolean;
+
   private active = new Map<string, AbortController>();
   private pending = new Map<string, Map<string, Evidence>>();
   private failures = new Map<string, { binding: string; hash: string; source: string }>();
@@ -73,12 +75,19 @@ export class ShadowSupervisor {
     return this.store.meta<State>(id, "shadow");
   }
 
+  initialState(enabled: boolean): State {
+    if (enabled && (!this.consult || this.available?.() === false))
+      throw Error("未配置只读主脑，请配置可用的主脑或在运行选项中关闭影子监督后重试。");
+    return { enabled, calls: 0, runCalls: 0, seen: [] };
+  }
+
   toggle(id: string, enabled: boolean) {
     const task = this.store.getTask(id);
     if (!task || (enabled && ["archived", "cancelled"].includes(task.status))) throw Error("无法启用监督");
-    if (enabled && !this.consult) throw Error("未配置只读主脑");
-    const state = this.state(id) ?? { enabled: false, calls: 0, runCalls: 0, seen: [] };
-    if (enabled === state.enabled) return;
+    const previous = this.state(id);
+    if (enabled === (previous?.enabled ?? false)) return;
+    const initial = this.initialState(enabled);
+    const state = previous ?? initial;
     this.invalidate(id);
     this.store.saveMeta(id, "shadow", { ...state, enabled, summary: undefined, advice: undefined });
     this.store.publish({ taskId: id, eventType: "upstream_diagnostic", payload: { kind: "shadow_switch", enabled } });

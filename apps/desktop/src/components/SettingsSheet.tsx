@@ -1,3 +1,5 @@
+import type { RunOptions } from "@personal-agent/shared";
+import { runOptionFields } from "../lib/run-options.ts";
 import { useState } from "react";
 import { DEFAULT_DEEPSEEK_MODEL, resolveModelEffort } from "@personal-agent/shared";
 import type { ApprovalPolicy, ExecutorConfig, ExecutorModelCatalog, Project } from "@personal-agent/shared";
@@ -14,6 +16,8 @@ interface SettingsSheetProps {
   projects: Project[];
   activeProjectId: string | null;
   executors: ExecutorConfig[];
+  runDefaults: RunOptions;
+  onChangeRunDefault: (key: keyof RunOptions, enabled: boolean) => void;
   theme: ThemePreference;
   defaultIde: "cursor" | "vscode" | "antigravity" | "zed" | "finder";
   onChangeTheme: (t: ThemePreference) => void;
@@ -46,6 +50,7 @@ export function SettingsSheet({
   projects,
   activeProjectId,
   executors,
+  runDefaults, onChangeRunDefault,
   theme,
   defaultIde,
   onChangeTheme,
@@ -220,7 +225,7 @@ export function SettingsSheet({
             <div className="settings-group-head">
               <div className="settings-group-copy">
                 <h2 className="settings-group-title">外观与通用</h2>
-                <p className="settings-group-desc">主题外观、外部编辑器与本机数据位置</p>
+                <p className="settings-group-desc">主题外观、新任务运行选项、外部编辑器与本机数据位置</p>
               </div>
             </div>
 
@@ -252,6 +257,17 @@ export function SettingsSheet({
                   ))}
                 </div>
               </div>
+
+              {runOptionFields.map(({ key, label, note }) => (
+                <label className="clean-row" key={key}>
+                  <div>
+                    <div className="settings-row-label">新任务默认开启{label}</div>
+                    <div className="settings-row-desc">{note}</div>
+                  </div>
+                  <input className="run-option-switch" type="checkbox" role="switch" aria-label={`默认开启${label}`}
+                    checked={runDefaults[key]} onChange={e => onChangeRunDefault(key, e.target.checked)} />
+                </label>
+              ))}
 
               <div className="clean-row">
                 <div>

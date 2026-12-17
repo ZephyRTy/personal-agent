@@ -160,6 +160,7 @@ function computeCommandFingerprint(input: SubmitCommandInput): string {
   // WP-04 (C2): Include normalized constraints, controlAction, and disambiguationId so altered requests never reuse old receipts
   const normalizedConstraints = (input.constraints ?? []).map((c) => c.trim()).filter(Boolean);
   return JSON.stringify({
+    runOptions: input.runOptions && [input.runOptions.shadow, input.runOptions.kernel],
     attachments:input.attachments?.map(f=>[f.name,fileId(f)]),
     text: input.text.trim(),
     projectId: input.projectId ?? null,
@@ -238,6 +239,7 @@ export class CommandRouter {
     this.directLlm = directLlm;
     this.brain = brain;
     if (brain?.consult) {
+      runtime.shadow.available = () => brain.canConsult?.(this.getBrainPreference()) ?? true;
       runtime.shadow.consult = (instruction, data, signal) =>
         brain.consult!(instruction, data, this.getBrainPreference(), signal);
     }
@@ -403,6 +405,10 @@ export class CommandRouter {
     result: CommandRouteResult,
     opts?: { taskId?: string; extraPayload?: Record<string, unknown> }
   ): void {
+    // Selection cards can be confirmed after history hydration or an idempotent replay.
+    if (result.action === "disambiguation_required" && input.runOptions) {
+      result.runOptions = input.runOptions;
+    }
     this.runtime.store.appendEvent({
       idempotencyKey: input.idempotencyKey,
       taskId: opts?.taskId,
@@ -417,6 +423,7 @@ export class CommandRouter {
   }
 
   async handleCommand(input: SubmitCommandInput): Promise<CommandRouteResult> {
+    if (input.runOptions) input = { ...input, runOptions: { ...input.runOptions } };
     const key = input.idempotencyKey;
     const fingerprint = computeCommandFingerprint(input);
 
@@ -1311,6 +1318,7 @@ export class CommandRouter {
     this.thinking.delete(input.idempotencyKey);
     if (dispatchContext && this.getScopeEpoch(scopeKey) !== reqEpoch) throw new Error("引用来源已失效。");
     const created = await this.runtime.createAndStartTask({
+      runOptions: input.runOptions,
       idempotencyKey: input.idempotencyKey,
       requestFingerprint: computeCommandFingerprint(input),
       projectId,

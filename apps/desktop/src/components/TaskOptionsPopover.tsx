@@ -62,7 +62,8 @@ export function TaskOptionsPopover({
   const canToggleKernel =
     Boolean(progress) &&
     ["paused", "ready_for_review", "failed"].includes(task.status) &&
-    !task.activeRunId;
+    !task.activeRunId && progress?.verification !== "验证中" &&
+    !detail.unknownReceipts?.length && detail.recoveryInfo?.kind !== "stop_unconfirmed";
   const canReviewDelivery =
     Boolean(progress) &&
     task.status === "ready_for_review" &&
@@ -100,7 +101,7 @@ export function TaskOptionsPopover({
 
       {open && (
         <div className="popover-panel popover-panel--down-end" role="dialog" aria-label="任务运行与实验选项">
-          {canToggleShadow && progress && (
+          {progress && (
             <div className="popover-section">
               <div className="popover-section-title">
                 <span>影子监督</span>
@@ -120,6 +121,7 @@ export function TaskOptionsPopover({
                 <button
                   type="button"
                   className={`btn ${progress.shadow ? "" : "btn-primary"}`}
+                  disabled={!canToggleShadow}
                   aria-pressed={!!progress.shadow}
                   onClick={async () => {
                     try {
@@ -136,28 +138,35 @@ export function TaskOptionsPopover({
             </div>
           )}
 
-          {(canToggleKernel || canReviewDelivery) && (
+          {progress && (
             <div className="popover-section">
               <div className="popover-section-title">
                 <span>调度与旁路复核</span>
+                <span className={`pill ${progress.kernel ? "blue" : ""}`}>
+                  {progress.kernel ? "TaskKernel 已开启（试用）" : "TaskKernel 已关闭"}
+                </span>
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                {canToggleKernel && progress && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={async () => {
-                      try {
-                        await client.switchKernel(task.id, !progress.kernel);
-                        await onRefresh();
-                      } catch (err) {
-                        onNotice({ tone: "rose", text: String(err) });
-                      }
-                    }}
-                  >
-                    {progress.kernel ? "切回默认调度" : "试用 TaskKernel 调度"}
-                  </button>
-                )}
+                {!canToggleKernel && <p className="popover-desc">
+                  {task.activeRunId || task.status === "running"
+                    ? "任务正在执行，请先暂停并等待执行结束再切换调度器。"
+                    : "仅暂停、待验收或失败且无活动执行和在途操作时可切换调度器。"}
+                </p>}
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!canToggleKernel}
+                  onClick={async () => {
+                    try {
+                      await client.switchKernel(task.id, !progress.kernel);
+                      await onRefresh();
+                    } catch (err) {
+                      onNotice({ tone: "rose", text: String(err) });
+                    }
+                  }}
+                >
+                  {progress.kernel ? "切回默认调度" : "试用 TaskKernel 调度"}
+                </button>
                 {canReviewDelivery && (
                   <button
                     type="button"

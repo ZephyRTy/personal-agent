@@ -526,6 +526,7 @@ export class HarnessStore {
     return this.db.prepare("SELECT task_id FROM task_metadata WHERE name='parent' AND value=?").all(JSON.stringify(id)).map(r=>String(r.task_id));
   }
   createTaskWithEvent(input: {
+    kernel?: boolean;
     attachments?:Attachment[];
     metadata?:Record<string,unknown>;
     direct?: {root:string; branch:string; head:string};
@@ -556,8 +557,8 @@ export class HarnessStore {
       this.db
         .prepare(
           `INSERT INTO tasks
-            (id, project_id, title, goal, constraints_json, dispatch_context_json, completed_json, next_step, status, perm_level, approval_policy, reasoning_effort, lease_version, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, '[]', NULL, 'queued', ?, ?, ?, 0, ?, ?)`
+            (id, project_id, title, goal, constraints_json, dispatch_context_json, completed_json, next_step, status, perm_level, approval_policy, reasoning_effort, kernel, lease_version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, '[]', NULL, 'queued', ?, ?, ?, ?, 0, ?, ?)`
         )
         .run(
           id,
@@ -569,6 +570,7 @@ export class HarnessStore {
           input.permLevel ?? "worktree_write",
           input.approvalPolicy ?? "on_request",
           input.reasoningEffort ?? null,
+          Number(input.kernel ?? false),
           ts,
           ts
         );

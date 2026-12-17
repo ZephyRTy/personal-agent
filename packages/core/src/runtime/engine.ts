@@ -3,7 +3,7 @@ import { ShadowSupervisor } from "./shadow.ts";
 import {progressQuery, supervise} from "./supervision.ts";
 import {decide,type DecisionInput} from "./kernel.ts";
 import {checkFiles,combine,withFiles} from "./attachments.ts";
-import type { Attachment } from "@personal-agent/shared";
+import type { Attachment, RunOptions } from "@personal-agent/shared";
 import {deliveryChannel} from "./delivery-channel.ts";
 import {metering,taskUsage} from "./cost.ts";
 import {preview,confirmBase,type Selection} from "../worktree/baseline.ts";
@@ -177,6 +177,7 @@ export class TaskRuntimeEngine {
       SELECT t.id,t.kernel,t.requirement_version AS requirements,m.value FROM tasks t
       LEFT JOIN task_metadata m ON m.task_id=t.id AND m.name='queueError'
       WHERE t.lease_version=0 AND t.active_run_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM task_metadata s WHERE s.task_id=t.id AND s.name='shadow' AND json_extract(s.value,'$.enabled')=1)
         AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.task_id=t.id)
         AND NOT EXISTS(SELECT 1 FROM queued_supplements s WHERE s.task_id=t.id)
         AND NOT EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.event_type='verification')
@@ -193,7 +194,7 @@ export class TaskRuntimeEngine {
 
   switchKernel(id: string, enabled: boolean) {
     this.assertNoUnconfirmedRun(id, "switch");
-    if (this.inflightTaskResumes.has(id)) throw Error("任务正在恢复");
+    if (this.pendingHandoffs.has(id)) throw Error("任务正在交接或恢复");
     this.store.switchKernel(id, enabled);
     this.store.publish({
       taskId: id,
@@ -272,6 +273,7 @@ export class TaskRuntimeEngine {
   private checkControllers = new Map<string, AbortController>();
   private checkCompletion = new Map<string, Promise<void>>();
   private verifyingTasks = new Set<string>(); // WP-05 (D2): mutually exclude dispatch/apply/merge/clean while independent verification runs
+  private pendingHandoffs = new Map<string, number>();
   private inflightHandoffs = new Map<
     string,
     { fingerprint: string; promise: Promise<Run> }
@@ -1048,6 +1050,7 @@ export class TaskRuntimeEngine {
   }
 
   async createAndStartTask(input: {
+    runOptions?: RunOptions;
     baseline?: Selection;
     parent?: string;
     dispatchContext?: Task["dispatchContext"];
@@ -1096,7 +1099,13 @@ export class TaskRuntimeEngine {
     const baseline=input.baseline?confirmBase(project.rootPath,input.baseline):undefined;
     const pin = this.resolveInitialModel(executorId,project,input);
     const created = this.store.createTaskWithEvent({
-      metadata: {pin,...(baseline?{baseline}:{}),...(input.parent?{parent:input.parent}:{})},
+      kernel: input.runOptions?.kernel,
+      metadata: {
+        pin,
+        ...(input.runOptions ? { shadow: this.shadow.initialState(input.runOptions.shadow) } : {}),
+        ...(baseline ? { baseline } : {}),
+        ...(input.parent ? { parent: input.parent } : {}),
+      },
       attachments:input.attachments,
       direct: binding,
       dispatchContext: input.dispatchContext,
@@ -2695,7 +2704,11 @@ export class TaskRuntimeEngine {
       return run;
     };
 
+    this.pendingHandoffs.set(taskId, (this.pendingHandoffs.get(taskId) ?? 0) + 1);
     const promise = executeHandoff().finally(() => {
+      const remaining = this.pendingHandoffs.get(taskId)! - 1;
+      if (remaining) this.pendingHandoffs.set(taskId, remaining);
+      else this.pendingHandoffs.delete(taskId);
       if (key && this.inflightHandoffs.get(key)?.promise === promise) {
         this.inflightHandoffs.delete(key);
       }

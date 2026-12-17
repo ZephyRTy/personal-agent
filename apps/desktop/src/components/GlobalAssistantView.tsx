@@ -1,3 +1,4 @@
+import { dispatchParts, partSeparator, runOptionFields, snapshotOptions } from "../lib/run-options.ts";
 import {BasePicker} from "./BasePicker.tsx";
 import type {HarnessApiClient} from "../lib/client.ts";
 import {projectLabel} from "../lib/project-label.ts";
@@ -5,7 +6,7 @@ import {FileStrip,useFiles} from "./Attachments.tsx";
 import { useEffect, useRef, useState } from "react";
 import { ContextPreview } from "./ContextPreview.tsx";
 import { approvalForDelivery } from "@personal-agent/shared";
-import type { ContextSelection, ApprovalPolicy, CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
+import type { SubmitCommandInput, RunOptions, ApprovalPolicy, CommandRouteResult, ExecutorConfig, Project, Task } from "@personal-agent/shared";
 import {
   ArrowDown,
   ArrowUp,
@@ -33,6 +34,15 @@ import { MarkdownContent } from "./MarkdownContent.tsx";
 import { ModelPickerPopover, type BrainProviderPref } from "./ModelPickerPopover.tsx";
 import { SubtaskReceiptCard } from "./SubtaskReceiptCard.tsx";
 
+type AssistantCommand = Omit<SubmitCommandInput, "idempotencyKey" | "source" | "scopeLabel">;
+
+export type AssistantSubmission = AssistantCommand & {
+  scopeLabel: string;
+  resolvedEntryId?: string;
+  previewKey?: string;
+  remainingDraft?: string;
+};
+
 export interface GlobalFeedEntry {
   fileNames?:string[];
   attachments?:import("@personal-agent/shared").Attachment[];
@@ -42,24 +52,14 @@ export interface GlobalFeedEntry {
   status: "pending" | "done" | "error";
   result?: CommandRouteResult;
   error?: string;
-  requestMeta?: {
-    taskId?: string;
-    referenceRunId?: string;
-    forceNewTask?: boolean;
-    projectId?: string;
-    executorId?: string;
-    modelId?: string;
-    reasoningEffort?: string;
-    baseline?:{ref:string;digest:string};
-    expectedBranch?: string;
-    deliveryMode?: "direct"|"isolated";
-    permLevel?: "read_only" | "worktree_write";
-    approvalPolicy?: ApprovalPolicy;
-  };
+  requestMeta?: Omit<AssistantCommand, "text" | "attachments">;
   disambiguationResolved?: boolean;
 }
 
 interface GlobalAssistantViewProps {
+  runDefaults: RunOptions;
+  runOverrides: Partial<RunOptions>;
+  onRunOverrides: (value: Partial<RunOptions>) => void;
   activeProject: Project | null;
   projects: Project[];
   tasks: Task[];
@@ -88,28 +88,7 @@ interface GlobalAssistantViewProps {
   onOpenSettings: () => void;
   onCancelPreview: (key:string) => Promise<boolean>;
   onStopAssistant: (key: string) => Promise<boolean>;
-  onSubmitAssistant: (payload: {
-    attachments?:import("@personal-agent/shared").Attachment[];
-    text: string;
-    projectId?: string;
-    executorId?: string;
-    modelId?: string;
-    reasoningEffort?: string;
-    taskId?: string;
-    controlAction?: "pause" | "resume" | "cancel";
-    disambiguationId?: string;
-    baseline?:{ref:string;digest:string};
-    expectedBranch?: string;
-    deliveryMode?: "direct"|"isolated";
-    permLevel?: "read_only" | "worktree_write";
-    approvalPolicy?: ApprovalPolicy;
-    forceNewTask?: boolean;
-    scopeLabel: string;
-    resolvedEntryId?: string;
-    previewKey?: string;
-    referenceRunId?: string;
-    contextSelection?: ContextSelection;
-  }) => Promise<void>;
+  onSubmitAssistant: (payload: AssistantSubmission) => Promise<boolean>;
   onOpenTask: (taskId: string) => void;
 }
 
@@ -122,6 +101,7 @@ function receiptActionLabel(status: Task["status"]): string {
 }
 
 export function GlobalAssistantView({
+  runDefaults, runOverrides, onRunOverrides,
   activeProject,
   projects,
   tasks,
@@ -158,8 +138,10 @@ export function GlobalAssistantView({
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [clearingFeed, setClearingFeed] = useState(false);
   const pendingKey = feed.findLast(item => item.status === "pending")?.id;
+  const stopBatch = useRef(false);
   const stop = async () => {
     if (!pendingKey) return;
+    stopBatch.current = true;
     try {
       if (!await onStopAssistant(pendingKey)) setError("本轮已结束或进入任务执行，请在任务详情中查看或终止。");
     } catch (e) { setError(String(e)); }
@@ -202,17 +184,25 @@ export function GlobalAssistantView({
   const direct = deliveryMode === "direct";
   const selectedPolicy = approvalPolicy ? approvalForDelivery(approvalPolicy, direct) : "";
   const uploads=useFiles(JSON.stringify([effectiveScope,activeProject?.id,attachedTask?.id]),sending||!!pendingKey);
+  const options = snapshotOptions(runDefaults, runOverrides);
+  const [split, setSplit] = useState(false);
+  useEffect(() => setSplit(false), [effectiveScope, activeProject?.id, attachedTask?.id]);
+  const canSplit = !attachedTask && !uploads.files.length && /^---[ \t]*\r?$/m.test(draft);
+  const latestDraft = useRef(draft);
+  latestDraft.current = draft;
   const handleSend = async () => {
     const trimmed = draft.trim() || (uploads.files.length ? "请分析所附文件并描述主要内容。" : "");
     if (!trimmed || uploads.loading || sending || pendingKey) return;
+    const parts = dispatchParts(trimmed, canSplit && split, options);
+    if (!parts.length) return;
     onChangeDraft("");
+    stopBatch.current = false;
     setSending(true);
     setError(null);
     scrollToBottom();
     try {
-      await onSubmitAssistant({
-        attachments:uploads.files.length?uploads.files:undefined,
-        text: trimmed,
+      const payload = {
+        attachments: uploads.files.length ? uploads.files : undefined,
         projectId: effectiveScope === "project" && activeProject ? activeProject.id : undefined,
         taskId: attachedTask?.id,
         executorId: executorId || undefined,
@@ -223,7 +213,22 @@ export function GlobalAssistantView({
         deliveryMode,
         approvalPolicy: selectedPolicy || undefined,
         scopeLabel,
-      });
+      };
+      for (const [i, part] of parts.entries()) {
+        const remainingDraft = parts.slice(i).map(item => item.text).join(partSeparator);
+        if (stopBatch.current) {
+          onChangeDraft(remainingDraft);
+          onRunOverrides(options);
+          return;
+        }
+        const sent = await onSubmitAssistant({ ...payload, ...part, remainingDraft });
+        if (!sent) {
+          onRunOverrides(options);
+          return;
+        }
+      }
+      onRunOverrides({});
+      setSplit(false);
       setBase(undefined);
       uploads.reset();
       setOverride(undefined);
@@ -443,6 +448,43 @@ export function GlobalAssistantView({
           />
         </div>
 
+        <details className="run-options">
+          <summary>
+            运行选项 · 影子监督{options.shadow ? "开" : "关"} · TaskKernel {options.kernel ? "开" : "关"}
+            {Object.keys(runOverrides).length ? "（本次）" : "（默认）"}
+            {canSplit && split && " · 分段发送"}
+          </summary>
+          <fieldset disabled={sending || !!pendingKey}>
+            {runOptionFields.map(({ key, label, note }) => (
+              <div key={key}>
+                <label>
+                  {label}
+                  <select aria-label={label} value={String(runOverrides[key] ?? "default")}
+                    onChange={e => {
+                      const next = { ...runOverrides };
+                      if (e.target.value === "default") delete next[key];
+                      else next[key] = e.target.value === "true";
+                      onRunOverrides(next);
+                    }}>
+                    <option value="default">跟随默认（{runDefaults[key] ? "开" : "关"}）</option>
+                    <option value="true">本次开启</option>
+                    <option value="false">本次关闭</option>
+                  </select>
+                </label>
+                <p>{note}</p>
+              </div>
+            ))}
+            <button type="button" className="btn btn-ghost" disabled={!Object.keys(runOverrides).length}
+              onClick={() => onRunOverrides({})}>恢复默认</button>
+            <p>仅影响新任务。对话和补充已有任务不会更改任务配置。</p>
+            {!canSplit && !attachedTask && !uploads.files.length &&
+              <p>多项需求可用独占一行的 --- 分隔，再勾选分段发送。</p>}
+            {canSplit && <label>
+              <input type="checkbox" checked={split} onChange={e => setSplit(e.target.checked)} />
+              按独占一行的 --- 分段发送，每段独立路由
+            </label>}
+          </fieldset>
+        </details>
         <div className="composer-subbar">
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             {projectSupportsIsolation && activeProject && !attachedTask && (
@@ -654,10 +696,29 @@ export function GlobalAssistantView({
                         <button
                           type="button"
                           className="btn"
-                          onClick={() => onChangeDraft(entry.inputText)}
+                          disabled={sending || !!pendingKey}
+                          onClick={() => {
+                            onChangeDraft(entry.inputText);
+                            if (entry.requestMeta?.runOptions) onRunOverrides(entry.requestMeta.runOptions);
+                          }}
                         >
                           编辑重发
                         </button>
+                        <button type="button" className="btn" disabled={sending || !!pendingKey}
+                          onClick={async () => {
+                            const sent = await onSubmitAssistant({
+                              ...entry.requestMeta, text: entry.inputText, attachments: entry.attachments,
+                              scopeLabel: entry.scopeLabel, previewKey: entry.id,
+                            });
+                            if (!sent || latestDraft.current !== draft) return;
+                            if (split && draft.startsWith(entry.inputText + partSeparator)) {
+                              onChangeDraft(draft.slice(entry.inputText.length + partSeparator.length));
+                            } else if (draft === entry.inputText) {
+                              onChangeDraft("");
+                              onRunOverrides({});
+                              uploads.reset();
+                            }
+                          }}>原样重试</button>
                       </div>
                     )}
 
@@ -668,7 +729,7 @@ export function GlobalAssistantView({
                           attachments: entry.attachments,
                           text:entry.inputText, scopeLabel:entry.scopeLabel,
                           previewKey:entry.id, contextSelection,
-                        })
+                        }).then(() => undefined)
                       } />
                     )}
                     {r?.action === "task_created" && (
@@ -695,6 +756,7 @@ export function GlobalAssistantView({
                           if (!liveCreatedTask) return;
                           void onSubmitAssistant({
                             projectId: liveCreatedTask.projectId ?? undefined,
+                            runOptions: options,
                             referenceRunId: liveCreatedTask.latestResult?.runId,
                             text: "基于这份分析结果开发并验证修复",
                             scopeLabel,
@@ -704,7 +766,7 @@ export function GlobalAssistantView({
                             approvalPolicy: selectedPolicy || undefined,
                             expectedBranch: deliveryMode === "direct" ? activeProject?.currentBranch ?? "" : undefined,
                             deliveryMode,
-                          });
+                          }).then(sent => onRunOverrides(sent ? {} : options));
                         }}
                       />
                     )}
@@ -776,6 +838,7 @@ export function GlobalAssistantView({
                                 onClick={() =>
                                   void onSubmitAssistant({
                                     text: entry.inputText,
+                                    runOptions: entry.requestMeta?.runOptions ?? r.runOptions,
                                     taskId: c.taskId,
                                     projectId: c.projectId ?? entry.requestMeta?.projectId,
                                     controlAction: r.kind === "control" ? r.controlAction : undefined,
@@ -784,7 +847,7 @@ export function GlobalAssistantView({
                                     modelId: entry.requestMeta?.modelId,
                                     reasoningEffort: entry.requestMeta?.reasoningEffort,
                                     baseline: entry.requestMeta?.baseline,
-                                  expectedBranch: entry.requestMeta?.expectedBranch,
+                                    expectedBranch: entry.requestMeta?.expectedBranch,
                                     deliveryMode: entry.requestMeta?.deliveryMode,
                                     permLevel: entry.requestMeta?.permLevel,
                                     approvalPolicy: entry.requestMeta?.approvalPolicy,
@@ -814,9 +877,10 @@ export function GlobalAssistantView({
                                   reasoningEffort: entry.requestMeta?.reasoningEffort,
                                   baseline: entry.requestMeta?.baseline,
                                   expectedBranch: entry.requestMeta?.expectedBranch,
-                                    deliveryMode: entry.requestMeta?.deliveryMode,
-                                    permLevel: entry.requestMeta?.permLevel,
+                                  deliveryMode: entry.requestMeta?.deliveryMode,
+                                  permLevel: entry.requestMeta?.permLevel,
                                   approvalPolicy: entry.requestMeta?.approvalPolicy,
+                                  runOptions: entry.requestMeta?.runOptions ?? r.runOptions,
                                   forceNewTask: true,
                                   scopeLabel: entry.scopeLabel,
                                   resolvedEntryId: entry.id,

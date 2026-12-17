@@ -4157,3 +4157,49 @@ select.agent-select {
   gap: 6px;
   flex-wrap: wrap;
 }
+
+.run-options { font-size: 12px; color: var(--ink-secondary); }
+.run-options summary { cursor: pointer; padding: 3px 0; }
+.run-options summary:hover { color: var(--ink-primary); }
+.run-options fieldset {
+  margin: 6px 0 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 8px 12px;
+  display: grid;
+  gap: 6px;
+}
+.run-options label { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-primary); }
+.run-options p { margin: 2px 0; line-height: 1.5; }
+.run-options select {
+  color: var(--ink-primary);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+  padding: 4px 8px;
+}
+.run-options button { justify-self: start; font-size: 12px; }
+.run-option-switch {
+  appearance: none;
+  flex: none;
+  inline-size: 30px;
+  block-size: 18px;
+  border-radius: 10px;
+  background: var(--border-strong);
+  margin: 0;
+  padding: 3px;
+  cursor: pointer;
+}
+.run-option-switch::before {
+  content: "";
+  display: block;
+  inline-size: 12px;
+  block-size: 12px;
+  border-radius: 50%;
+  background: white;
+}
+.run-option-switch:checked { background: var(--blue); }
+.run-option-switch:checked::before { transform: translateX(12px); }
+.run-option-switch:disabled { opacity: 0.55; cursor: default; }
+.run-option-switch:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }

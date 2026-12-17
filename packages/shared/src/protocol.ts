@@ -10,7 +10,14 @@ const ContextSelectionSchema = z.object({
 });
 export type ContextSelection = z.infer<typeof ContextSelectionSchema>;
 
+export const RunOptionsSchema = z.object({
+  shadow: z.boolean(),
+  kernel: z.boolean(),
+}).strict();
+export type RunOptions = z.infer<typeof RunOptionsSchema>;
+
 export const SubmitCommandInputSchema = z.object({
+  runOptions: RunOptionsSchema.optional(),
   attachments: AttachmentsSchema.optional(),
   baseline:z.object({ref:z.string().min(1).max(256),digest:z.string().length(64)}).optional(),
   parent:z.string().optional(),
@@ -104,6 +111,7 @@ export const CommandRouteResultSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("disambiguation_required"),
+    runOptions: RunOptionsSchema.optional(),
     deduplicated: z.boolean().default(false),
     prompt: z.string(),
     candidates: z.array(DisambiguationCandidateSchema),

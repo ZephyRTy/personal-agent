@@ -1,5 +1,6 @@
 import {beginCall} from "../runtime/cost.ts";
-import { join } from "node:path";
+import { accessSync, constants } from "node:fs";
+import { delimiter, join } from "node:path";
 import type { PermissionLevel } from "@personal-agent/shared";
 import { AcpTransport } from "../executors/acp-transport.ts";
 import { AGY_HARNESS_CLI_DIR, buildOfficialAgyEnv, ensureAgyHarnessProfile } from "../executors/agy-acp.ts";
@@ -43,6 +44,7 @@ export interface AssistantBrainContext {
 }
 
 export interface AssistantBrain {
+  canConsult?(provider: BrainProviderPref): boolean;
   consult?(instruction:string,data:string,provider:BrainProviderPref,signal:AbortSignal):Promise<unknown>;
   review?(goal: string, answer: string, provider: BrainProviderPref, signal: AbortSignal):
     Promise<{complete:boolean; answer:string} | null>;
@@ -302,6 +304,17 @@ export class HybridAssistantBrain implements AssistantBrain {
     if (this.agyEnabled) {
       this.agyWarm = new AgyWarmBrainSession(opts.logsDir, opts.agyModel ?? "gemini-4-neon-low");
     }
+  }
+
+  canConsult(provider: BrainProviderPref) {
+    if (provider !== "agy" && this.directLlm?.isConfigured()) return true;
+    if (provider === "direct-llm" || !this.agyWarm) return false;
+    return (buildOfficialAgyEnv().PATH ?? "").split(delimiter).some(dir => {
+      try {
+        accessSync(join(dir, "agy"), constants.X_OK);
+        return true;
+      } catch { return false; }
+    });
   }
 
   async consult(instruction:string,data:string,provider:BrainProviderPref,signal:AbortSignal) {

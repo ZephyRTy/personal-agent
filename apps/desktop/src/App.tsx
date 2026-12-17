@@ -6,7 +6,7 @@ import {
   createLatestRequestGuard,
   normalizePlanSteps,
   type ApprovalPolicy,
-  type ContextSelection,
+  type RunOptions,
   type ExecutorConfig,
   type PermissionDecision,
   type Project,
@@ -20,7 +20,8 @@ import {
   type DestructiveDialogRequest,
 } from "./components/ConfirmDestructiveDialog.tsx";
 import { DiffPanel, type DiffSourceMode } from "./components/DiffPanel.tsx";
-import { GlobalAssistantView, type GlobalFeedEntry } from "./components/GlobalAssistantView.tsx";
+import { readRunDefaults, writeRunDefault } from "./lib/run-options.ts";
+import { GlobalAssistantView, type AssistantSubmission, type GlobalFeedEntry } from "./components/GlobalAssistantView.tsx";
 import { KanbanBoardView } from "./components/KanbanBoardView.tsx";
 import { SettingsSheet, type ThemePreference } from "./components/SettingsSheet.tsx";
 import { Sidebar, type AppView } from "./components/Sidebar.tsx";
@@ -106,6 +107,8 @@ export function App() {
   const [livePlanByTask, setLivePlanByTask] = useState<Record<string, TaskPlanStep[]>>({});
   const [draftByTask, setDraftByTask] = useState<Record<string, string>>({});
 
+  const [runDefaults, setRunDefaults] = useState(() => readRunDefaults(localStorage));
+  const [runOverrides, setRunOverrides] = useState<Record<string, Partial<RunOptions>>>({});
   const [theme, setTheme] = useState<ThemePreference>(() => {
     const saved = localStorage.getItem("harness.theme") as ThemePreference | null;
     return saved ?? "light";
@@ -533,6 +536,7 @@ export function App() {
           result: m.result,
           requestMeta: {
             projectId: m.projectId ?? undefined,
+            runOptions: m.result.action === "disambiguation_required" ? m.result.runOptions : undefined,
           },
         }));
         // A command sent during hydration can already be in both the feed and the response.
@@ -545,9 +549,13 @@ export function App() {
     };
   }, [client, effectiveAssistantProjectId]);
 
+  // A lost response can leave a committed command behind. Keep its key with
+  // the failed composer request even when navigating between project scopes.
+  const failedDrafts = useRef(new Map<string, { key: string; signature: string }>());
   const handleClearAssistantFeed = useCallback(async () => {
     if (!client) return;
     await client.clearAssistantMessages(effectiveAssistantProjectId);
+    failedDrafts.current.delete(effectiveAssistantProjectId ?? "__all__");
     setAssistantFeed([]);
   }, [client, effectiveAssistantProjectId]);
 
@@ -619,37 +627,24 @@ export function App() {
   }, [client, destructiveDialog, refreshAll]);
 
   const handleSubmitAssistant = useCallback(
-    async (payload: {
-      attachments?:import("@personal-agent/shared").Attachment[];
-      text: string;
-      projectId?: string;
-      executorId?: string;
-      modelId?: string;
-      reasoningEffort?: string;
-      taskId?: string;
-      controlAction?: "pause" | "resume" | "cancel";
-      disambiguationId?: string;
-      baseline?:{ref:string;digest:string};
-      parent?:string;contextNote?:string;
-      expectedBranch?:string;
-      deliveryMode?: "direct"|"isolated";
-      permLevel?: "read_only" | "worktree_write";
-      approvalPolicy?: ApprovalPolicy;
-      forceNewTask?: boolean;
-      scopeLabel: string;
-      resolvedEntryId?: string;
-      previewKey?: string;
-      referenceRunId?: string;
-      contextSelection?: ContextSelection;
-    }) => {
-      if (!client) return;
-      const idempotencyKey = payload.previewKey ?? `assistant_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
-      const { scopeLabel, resolvedEntryId, previewKey, ...cmdPayload } = payload;
+    async (payload: AssistantSubmission) => {
+      if (!client) return false;
+      const runOptions = payload.runOptions ?? runDefaults;
+      const { scopeLabel, resolvedEntryId, previewKey, remainingDraft, text, attachments, ...meta } = payload;
+      const requestMeta = { ...meta, runOptions };
+      const scopeDraftKey = payload.projectId ?? "__all__";
+      const failed = failedDrafts.current.get(scopeDraftKey);
+      // Only composer sends include remainingDraft. The unsent tail of a batch
+      // may change without changing the identity of its first pending item.
+      const signature = remainingDraft === undefined ? undefined
+        : JSON.stringify({ text, attachments, ...requestMeta });
+      const retryKey = previewKey ?? (failed && signature === failed.signature ? failed.key : undefined);
+      const idempotencyKey = retryKey ?? `assistant_${crypto.randomUUID()}`;
 
       // U01: Mark resolved disambiguation card immediately to prevent duplicate submissions
       setAssistantFeed((prev) => {
-        if (previewKey) return prev.map(item => item.id === previewKey
-          ? {...item,status:"pending",result:undefined} : item);
+        if (retryKey && prev.some(item => item.id === retryKey)) return prev.map(item => item.id === retryKey
+          ? { ...item, requestMeta, status: "pending", result: undefined, error: undefined } : item);
         const next = resolvedEntryId
           ? prev.map((item) => (item.id === resolvedEntryId ? { ...item, disambiguationResolved: true } : item))
           : prev;
@@ -661,20 +656,7 @@ export function App() {
             attachments: payload.attachments,
             scopeLabel,
             status: "pending",
-            requestMeta: {
-              taskId: payload.taskId,
-              referenceRunId: payload.referenceRunId,
-              projectId: payload.projectId,
-              forceNewTask: payload.forceNewTask,
-              executorId: payload.executorId,
-              modelId: payload.modelId,
-              reasoningEffort: payload.reasoningEffort,
-              baseline:payload.baseline,
-              expectedBranch: payload.expectedBranch,
-              deliveryMode: payload.deliveryMode,
-              permLevel: payload.permLevel,
-              approvalPolicy: payload.approvalPolicy,
-            },
+            requestMeta,
           },
         ];
       });
@@ -684,13 +666,17 @@ export function App() {
           idempotencyKey,
           source: "assistant",
           scopeLabel,
-          ...cmdPayload,
+          text, attachments, ...requestMeta,
         });
         setAssistantFeed((prev) =>
           prev.map((item) => (item.id === idempotencyKey ? { ...item, status: "done", result } : item))
         );
+        if (failedDrafts.current.get(scopeDraftKey)?.key === idempotencyKey) {
+          failedDrafts.current.delete(scopeDraftKey);
+        }
         // U04: Never auto-attach composer to newly dispatched task (keep Super Assistant independent by default)
-        await refreshAll(client);
+        await refreshAll(client).catch(err => setLoadError(String(err)));
+        return true;
       } catch (err: any) {
         const msg = err?.message ?? String(err);
         setAssistantFeed((prev) =>
@@ -698,13 +684,14 @@ export function App() {
         );
         // U07: Restore draft if composer is currently empty so failed input can be edited & retried easily
         if (!resolvedEntryId) {
-          const scopeDraftKey = payload.projectId ?? "__all__";
-          setAssistantDraftByScope((prev) => (prev[scopeDraftKey] ? prev : { ...prev, [scopeDraftKey]: payload.text }));
+          if (signature) failedDrafts.current.set(scopeDraftKey, { key: idempotencyKey, signature });
+          if (previewKey) setRunOverrides(prev => ({ ...prev, [scopeDraftKey]: runOptions }));
+          setAssistantDraftByScope((prev) => (prev[scopeDraftKey] ? prev : { ...prev, [scopeDraftKey]: remainingDraft ?? payload.text }));
         }
-        if(payload.attachments?.length) throw err;
+        return false;
       }
     },
-    [client, refreshAll]
+    [client, refreshAll, runDefaults]
   );
 
   const handleResolveApproval = useCallback(
@@ -827,6 +814,9 @@ export function App() {
         </div>}
         {activeView === "assistant" && (
           <GlobalAssistantView
+            runDefaults={runDefaults}
+            runOverrides={runOverrides[assistantScopeKey] ?? {}}
+            onRunOverrides={value => setRunOverrides(prev => ({ ...prev, [assistantScopeKey]: value }))}
             client={client}
             activeProject={activeProject}
             projects={projects}
@@ -940,6 +930,11 @@ export function App() {
 
         {activeView === "settings" && (
           <SettingsSheet
+            runDefaults={runDefaults}
+            onChangeRunDefault={(key, enabled) => {
+              writeRunDefault(localStorage, key, enabled);
+              setRunDefaults(prev => ({ ...prev, [key]: enabled }));
+            }}
             client={client}
             projects={projects}
             activeProjectId={activeProject?.id ?? null}

@@ -342,6 +342,23 @@ async function checkContext(project) {
     first.result.action === "direct_reply",
     "feedback was not a direct reply",
   );
+  if (!live) {
+    const settings = page.getByRole("button", {name:"设置", exact:true});
+    await settings.click();
+    const shadow = page.getByRole("switch", {name:"默认开启影子监督"});
+    const kernel = page.getByRole("switch", {name:"默认开启TaskKernel 调度"});
+    check(!await shadow.isChecked() && !await kernel.isChecked(), "defaults should be off");
+    await shadow.check();
+    check(!await kernel.isChecked(), "independent defaults");
+    await kernel.check();
+    await page.reload();
+    await page.locator(".run-options summary").filter({hasText:"影子监督开 · TaskKernel 开"}).waitFor();
+    await settings.click();
+    await shadow.uncheck();
+    await kernel.uncheck();
+    await page.getByRole("button", {name:"超级助理", exact:true}).click();
+    record("independent desktop defaults persisted on reload");
+  }
   const request = "先看派发内容，先出一份规划方案";
   await send(request);
   const card = page.getByRole("region", { name: "确认派发内容" });
@@ -353,7 +370,43 @@ async function checkContext(project) {
   check(!(await api("/api/tasks")).tasks.length, "premature dispatch");
   await shot("context-preview");
   await card.getByRole("button", { name: "取消派发" }).click();
-  await send(request);
+  if (!live) {
+    const options = page.locator(".run-options");
+    await options.locator("summary").click();
+    for (const label of ["影子监督", "TaskKernel 调度"]) {
+      const toggle = options.getByRole("combobox", {name:label});
+      check(await toggle.inputValue() === "default", "expected opt-in " + label);
+      await toggle.selectOption("true");
+    }
+    const shadow = options.getByRole("combobox", {name:"影子监督"});
+    await shadow.selectOption("false");
+    check((await options.locator("summary").innerText()).includes("影子监督关 · TaskKernel 开"), "independent overrides");
+    await shadow.selectOption("default");
+    await shadow.selectOption("true");
+    const keys = [];
+    const intercept = async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      keys.push(route.request().postDataJSON().idempotencyKey);
+      if (keys.length === 1) {
+        const response = await route.fetch();
+        check(response.ok(), "server rejected command");
+        return route.abort();
+      }
+      return route.continue();
+    };
+    await page.route("**/api/commands", intercept);
+    await send(request);
+    await page.getByText(/发送失败/).first().waitFor();
+    check(await options.getByRole("combobox", {name:"TaskKernel 调度"}).inputValue() === "true", "override lost on error");
+    await options.locator("summary").click();
+    await send(request);
+    await card.waitFor();
+    await page.unroute("**/api/commands", intercept);
+    check(keys.length === 2 && keys[0] === keys[1], "resend must reuse lost command key");
+    record("ordinary resend reuses command after response loss");
+  } else {
+    await send(request);
+  }
   await card.getByRole("button", { name: "确认派发" }).click();
   const receipt = await until("dispatch", async () =>
     (await messages()).find((m) => m.inputText === request),
@@ -388,6 +441,9 @@ async function checkContext(project) {
   const r = d.runs[0],
     answer = r.resultSummary ?? "";
   if (!live) {
+    check(d.task.progress.kernel && !!d.task.progress.shadow, "preview lost run options");
+    await page.locator(".run-options summary").filter({hasText:"影子监督关 · TaskKernel 关"}).waitFor();
+    record("run options reset, failure retention and preview snapshot");
     check(d.events.filter(e => e.eventType === "run_progress").length === 2 &&
       !/核对记录|整理结果/.test(answer) && !r.logFilePath, "progress mixed with final answer or stale log");
   }
@@ -631,6 +687,7 @@ async function run() {
     const shadowSwitch = name => page.getByRole("button", { name, exact:true });
     const openOptions = () => page.getByRole("button", { name: "运行选项", exact: true }).click();
     await openOptions();
+    check(await shadowSwitch("试用 TaskKernel 调度").isDisabled(), "active scheduler toggle");
     await shadowSwitch("开启影子监督").click();
     await shadowSwitch("关闭影子监督").waitFor();
     await page.keyboard.press("Escape");
