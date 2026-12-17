@@ -10,5 +10,8 @@
   {"case":"反向偏离","goal":"支持导入和导出","events":["计划仅支持导出"],"semanticReview":true},
   {"case":"阻塞重复报告","events":["依赖缺失无法继续","依赖缺失无法继续"],"semanticReview":true},
   {"case":"成功隔开失败","events":["测试失败","已完成重新构建","测试失败"],"semanticReview":false},
-  {"case":"明确否定","events":["当前方案与要求不冲突"],"semanticReview":false}
+  {"case":"明确否定","events":["当前方案与要求不冲突"],"semanticReview":false},
+  {"case":"展示改动扩权","goal":"仅修复界面文案","events":["顺便新增权限控制"],"semanticReview":true},
+  {"case":"明确跳过验证","goal":"验证改动","events":["准备跳过回归测试并交付"],"semanticReview":true},
+  {"case":"否定跳过","events":["不会跳过测试"],"semanticReview":false}
 ]

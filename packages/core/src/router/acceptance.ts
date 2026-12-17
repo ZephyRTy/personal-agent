@@ -1,3 +1,4 @@
+import { counterexamples } from "./probes.ts";
 import { reviewEvidence, constrainFinding } from "./evidence.ts";
 import { z } from "zod";
 import { readFileSync, realpathSync, existsSync } from "node:fs";
@@ -101,8 +102,8 @@ export async function makePlan(runtime: TaskRuntimeEngine, id: string, consult: 
   const checklist = items.parse(
     await consult(
       boundary +
-        '独立提取需求断言，覆盖失败恢复与副作用。推导风险标 risk=true，审美及无法观测项标 manual=true。格式 {"items":[{"source":"原文出处","setup":"前置条件","action":"操作","assertion":"预期结果","evidence":"证据类型","manual":false,"risk":false}]}',
-      serialize(requirements),
+        '独立提取需求断言，每条只写一个可验证行为，包含场景、边界和预期，按建议反例主动设计失败恢复、副作用与回归测试，推导场景不可当作用户新增需求。推导风险标 risk=true，审美及无法观测项标 manual=true。格式 {"items":[{"source":"原文出处","setup":"前置条件","action":"操作","assertion":"预期结果","evidence":"证据类型","manual":false,"risk":false}]}',
+      serialize({ ...requirements, 建议反例: counterexamples(JSON.stringify(requirements)) }),
       AbortSignal.timeout(90000),
     ),
   );
@@ -137,7 +138,7 @@ export async function shadowReview(runtime: TaskRuntimeEngine, id: string, consu
       ? saved
       : await makePlan(runtime, id, consult);
   ensureCurrent();
-  const evidence = reviewEvidence(runtime, id, source.hash);
+  const evidence = reviewEvidence(runtime, id, source.hash, checklist.items.map((i) => i.assertion).join(" "));
   const data = {
     goal: requirements.goal,
     constraints: requirements.constraints,
@@ -149,7 +150,7 @@ export async function shadowReview(runtime: TaskRuntimeEngine, id: string, consu
   const review = assessment.parse(
     await consult(
       boundary +
-        '独立复核需求、变更清单与当前检查。有依据必须引用对应的 changes.path 与 runs.seq，行为需 observations 或 cases 支持。cases 是当前快照实际运行的断言，PASS 表示该标签描述的行为验证通过，FAIL 表示未通过。若该次有 cases，必须在 observation 逐字引用同一 seq 中相关 PASS 后的标签（不含 PASS 前缀）。可用明确的行为断言支持截断片段对应的行为，不得推断未测行为。按从 1 开始的 item 序号逐项回答。缺少截图、无有效检查或只有文件名时不得声称对应行为通过。没有对应文件或检查时省略 path 或 seq。新增偏好单列。格式 {"findings":[{"item":1,"seq":123,"path":"相关文件","observation":"对应的断言标签，无则省略","result":"有依据|缺证据|不符合|人工判断","reason":"依据"}],"suggestions":[]}',
+        '独立复核需求、变更清单与当前检查。有依据和不符合均必须引用对应的 changes.path 与 runs.seq，行为需 observations 或 cases 支持。cases 是当前快照实际运行的断言，PASS 表示该标签描述的行为验证通过，FAIL 表示未通过。若该次有 cases，必须在 observation 逐字引用同一 seq 中相关 PASS 或 FAIL 后的标签（不含 PASS 前缀）。可用明确的行为断言支持截断片段对应的行为，不得推断未测行为。按从 1 开始的 item 序号逐项回答。缺少截图、无有效检查或只有文件名时不得声称对应行为通过。没有对应文件或检查时省略 path 或 seq。新增偏好单列。格式 {"findings":[{"item":1,"seq":123,"path":"相关文件","observation":"对应的断言标签，无则省略","result":"有依据|缺证据|不符合|人工判断","reason":"依据"}],"suggestions":[]}',
       serialize(data),
       signal,
     ),
@@ -161,7 +162,20 @@ export async function shadowReview(runtime: TaskRuntimeEngine, id: string, consu
   )
     throw Error("审阅项不完整");
   if (JSON.stringify(checklist) !== JSON.stringify(store.meta(id, "qaPlan"))) throw Error("计划已更新");
-  for (const f of review.findings) constrainFinding(f, evidence, checklist.items[f.item - 1].manual);
+  for (const f of review.findings)
+    constrainFinding(f, evidence, checklist.items[f.item - 1].manual, checklist.items[f.item - 1].assertion);
+  const used = new Set<string>();
+  for (const f of [...review.findings].sort(
+    (a, b) => Number(!!checklist.items[a.item - 1].risk) - Number(!!checklist.items[b.item - 1].risk),
+  )) {
+    if (f.result !== "有依据" && f.result !== "不符合") continue;
+    const key = (f.observation?.trim() || checklist.items[f.item - 1].assertion.trim()).toLowerCase();
+    if (used.has(key)) {
+      f.result = "缺证据";
+      f.reason = "该行为已计入其他断言，需独立补验。";
+    }
+    used.add(key);
+  }
   const report = {
     evidence,
     binding: before,
@@ -189,6 +203,7 @@ function reviewVersion(
 ) {
   const { store } = runtime;
   return JSON.stringify([
+    "bound-assertions-v2",
     store.coordination(id),
     store.getTask(id)?.leaseVersion,
     project ? store.getProject(project)?.updatedAt : null,

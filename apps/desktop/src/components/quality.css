@@ -58,3 +58,81 @@
 .quality-panel details {
   max-width: 100%;
 }
+
+.quality-panel .qa-report {
+  margin: 0 2px 6px;
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  font-variant-numeric: tabular-nums;
+}
+.qa-report > summary,
+.qa-report b {
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+.qa-report section,
+.qa-report > details,
+.qa-report .qa-check {
+  border-top: 1px solid var(--border);
+}
+.qa-report section,
+.qa-report .qa-check {
+  padding: 6px 0;
+}
+.qa-report .qa-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(108px, 100%), 1fr));
+  gap: 6px;
+  margin: 4px 0 10px;
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+.qa-report .qa-metrics b {
+  display: block;
+  font-size: 14px;
+}
+.qa-report .qa-counts,
+.qa-report .qa-meter {
+  display: flex;
+  align-items: center;
+  gap: 0 12px;
+  margin-top: 3px;
+}
+.qa-report .qa-counts {
+  flex-wrap: wrap;
+}
+.qa-report .qa-role {
+  display: grid;
+  grid-template-columns: 28% 1fr 26%;
+  align-items: center;
+  gap: 8px;
+}
+.qa-report .qa-role span:last-child {
+  grid-column: 3;
+  text-align: right;
+}
+.qa-report progress {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  height: 8px;
+  accent-color: var(--blue);
+}
+.qa-report ul {
+  margin: 0 0 6px;
+  padding-left: 20px;
+}
+.qa-report code {
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.qa-report ul,
+.qa-report .qa-check {
+  user-select: text;
+}
+.qa-report .btn {
+  margin: 6px 0;
+}

@@ -89,6 +89,7 @@ export interface ReviewReport {
   evidenceDigest: string;
 }
 export interface TaskDetailPayload {
+  deliveryReport?: import("../components/DeliveryReport.tsx").DeliveryReportData;
   hasRestartCheck?: boolean;
   bootTag?:import("@personal-agent/shared").BootTag
   requirementVersion?:number

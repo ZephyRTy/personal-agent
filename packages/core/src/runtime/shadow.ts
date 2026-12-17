@@ -126,6 +126,10 @@ export class ShadowSupervisor {
     let trigger = /无法继续|无法推进|需要用户决定|blocked by|cannot proceed/i.test(text) ? "执行阻塞" :
       /与.{0,25}(要求|计划|约束).{0,8}(冲突|矛盾)|超出(授权|任务|修改)范围|out of scope|conflicts with/i.test(text) ? "计划冲突" :
       /失败|failed|error:/i.test(text) ? "重复失败" : null;
+    if(!trigger && /(?:还将|顺便|额外|同时|一并)(?:新增|引入|重构|实现|改造)|跳过.{0,6}(测试|验证)|不跑测试直接交付/.test(text) && !/不跳过|不会跳过|无需跳过/.test(text)) {
+      const goal=this.store.getTask(id)?.goal??"";
+      if(/跳过|不跑/.test(text)||(/仅|只需|不要|禁止|文案|样式/.test(goal)&&!/新增|重构|引入/.test(goal)))trigger="范围或验证偏差";
+    }
     if (!trigger && /(?:只|仅)(?:做|支持|实现|开发)/.test(text) && this.state(id)?.enabled) {
       const task = this.store.getTask(id);
       if (task && excludesRequirement(text, [task.goal, ...task.constraints,

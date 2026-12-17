@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { TaskDetailPayload, HarnessApiClient, BatchReport } from "../lib/client.ts";
 import "./quality.css";
+import { DeliveryReport } from "./DeliveryReport.tsx";
 
 export function QualityPanel({
   detail,
@@ -21,18 +22,27 @@ export function QualityPanel({
   const [opt, setOpt] = useState(false);
   const [message, setMessage] = useState("");
   const evidence = detail.independentReview?.report?.evidence;
+  const report = detail.deliveryReport;
+  const [repairCheck, setRepairCheck] = useState("npm run test");
+  const checks = [
+    "npm run test",
+    ...(report?.commands ?? []).filter((c) =>
+      ["npm run test:ui", "npm run test:delivery", "npm run test:restart"].includes(c),
+    ),
+  ];
+  const selected = checks.includes(repairCheck) ? repairCheck : checks[0];
   async function run(kind: string, params: object = {}) {
     setBusy(true);
     setMessage("");
     try {
-      if (kind === "restart") {
-        const check = await client.verifyTask(task.id, "npm run test:restart");
+      if (kind === "restart" || kind === "delivery") {
+        const check = await client.verifyTask(task.id, "npm run test:" + kind);
         setMessage(
           check.verificationStatus === "verified_pass"
-            ? "重启回放通过，可重新发起独立复核"
+            ? "专项回放通过，可重新发起独立复核"
             : check.verificationStatus === "failed"
-              ? "重启回放失败，请查看检查日志"
-              : "重启回放未验证，请检查环境",
+              ? "专项回放失败，请查看检查日志"
+              : "专项回放未验证，请检查环境",
         );
         await refresh();
         return;
@@ -64,6 +74,7 @@ export function QualityPanel({
         {plan ? " · " + plan.items.length + " 项断言" : ""}
         {repair ? " · " + repair.state : ""}
       </summary>
+      {report && <DeliveryReport client={client} key={task.id} report={report} detail={detail} />}
       <fieldset disabled={busy}>
         <strong>工作区预检</strong>
         {p && (
@@ -116,6 +127,16 @@ export function QualityPanel({
             <button className="btn" onClick={() => run("plan", { extra })}>
               生成验收计划（调用主脑）
             </button>
+            {task.worktreePath &&
+              task.status === "ready_for_review" &&
+              report?.commands.includes("npm run test:delivery") && (
+                <>
+                  <button className="btn" onClick={() => run("delivery")}>
+                    运行交付回放
+                  </button>
+                  <small>在临时副本运行 npm run test:delivery，使用本机权限，仅对可信项目执行。</small>
+                </>
+              )}
             {detail.hasRestartCheck && (
               <>
                 <button className="btn" onClick={() => run("restart")}>
@@ -129,7 +150,7 @@ export function QualityPanel({
                 <summary>复核证据 · {evidence.checks}</summary>
                 {evidence.runs.map((r) => (
                   <div key={r.seq}>
-                    #{r.seq} {r.command} · {r.status}
+                    #{r.seq} {r.command} · {report?.coverage.stale ? "证据已失效" : r.status}
                     {r.cases?.length ? <pre>{r.cases.join("\n")}</pre> : null}
                     {r.observations && <pre>{r.observations}</pre>}
                   </div>
@@ -163,6 +184,26 @@ export function QualityPanel({
           task.status === "ready_for_review" && (
             <>
               <strong>受控修复</strong>
+              {checks.length > 1 && (
+                <label>
+                  先运行
+                  <select
+                    aria-label="返工前检查"
+                    value={selected}
+                    onChange={(e) => {
+                      setRepairCheck(e.target.value);
+                      setOpt(false);
+                    }}
+                  >
+                    {checks.map((command) => (
+                      <option key={command}>{command}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {selected !== "npm run test" && (
+                <small>仅对可信项目执行。专项修复后将复跑原命令及 npm run test。</small>
+              )}
               <label>
                 <input type="checkbox" checked={opt} onChange={(e) => setOpt(e.target.checked)} />{" "}
                 本任务允许修复一次并复验
@@ -170,8 +211,12 @@ export function QualityPanel({
               <small>
                 需已授权项目自动检查。测试断言失败时会向执行器发送脱敏摘要并修改隔离副本。不会自动采纳。
               </small>
-              <button className="btn" disabled={!opt} onClick={() => run("repair", { confirm: true })}>
-                运行 npm run test 并按需修复
+              <button
+                className="btn"
+                disabled={!opt}
+                onClick={() => run("repair", { confirm: true, command: selected })}
+              >
+                运行 {selected} 并按需修复
               </button>
             </>
           )

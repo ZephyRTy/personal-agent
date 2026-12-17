@@ -120,7 +120,7 @@ export function batchReport(store: HarnessStore, batch: string) {
       task.status === "accepted" ||
       (!!runs[0] && store.meta<{ runId: string }[]>(id, "acceptances")?.at(-1)?.runId === runs[0].id);
     item.pending ||= !["accepted", "archived", "cancelled", "failed"].includes(task.status);
-    item.first = item.accepted && item.ids.length === 1 && item.runs === 1 && !item.manual;
+    item.first = item.accepted && item.ids.length === 1 && item.runs === 1 && !item.manual && !item.resumes;
     const cost = costReport(store, id);
     item.tokens += cost.total;
     item.known += cost.known;

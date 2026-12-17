@@ -1,3 +1,4 @@
+import { strategy, selectChecks, failureKind, phaseMeter } from "./strategy.ts";
 import {createHash,randomUUID} from "node:crypto";
 import { ShadowSupervisor } from "./shadow.ts";
 import {progressQuery, supervise} from "./supervision.ts";
@@ -1429,6 +1430,7 @@ export class TaskRuntimeEngine {
         ? direct.createDraftStream(this.directFile(taskId), run.id, () => !!directRunAuthorized(),inspectTarget)
         : undefined;
       draftStream = drafts;
+      const phases=phaseMeter();
       const reads=new Set<string>();
       function fileVersion(path:string) {
         const absolute=resolvePath(cwd,path);
@@ -1442,6 +1444,7 @@ export class TaskRuntimeEngine {
       const noteRead=(key:string)=>{
         const digest=createHash("sha256").update(cwd).update(key).digest("hex");
         if(reads.has(digest)){
+          phases.repeat();
           this.store.saveMeta(taskId,"repeat",(this.store.meta<number>(taskId,"repeat")??0)+1);
           progress("本轮重复查阅相同内容，已记录供复核");
         }
@@ -1511,6 +1514,9 @@ export class TaskRuntimeEngine {
         supplementIds: opts.fileQueueIds,
         onAdopted: (ids, reference) => this.store.recordAdoption(run.id, ids, reference),
         onUsage: usage=>{
+          if(this.activeRuns.get(taskId)!==ctx)return;
+          const sample=phases.usage(usage.totalTokens);
+          if(sample)this.store.saveMeta(taskId,"phases:"+run.id,sample);
           if(this.activeRuns.get(taskId)===ctx) this.store.database.db.prepare("UPDATE runs SET usage_json=? WHERE id=? AND ended_at IS NULL").run(JSON.stringify(usage),run.id);
         },
         onRuntimeInfo: (info) => {
@@ -1523,6 +1529,12 @@ export class TaskRuntimeEngine {
         },
         onStream: (ev) => {
           if (ctx.stopRequested || this.activeRuns.get(taskId) !== ctx) return;
+          if(ev.channel==="tool_call"||ev.channel==="tool_update"){
+            const item=(ev.data.item??ev.data) as Record<string,unknown>;
+            const output=item.aggregatedOutput;
+            const digest=item.status==="completed"&&typeof output==="string"&&output.length>=120?createHash("sha256").update(output).digest("hex"):undefined;
+            phases.observe(String(item.type??ev.data.kind??ev.data.toolName??""),String(item.command??""),digest);
+          }
           if (ev.channel === "progress") observe(String(ev.data.text ?? ""));
           if (ev.channel === "tool_update") {
             const item = ev.data.item as Record<string, unknown> | undefined;
@@ -3038,7 +3050,8 @@ export class TaskRuntimeEngine {
       this.store.saveMeta(id, "repair", { ...record, state: "执行停止，未复验" });
   }
 
-  async checkWithRepair(taskId: string) {
+  async checkWithRepair(taskId: string, command = "npm run test") {
+    if(!["npm run test","npm run test:restart","npm run test:delivery","npm run test:ui"].includes(command))throw Error("不支持的修复检查");
     const task = this.store.getTask(taskId);
     if (
       !task?.worktreePath ||
@@ -3053,7 +3066,9 @@ export class TaskRuntimeEngine {
     this.assertNoUnconfirmedRun(taskId, "repair");
     const source = manifest(root),
       binding = this.verificationBinding(task);
-    const command = "npm run test";
+    if(!task.projectId || !this.store.getProject(task.projectId)?.postVerify || task.approvalPolicy==="strict")throw Error("未授权自动验证");
+    const files=this.worktrees.captureCandidateSnapshot(this.getWorktreeRef(task)).changedFiles;
+    if(files.some(protectedCheck))throw Error("测试或配置有变化，需先人工核对基准，未启动修复");
     const result = await this.verifyTaskSnapshot(taskId, { command, automatic: true });
     const current = this.store.getTask(taskId)!;
     if (result.verificationStatus !== "failed")
@@ -3069,6 +3084,7 @@ export class TaskRuntimeEngine {
       this.store.meta(taskId, "repair")
     )
       throw Error("交付、队列或授权有变化，已停止");
+    if(failureKind(result.output)!=="断言失败")throw Error(failureKind(result.output)+"，请先核对环境或测试日志");
     const diagnostic = redact(
       result.output
         .split("\n")
@@ -3119,12 +3135,21 @@ export class TaskRuntimeEngine {
       if (!task.worktreePath || task.directRoot || guardTests(manifest(task.worktreePath)) !== record.guard) {
         state = "测试或配置已变更，拒绝复验，请人工核对";
       } else {
-        const result = await this.verifyTaskSnapshot(task.id, { command: record.command, automatic: true });
+        const originalHash=manifest(task.worktreePath).hash;
+        const originalBinding=this.verificationBinding(task);
+        let result = await this.verifyTaskSnapshot(task.id, { command: record.command, automatic: true });
+        const regression=record.command!=="npm run test" && result.verificationStatus==="verified_pass";
+        if(regression) {
+          const latest=this.store.getTask(task.id)!;
+          if(latest.status!=="ready_for_review" || this.verificationBinding(latest)!==originalBinding || manifest(task.worktreePath).hash!==originalHash)
+            throw Error("复验期间交付发生变化");
+          result=await this.verifyTaskSnapshot(task.id,{command:"npm run test",automatic:true});
+        }
         state =
           result.verificationStatus === "verified_pass"
-            ? "原命令复验通过"
+            ? regression?"原命令及回归复验通过":"原命令复验通过"
             : result.verificationStatus === "failed"
-              ? "复验失败，已停止"
+              ? regression?"回归失败，已停止":"复验失败，已停止"
               : "复验受阻，已停止";
       }
     } catch (e) {
@@ -3154,9 +3179,8 @@ export class TaskRuntimeEngine {
     const scripts = existsSync(join(root, "package.json"))
       ? JSON.parse(readFileSync(join(root, "package.json"), "utf8")).scripts
       : {};
-    const commands = ["typecheck", "build", "test", "test:ui"]
-      .filter((k) => scripts?.[k])
-      .map((k) => "npm run " + k);
+    const paths=task.directRoot?this.directChanges(task.id)?.edits.map(e=>e.path)??[]:this.store.listReviewSnapshots(task.id)[0]?.changedFiles??[];
+    const commands=selectChecks(task.goal,paths,scripts);
     const fallback = this.detectDefaultVerifyCommand(root);
     if (!commands.length && fallback) commands.push(fallback);
     const reason =
@@ -3288,7 +3312,7 @@ export class TaskRuntimeEngine {
       // commands keep their existing worktree semantics, including mutation detection.
       let copy: ReturnType<typeof checkout> | null = null;
       try {
-        if (source && (!opts.command || opts.automatic || command === "npm run test:restart")) copy = checkout(source);
+        if (source && (!opts.command || opts.automatic || ["npm run test:restart","npm run test:delivery"].includes(command))) copy = checkout(source);
       } catch (err) {
         const reason = "准备验证目录失败 · " + redact(String(err));
         const log = writeArtifactAtomic(join(this.artifactsDir, taskId, randomUUID() + ".log"),
@@ -3408,6 +3432,7 @@ export class TaskRuntimeEngine {
         eventType: "verification",
         payload: {
           ...evidence,
+          snapshotCheck: !!copy,
           ...checkObservations(combinedOutput, !!copy),
           status: verificationStatus,
           endedAt: new Date().toISOString(),
@@ -3640,9 +3665,14 @@ export class TaskRuntimeEngine {
   }
 
   private buildInitialPrompt(task: Task): string {
-    const lines = [`Task Title: ${task.title}`, `Goal: ${task.goal}`, ...this.contextLines(task)];
+    const lines = [...(task.title===task.goal?[]:[`Task Title: ${task.title}`]), `Goal: ${task.goal}`, ...this.contextLines(task)];
+    const profile=strategy(task.goal,this.store.meta<string[]>(task.id,"targets")??[]);
+    if((task.directRoot||task.worktreePath) && profile.level!=="简单"){
+      lines.push("开发自检（不改变原需求与授权）："+profile.plan.join("。")+"。");
+      if(profile.level==="复杂")lines.push("核对风险："+profile.risks.slice(2,6).join("。")+"。复用有效检查，不重复读取未变化的材料。");
+    }
     if (task.constraints.length > 0) {
-      lines.push("Constraints:\n" + task.constraints.map((c) => `- ${c}`).join("\n"));
+      lines.push("Constraints:\n" + [...new Set(task.constraints)].map((c) => `- ${c}`).join("\n"));
     }
     return lines.join("\n\n");
   }
@@ -3679,7 +3709,7 @@ export class TaskRuntimeEngine {
       }
     }
     if (task.constraints.length > 0) {
-      lines.push("Constraints (preserve unless the user explicitly revises them in the latest instruction):\n" + task.constraints.map((c) => `- ${c}`).join("\n"));
+      lines.push("Constraints (preserve unless the user explicitly revises them in the latest instruction):\n" + [...new Set(task.constraints)].map((c) => `- ${c}`).join("\n"));
     }
     if (task.completedItems.length > 0) {
       lines.push("Completed Items:\n" + task.completedItems.map((c) => `- ${c}`).join("\n"));

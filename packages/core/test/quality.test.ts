@@ -62,7 +62,11 @@ async function fixture(t: test.TestContext, mode: string) {
     count++;
     writeFileSync(
       join(req.cwd, "result"),
-      mode === "pass" || (count > 1 && mode !== "fail") ? "ok" : "bad" + count,
+      mode === "regression" && count > 1
+        ? "x".repeat(1200)
+        : mode === "pass" || (count > 1 && mode !== "fail")
+          ? "ok"
+          : "bad" + count,
     );
     if (count > 1 && mode === "weaken") writeFileSync(join(req.cwd, "check.test.cjs"), "");
     return {
@@ -316,4 +320,87 @@ test("QA-03 capped labels retain failure signal and exclude unsafe output", () =
   assert.equal(result.cases[0], "PASS valid.0");
   assert.equal(result.caseFailure, true);
   assert.deepEqual(checkObservations(text, false).cases, []);
+});
+
+test("M25-04/11 additive tests, duplicate evidence, risk and drift", async (t) => {
+  const { rt, id, store } = await fixture(t, "pass");
+  const root = store.getTask(id)!.worktreePath!;
+  writeFileSync(join(root, "result"), "x".repeat(1200));
+  writeFileSync(join(root, "added.test.ts"), "// new test only");
+  await rt.verifyTaskSnapshot(id, { command: "npm run test:restart" });
+  const report = await shadowReview(rt, id, async (_, s) => {
+    const v = JSON.parse(s);
+    if (!v.checklist)
+      return {
+        items: [true, false, false].map((risk) => ({ source: "goal", assertion: "retry", manual: false, risk })),
+      };
+    assert.equal(v.testRisk, false);
+    assert.equal(v.testChanges[0].kind, "新增测试");
+    return {
+      findings: [1, 2, 3].map((item) => ({
+        item,
+        seq: v.runs[0].seq,
+        path: "result",
+        observation: "lost.retry",
+        result: "有依据",
+        reason: "retry",
+      })),
+      suggestions: [],
+    };
+  });
+  assert.deepEqual(
+    report.review.findings.map((f) => f.result),
+    ["缺证据", "有依据", "缺证据"],
+  );
+  const { deliveryReport } = await import("../src/runtime/delivery-report.ts");
+  const { costReport } = await import("../src/runtime/cost.ts");
+  const read = () =>
+    deliveryReport(
+      rt,
+      store.getTask(id)!,
+      costReport(store, id),
+      currentReview(rt, id),
+      rt.checkSummary(store.getTask(id)!),
+    );
+  const info = read();
+  assert.deepEqual(info.coverage, {
+    total: 2,
+    supported: 1,
+    manual: 0,
+    failed: 0,
+    missing: 1,
+    stale: false,
+    uniqueEvidence: 1,
+  });
+  assert.equal(info.tokens.total, null);
+  assert.ok(info.links[0].artifactId);
+  writeFileSync(join(root, "result"), "changed");
+  assert.equal(read().coverage.stale, true);
+  assert.equal(read().coverage.supported, 0);
+});
+test("M25-07 rejects non allowlisted repair commands", async (t) => {
+  const { rt, id } = await fixture(t, "pass");
+  await assert.rejects(rt.checkWithRepair(id, "npm run arbitrary"), /不支持/);
+});
+
+test("M25-07 successful targeted repair stops on a newly failing regression", async (t) => {
+  const { rt, id, state, count, store } = await fixture(t, "regression");
+  await rt.checkWithRepair(id, "npm run test:restart");
+  await until(() => state() !== "修复中");
+  assert.equal(state(), "回归失败，已停止");
+  assert.equal(count(), 2);
+  const executed = store
+    .verificationHistory(id)
+    .filter((e) => e.payload.command && e.payload.status !== "running");
+  assert.deepEqual(
+    executed.map((e) => e.payload.status),
+    ["failed", "verified_pass", "failed"],
+  );
+  await assert.rejects(rt.checkWithRepair(id), /已使用/);
+});
+test("M25-07 rechecks the test baseline on disk before invoking a repair", async (t) => {
+  const { rt, id, count, store } = await fixture(t, "repair");
+  writeFileSync(join(store.getTask(id)!.worktreePath!, "check.test.cjs"), "throw Error('AssertionError')");
+  await assert.rejects(rt.checkWithRepair(id), /核对基准/);
+  assert.equal(count(), 1);
 });

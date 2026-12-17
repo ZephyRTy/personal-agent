@@ -11,7 +11,9 @@ import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
 function exp(label, a, b) {
   console.log(JSON.stringify({ label, expected: a, actual: b }));
-  assert.deepEqual(b, a, label);
+  const id="delivery."+label.toLowerCase().replace(/[^a-z0-9]+/g,"-");
+  try {assert.deepEqual(b, a, label);} catch(e){console.log("CHECK FAIL "+id);throw e;}
+  console.log("CHECK PASS "+id);
 }
 async function start() {
   app = await electron.launch({
@@ -205,6 +207,12 @@ try {
     await p.locator(".sidebar-task-btn").filter({ hasText: "推理强度核对" }).first().click();
     const panel = p.locator(".quality-panel");
     await panel.locator("summary").first().click();
+    const report = panel.locator(".qa-report");
+    await report.locator("summary").first().click();
+    await report.getByText("开发耗时", {exact:false}).first().waitFor();
+    await report.getByRole("button",{name:"导出交付报告 JSON"}).waitFor();
+    await report.locator("summary").first().click();
+    console.log("PASS delivery report");
     await panel.getByRole("button", { name: "重新检查" }).click();
     await panel.getByText(/手动复查/).waitFor();
     await panel.getByLabel("人工检查项").fill("检查恢复后的实际参数");

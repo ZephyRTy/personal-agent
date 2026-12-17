@@ -1,3 +1,4 @@
+import {deliveryReport} from "../runtime/delivery-report.ts";
 import { currentReview } from "../router/acceptance.ts";
 import {preview} from "../worktree/baseline.ts";
 import { readProjectWorkspaceDiff } from "../worktree/workspace-diff.ts";
@@ -608,15 +609,19 @@ export class CoreDaemonServer {
           sendJson(res, 404, { error: "Task not found" });
           return;
         }
+        const cost=costReport(this.runtime.store,task.id);
+        const independentReview=currentReview(this.runtime,task.id);
+        const progress=this.runtime.progress(task);
         sendJson(res, 200, {
-          task:{...task,progress:this.runtime.progress(task)},
+          task:{...task,progress},
+          deliveryReport:deliveryReport(this.runtime,task,cost,independentReview,progress.verification),
           preflight:this.runtime.store.meta(task.id,"preflight"),
           bootTag:this.runtime.store.meta(task.id,"bootTag"),
           plan:this.runtime.store.meta<Plan>(task.id,"qaPlan"),
           requirementVersion:this.runtime.store.coordination(task.id).requirements,
           repair:publicRepair(this.runtime.store.meta(task.id,"repair")),
           hasRestartCheck: this.runtime.hasRestartCheck(task),
-          independentReview: currentReview(this.runtime, task.id),
+          independentReview,
           runs: this.runtime.dialogueRuns(task.id),
           idlePrompt: this.runtime.getIdlePrompt(task.id),
           approvals: this.runtime.store.listApprovals(task.id),
@@ -624,7 +629,7 @@ export class CoreDaemonServer {
           artifacts: this.runtime.store.listArtifacts(task.id),
           events: this.runtime.store.listEventsByTask(task.id),
           hasPreviousBase:!!this.runtime.store.meta<unknown[]>(task.id,"previousBases")?.length,
-          cost:costReport(this.runtime.store,task.id),
+          cost,
           acceptances:this.runtime.store.meta(task.id,"acceptances"),
           parent:this.runtime.store.meta(task.id,"parent"),
           children:this.runtime.store.linked(task.id),
@@ -662,7 +667,7 @@ export class CoreDaemonServer {
               z.object({ kind: z.literal("preflight") }),
               z.object({ kind: z.literal("manual"), extra: z.string().trim().min(1).max(500) }),
               z.object({ kind: z.literal("plan"), extra: z.string().max(500) }),
-              z.object({ kind: z.literal("repair"), confirm: z.literal(true) }),
+              z.object({ kind: z.literal("repair"), confirm: z.literal(true), command:z.enum(["npm run test","npm run test:restart","npm run test:delivery","npm run test:ui"]).optional() }),
               z.object({ kind: z.literal("tag"), tag: BootTagSchema.nullable() }),
               z.object({ kind: z.literal("batch") }),
             ])
@@ -677,7 +682,7 @@ export class CoreDaemonServer {
                 : b.kind === "plan"
                   ? await this.router.planDelivery(taskId, b.extra)
                   : b.kind === "repair"
-                    ? await this.runtime.checkWithRepair(taskId)
+                    ? await this.runtime.checkWithRepair(taskId,b.command)
                     : tag
                       ? batchReport(store, tag.batch)
                       : {};
